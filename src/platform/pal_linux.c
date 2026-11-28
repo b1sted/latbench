@@ -226,6 +226,11 @@ bool pal_ilp_scaling_expected(void)
 #endif
 }
 
+/*
+ * Avoid <string.h> strstr() here: recent glibc headers expand it via C11
+ * _Generic for const-preservation, which triggers -Wc11-extensions in
+ * clang-tidy under strict -std=c99.
+ */
 static bool pal_linux_contains(const char *haystack, const char *needle)
 {
     size_t i = 0u;

@@ -7,10 +7,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "bench.h"
+#include "pal/compiler.h"
 #include "pal/pal.h"
 #include "stats.h"
 #include "tty.h"
 #include "types.h"
+#include "util.h"
+
+#define LB_BENCH_CHASE_CHUNK 64u
+#define LB_BENCH_CHASE_UNROLL 8u
+
+/* Result sink for shared pointer-chase loops. */
+static volatile uint64_t g_lb_bench_sink = 0u;
 
 static const char *lb_bench_status_name(lb_status_t status)
 {
@@ -108,4 +117,130 @@ void lb_bench_canary_finish(const lb_cfg_t *cfg, uint64_t baseline, bool warn_dr
         tty_warn_drift(cfg, drift);
     }
     tty_kv(cfg, "DVFS drift", "%+.1f%%", drift);
+}
+
+uint32_t lb_bench_batch_ms(const lb_cfg_t *cfg, uint32_t fast_cap_ms)
+{
+    uint32_t batch = 0u;
+
+    if (cfg == NULL) {
+        return 0u;
+    }
+    batch = cfg->batch_ms;
+    if (!cfg->fast || fast_cap_ms == 0u) {
+        return batch;
+    }
+    if (batch == 0u || batch > fast_cap_ms) {
+        batch = fast_cap_ms;
+    }
+    return batch;
+}
+
+bool lb_bench_require_page_size(size_t *out)
+{
+    const size_t page_size = pal_page_size();
+
+    if (page_size == 0u) {
+        tty_err("cannot determine the system page size");
+        if (out != NULL) {
+            *out = 0u;
+        }
+        return false;
+    }
+    if (out != NULL) {
+        *out = page_size;
+    }
+    return true;
+}
+
+lb_status_t lb_bench_link_strided(void *base, size_t count, size_t stride_bytes, size_t *order,
+                                  uint64_t seed)
+{
+    uint8_t *bytes = base;
+    size_t i = 0u;
+    lb_status_t status = LB_STATUS_OK;
+
+    if (bytes == NULL || order == NULL || count == 0u || stride_bytes < sizeof(lb_chase_node_t)) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    status = util_sattolo_indices(order, count, seed);
+    if (status != LB_STATUS_OK) {
+        return status;
+    }
+
+    for (i = 0u; i < count; i++) {
+        lb_chase_node_t *const node = (lb_chase_node_t *)(void *)(bytes + (i * stride_bytes));
+        lb_chase_node_t *const next =
+            (lb_chase_node_t *)(void *)(bytes + (order[i] * stride_bytes));
+
+        node->next = next;
+    }
+    return LB_STATUS_OK;
+}
+
+PAL_NOINLINE uint64_t lb_bench_chase_hops(const lb_chase_node_t *start, uint64_t accesses)
+{
+    const lb_chase_node_t *p = start;
+    uint64_t done = 0u;
+
+    while ((done + UINT64_C(8)) <= accesses) {
+        LB_UNROLL_8(p = p->next);
+        done += UINT64_C(8);
+    }
+    while (done < accesses) {
+        p = p->next;
+        done++;
+    }
+
+    PAL_BARRIER();
+    g_lb_bench_sink = (uint64_t)(uintptr_t)p;
+    return g_lb_bench_sink;
+}
+
+PAL_NOINLINE void lb_bench_chase_until(const lb_chase_node_t *start, uint64_t deadline,
+                                       uint64_t *hops_out)
+{
+    const lb_chase_node_t *p = start;
+    uint64_t total = 0u;
+
+    for (;;) {
+        size_t chunk = 0u;
+
+        for (chunk = 0u; chunk < LB_BENCH_CHASE_CHUNK; chunk++) {
+            LB_UNROLL_8(p = p->next);
+        }
+        total += (uint64_t)LB_BENCH_CHASE_CHUNK * (uint64_t)LB_BENCH_CHASE_UNROLL;
+        if (pal_now_ns() >= deadline) {
+            break;
+        }
+    }
+
+    PAL_BARRIER();
+    g_lb_bench_sink = (uint64_t)(uintptr_t)p;
+    if (hops_out != NULL) {
+        *hops_out = total;
+    }
+}
+
+double lb_bench_chase_sample(const lb_chase_node_t *start, uint64_t accesses)
+{
+    const uint64_t begin = pal_now_ns();
+    const uint64_t sink = lb_bench_chase_hops(start, accesses);
+    const uint64_t end = pal_now_ns();
+
+    g_lb_bench_sink = sink;
+    return lb_bench_ns_per_op(begin, end, accesses);
+}
+
+double lb_bench_chase_timed_batch(const lb_chase_node_t *start, uint32_t batch_ms)
+{
+    const uint64_t begin = pal_now_ns();
+    const uint64_t deadline = begin + ((uint64_t)batch_ms * UINT64_C(1000000));
+    uint64_t hops = 0u;
+    uint64_t end = 0u;
+
+    lb_bench_chase_until(start, deadline, &hops);
+    end = pal_now_ns();
+    return lb_bench_ns_per_op(begin, end, hops);
 }

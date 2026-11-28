@@ -158,23 +158,6 @@ static const size_t MEM_LINE_STEPS[] = {8u, 16u, 32u, 64u, 128u, 256u};
  */
 static volatile uint64_t g_mem_sink = 0u;
 
-static uint32_t mem_batch_ms(const lb_cfg_t *cfg)
-{
-    uint32_t batch = 0u;
-
-    if (cfg == NULL) {
-        return 0u;
-    }
-    batch = cfg->batch_ms;
-    if (!cfg->fast) {
-        return batch;
-    }
-    if (batch == 0u || batch > MEM_FAST_BATCH_MS) {
-        batch = MEM_FAST_BATCH_MS;
-    }
-    return batch;
-}
-
 static void mem_publish_cache_steps(const stats_steps_t *steps)
 {
     lb_passport_t *passport = lb_passport_mutable();
@@ -325,13 +308,7 @@ static double mem_size_sample(mem_node_t *start, uint32_t batch_ms, bool write)
     }
 
     end = pal_now_ns();
-    if (hops == 0u) {
-        return 0.0;
-    }
-    if (end <= begin) {
-        end = begin + 1u;
-    }
-    return (double)(end - begin) / (double)hops;
+    return lb_bench_ns_per_op(begin, end, hops);
 }
 
 /*
@@ -399,7 +376,7 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
      * only the arena size and batch window shrink.
      */
     sample_count = MEM_SIZE_SAMPLES;
-    batch_ms = mem_batch_ms(cfg);
+    batch_ms = lb_bench_batch_ms(cfg, MEM_FAST_BATCH_MS);
     size_limit = cfg->fast ? MEM_FAST_MAX_BYTES
                            : ((cfg->max_mem_mb == 0u) ? MEM_SIZE_AUTO_MAX_BYTES : UINT64_MAX);
 
@@ -754,10 +731,7 @@ lb_status_t mem_line_run(const lb_cfg_t *cfg)
             uint64_t end = pal_now_ns();
 
             g_mem_sink = sink;
-            if (end <= begin) {
-                end = begin + 1u;
-            }
-            samples[repeat] = (double)(end - begin) / (double)(size_t)MEM_LINE_ACCESSES;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, MEM_LINE_ACCESSES);
         }
         lb_bench_cool(cfg);
 
@@ -1051,10 +1025,7 @@ lb_status_t mem_assoc_run(const lb_cfg_t *cfg)
                     uint64_t end = pal_now_ns();
 
                     g_mem_sink = sink;
-                    if (end <= begin) {
-                        end = begin + 1u;
-                    }
-                    samples[repeat] = (double)(end - begin) / (double)accesses;
+                    samples[repeat] = lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
                 }
                 lb_bench_cool(cfg);
 
@@ -1104,10 +1075,7 @@ static double mem_pattern_ns_per_access(const uint8_t *buf, size_t length,
     uint64_t end = pal_now_ns();
 
     g_mem_sink = sum;
-    if (end <= begin) {
-        end = begin + 1u;
-    }
-    return (double)(end - begin) / (double)accesses;
+    return lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
 }
 
 lb_status_t mem_prefetch_run(const lb_cfg_t *cfg)
@@ -1213,10 +1181,7 @@ lb_status_t mem_prefetch_run(const lb_cfg_t *cfg)
                 uint64_t end = pal_now_ns();
 
                 g_mem_sink = sink;
-                if (end <= begin) {
-                    end = begin + 1u;
-                }
-                samples[repeat] = (double)(end - begin) / (double)accesses;
+                samples[repeat] = lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
             } else {
                 samples[repeat] =
                     mem_pattern_ns_per_access(buf, buffer_bytes, &patterns[case_index], accesses);

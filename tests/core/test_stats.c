@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "stats.h"
+#include "../test_common.h"
 
 #define TEST_STEP_TOLERANCE 1e-9
 
@@ -15,11 +16,7 @@ static int g_failures = 0;
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stderr, &g_checks, &g_failures, condition, name);
 }
 
 static bool approx(double actual, double expected)

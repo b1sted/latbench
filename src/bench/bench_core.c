@@ -36,7 +36,7 @@
 #define CORE_MLP_MAX_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
 #define CORE_MLP_MAX_CHAINS 24u
 #define CORE_MLP_NODE_BYTES 64u
-#define CORE_MLP_NODE_PAD (CORE_MLP_NODE_BYTES - sizeof(void *))
+#define CORE_MLP_NODE_PAD (CORE_MLP_NODE_BYTES - sizeof(lb_chase_node_t))
 #define CORE_MLP_ITERATIONS UINT64_C(262144)
 #define CORE_MLP_REPEATS 3u
 #define CORE_MLP_GAIN_MIN_PCT 5.0
@@ -69,7 +69,7 @@ typedef uint64_t (*core_stlf_fn_t)(uint8_t *buf, size_t page_size, uint64_t iter
                                    size_t offset);
 
 typedef struct core_node_t {
-    struct core_node_t *next;
+    lb_chase_node_t head;
     /* Structural padding: fixes the node stride at one cache line. */
     uint8_t pad[CORE_MLP_NODE_PAD]; /* cppcheck-suppress unusedStructMember */
 } core_node_t;
@@ -339,13 +339,7 @@ static double core_ilp_sample(core_ilp_fn_t fn, uint64_t iterations, size_t chai
     const double ops = (double)iterations * (double)chains;
 
     g_core_sink = sink;
-    if (end <= begin) {
-        end = begin + 1u;
-    }
-    if (!(ops > 0.0)) {
-        return 0.0;
-    }
-    return (double)(end - begin) / ops;
+    return lb_bench_ns_per_op(begin, end, (uint64_t)ops);
 }
 
 static void core_ilp_table(const lb_cfg_t *cfg, const char *type, const core_ilp_fn_t fns[],
@@ -419,7 +413,7 @@ lb_status_t core_ilp_run(const lb_cfg_t *cfg)
 /* ---------------------------------------------------------------- core mlp */
 
 static lb_status_t core_mlp_build(core_node_t *nodes, size_t node_count, size_t chains,
-                                  size_t *indices, const core_node_t *starts[])
+                                  size_t *indices, const lb_chase_node_t *starts[])
 {
     size_t group = 0u;
     size_t chain = 0u;
@@ -446,17 +440,17 @@ static lb_status_t core_mlp_build(core_node_t *nodes, size_t node_count, size_t 
             core_node_t *const node = &nodes[chain + (i * chains)];
             core_node_t *const next = &nodes[chain + (indices[i] * chains)];
 
-            node->next = next;
+            node->head.next = &next->head;
         }
-        starts[chain] = &nodes[chain];
+        starts[chain] = &nodes[chain].head;
     }
     return LB_STATUS_OK;
 }
 
-static PAL_NOINLINE PAL_NO_VECTORIZE uint64_t core_mlp_chase(const core_node_t *const *starts,
+static PAL_NOINLINE PAL_NO_VECTORIZE uint64_t core_mlp_chase(const lb_chase_node_t *const *starts,
                                                              size_t chains, uint64_t iterations)
 {
-    const core_node_t *p[CORE_MLP_MAX_CHAINS] = {NULL};
+    const lb_chase_node_t *p[CORE_MLP_MAX_CHAINS] = {NULL};
     uint64_t acc = 0u;
     uint64_t i = 0u;
     size_t chain = 0u;
@@ -480,7 +474,8 @@ static PAL_NOINLINE PAL_NO_VECTORIZE uint64_t core_mlp_chase(const core_node_t *
     return acc;
 }
 
-static double core_mlp_sample(const core_node_t *const starts[], size_t chains, uint64_t iterations)
+static double core_mlp_sample(const lb_chase_node_t *const starts[], size_t chains,
+                              uint64_t iterations)
 {
     const uint64_t begin = pal_now_ns();
     const uint64_t sink = core_mlp_chase(starts, chains, iterations);
@@ -488,13 +483,7 @@ static double core_mlp_sample(const core_node_t *const starts[], size_t chains, 
     const double accesses = (double)iterations * (double)chains;
 
     g_core_sink = sink;
-    if (end <= begin) {
-        end = begin + 1u;
-    }
-    if (!(accesses > 0.0)) {
-        return 0.0;
-    }
-    return (double)(end - begin) / accesses;
+    return lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
 }
 
 lb_status_t core_mlp_run(const lb_cfg_t *cfg)
@@ -502,7 +491,7 @@ lb_status_t core_mlp_run(const lb_cfg_t *cfg)
     pal_mem_t *arena = NULL;
     core_node_t *nodes = NULL;
     size_t *indices = NULL;
-    const core_node_t *starts[CORE_MLP_MAX_CHAINS] = {NULL};
+    const lb_chase_node_t *starts[CORE_MLP_MAX_CHAINS] = {NULL};
     double throughput[CORE_MLP_MAX_CHAINS] = {0.0};
     uint64_t iterations = 0u;
     size_t repeats = 0u;
@@ -677,10 +666,7 @@ static double core_align_sample(const uint8_t *buf, size_t offset, uint64_t mask
     uint64_t end = pal_now_ns();
 
     g_core_sink = sink;
-    if (end <= begin) {
-        end = begin + 1u;
-    }
-    return (double)(end - begin) / (double)iterations;
+    return lb_bench_ns_per_op(begin, end, iterations);
 }
 
 lb_status_t core_align_run(const lb_cfg_t *cfg)
@@ -704,9 +690,7 @@ lb_status_t core_align_run(const lb_cfg_t *cfg)
     iterations = cfg->fast ? CORE_ALIGN_FAST_ITERATIONS : CORE_ALIGN_ITERATIONS;
     repeats = cfg->fast ? CORE_FAST_REPEATS : CORE_ALIGN_REPEATS;
 
-    page_size = pal_page_size();
-    if (page_size == 0u) {
-        tty_err("cannot determine the system page size");
+    if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
     if (page_size > (SIZE_MAX / 3u)) {
@@ -953,10 +937,7 @@ static double core_stlf_sample(core_stlf_fn_t fn, uint8_t *buf, size_t page_size
     uint64_t end = pal_now_ns();
 
     g_core_sink = sink;
-    if (end <= begin) {
-        end = begin + 1u;
-    }
-    return (double)(end - begin) / (double)iterations;
+    return lb_bench_ns_per_op(begin, end, iterations);
 }
 
 lb_status_t core_stlf_run(const lb_cfg_t *cfg)

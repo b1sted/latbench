@@ -8,6 +8,7 @@
 #include "auto.h"
 #include "passport.h"
 #include "types.h"
+#include "../test_common.h"
 
 /* Capture files live in the working directory so the test binary is portable. */
 #define TEST_CAPTURE_CSV "test_auto_capture.csv"
@@ -17,62 +18,6 @@
 #define TEST_CSV_HEADER "module,subtest,metric,value,unit\n"
 #define TEST_PASSPORT_PREFIX "auto,passport,"
 #define TEST_PASSPORT_PREFIX_LEN 14u
-
-static bool capture_start(const char *path)
-{
-    return freopen(path, "w", stdout) != NULL;
-}
-
-static size_t capture_read(const char *path, char *out, size_t capacity)
-{
-    FILE *stream = NULL;
-    size_t bytes = 0u;
-
-    if (out == NULL || capacity == 0u) {
-        return 0u;
-    }
-    out[0] = '\0';
-    (void)fflush(stdout);
-
-    stream = fopen(path, "r");
-    if (stream == NULL) {
-        return 0u;
-    }
-    bytes = fread(out, 1u, capacity - 1u, stream);
-    out[bytes] = '\0';
-    (void)fclose(stream);
-    return bytes;
-}
-
-static bool csv_has_fixed_columns(const char *text, size_t columns)
-{
-    const char *line = text;
-
-    if (text == NULL || columns == 0u) {
-        return false;
-    }
-
-    while (*line != '\0') {
-        const char *end = strchr(line, '\n');
-        const size_t length = (end != NULL) ? (size_t)(end - line) : strlen(line);
-        size_t commas = 0u;
-        size_t i = 0u;
-
-        for (i = 0u; i < length; i++) {
-            if (line[i] == ',') {
-                commas++;
-            }
-        }
-        if (length > 0u && commas != (columns - 1u)) {
-            return false;
-        }
-        if (end == NULL) {
-            break;
-        }
-        line = end + 1;
-    }
-    return true;
-}
 
 static bool csv_rows_are_passport(const char *text)
 {
@@ -134,13 +79,13 @@ static int test_auto_csv(void)
     cfg.suppress_drift_warn = true;
     cfg.os_ctx_mode = LB_OS_CTX_BOTH;
 
-    captured = capture_start(TEST_CAPTURE_CSV);
+    captured = test_capture_start(TEST_CAPTURE_CSV);
     status = lb_auto_run(&cfg);
     if (!captured) {
         fprintf(stderr, "FAIL: cannot capture auto CSV stdout\n");
         failures++;
     } else {
-        (void)capture_read(TEST_CAPTURE_CSV, output, sizeof(output));
+        (void)test_capture_read(TEST_CAPTURE_CSV, output, sizeof(output), true);
     }
 
     if (status != LB_STATUS_OK) {
@@ -175,7 +120,7 @@ static int test_auto_csv(void)
             fprintf(stderr, "FAIL: auto CSV emits more than one header\n");
             failures++;
         }
-        if (!csv_has_fixed_columns(output, TEST_CSV_COLUMNS)) {
+        if (!test_csv_has_columns(output, TEST_CSV_COLUMNS)) {
             fprintf(stderr, "FAIL: auto CSV has a row without five columns\n");
             failures++;
         }
@@ -239,13 +184,13 @@ static int test_auto_tty(void)
     cfg.suppress_drift_warn = true;
     cfg.os_ctx_mode = LB_OS_CTX_BOTH;
 
-    captured = capture_start(TEST_CAPTURE_TTY);
+    captured = test_capture_start(TEST_CAPTURE_TTY);
     status = lb_auto_run(&cfg);
     if (!captured) {
         fprintf(stderr, "FAIL: cannot capture auto TTY stdout\n");
         failures++;
     } else {
-        (void)capture_read(TEST_CAPTURE_TTY, output, sizeof(output));
+        (void)test_capture_read(TEST_CAPTURE_TTY, output, sizeof(output), true);
     }
 
     if (status != LB_STATUS_OK) {

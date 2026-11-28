@@ -696,6 +696,36 @@ static void pal_os_sd_worker(void *arg)
     ctx->sink = sum;
 }
 
+static bool pal_os_sd_flip_loop(uint8_t *page, volatile uint8_t *vpage, size_t page_size,
+                                uint32_t iterations, uint64_t *elapsed_ns, uint64_t *ops)
+{
+    uint32_t i = 0u;
+    uint32_t completed = 0u;
+    uint64_t start = 0u;
+    uint64_t end = 0u;
+
+    start = pal_now_ns();
+    for (i = 0u; i < iterations; i++) {
+        if (mprotect(page, page_size, PROT_READ) != 0) {
+            break;
+        }
+        (void)vpage[0];
+        if (mprotect(page, page_size, PROT_READ | PROT_WRITE) != 0) {
+            break;
+        }
+        vpage[0] = (uint8_t)(vpage[0] + 1u);
+        completed++;
+    }
+    end = pal_now_ns();
+
+    if (completed == 0u) {
+        return false;
+    }
+    *elapsed_ns = (end >= start) ? (end - start) : 0u;
+    *ops = (uint64_t)completed * 2u;
+    return true;
+}
+
 lb_status_t pal_os_shootdown(uint32_t iterations, pal_os_shootdown_result_t *out)
 {
     const size_t page_size = pal_page_size();
@@ -710,9 +740,6 @@ lb_status_t pal_os_shootdown(uint32_t iterations, pal_os_shootdown_result_t *out
     pal_thread_t *threads[PAL_OS_SD_MAX_THREADS] = {0};
     uint32_t background = 0u;
     uint32_t i = 0u;
-    uint32_t completed = 0u;
-    uint64_t start = 0u;
-    uint64_t end = 0u;
     uint64_t deadline = 0u;
     lb_status_t status = LB_STATUS_ERROR;
 
@@ -748,25 +775,10 @@ lb_status_t pal_os_shootdown(uint32_t iterations, pal_os_shootdown_result_t *out
     vpage[0] = 0x5au;
     vpage[1] = 0xa5u;
 
-    start = pal_now_ns();
-    for (i = 0u; i < iterations; i++) {
-        if (mprotect(page, page_size, PROT_READ) != 0) {
-            break;
-        }
-        (void)vpage[0];
-        if (mprotect(page, page_size, PROT_READ | PROT_WRITE) != 0) {
-            break;
-        }
-        vpage[0] = (uint8_t)(vpage[0] + 1u);
-        completed++;
-    }
-    end = pal_now_ns();
-
-    if (completed == 0u) {
+    if (!pal_os_sd_flip_loop(page, vpage, page_size, iterations, &out->single_ns,
+                             &out->single_ops)) {
         goto cleanup;
     }
-    out->single_ns = (end >= start) ? (end - start) : 0u;
-    out->single_ops = (uint64_t)completed * 2u;
 
     if (cpu_count < 2u) {
         out->multi_skipped = true;
@@ -802,26 +814,9 @@ lb_status_t pal_os_shootdown(uint32_t iterations, pal_os_shootdown_result_t *out
         }
     }
 
-    completed = 0u;
-    start = pal_now_ns();
-    for (i = 0u; i < iterations; i++) {
-        if (mprotect(page, page_size, PROT_READ) != 0) {
-            break;
-        }
-        (void)vpage[0];
-        if (mprotect(page, page_size, PROT_READ | PROT_WRITE) != 0) {
-            break;
-        }
-        vpage[0] = (uint8_t)(vpage[0] + 1u);
-        completed++;
-    }
-    end = pal_now_ns();
-
-    if (completed == 0u) {
+    if (!pal_os_sd_flip_loop(page, vpage, page_size, iterations, &out->multi_ns, &out->multi_ops)) {
         goto cleanup;
     }
-    out->multi_ns = (end >= start) ? (end - start) : 0u;
-    out->multi_ops = (uint64_t)completed * 2u;
     status = LB_STATUS_OK;
 
 cleanup:

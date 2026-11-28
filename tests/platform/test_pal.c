@@ -15,6 +15,7 @@
 #include "pal/compiler.h"
 #include "pal/pal.h"
 #include "pal/pal_os.h"
+#include "../test_common.h"
 
 #define PAL_TEST_THREAD_VALUE 0x5a5a5a5au
 
@@ -41,11 +42,7 @@ PAL_NO_VECTORIZE PAL_NOINLINE static uint32_t pal_test_scalar_sum(const uint32_t
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stderr, &g_checks, &g_failures, condition, name);
 }
 
 static void test_now_ns(void)
