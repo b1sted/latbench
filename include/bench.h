@@ -74,6 +74,8 @@ lb_status_t core_ilp_run(const lb_cfg_t *cfg);
 lb_status_t core_mlp_run(const lb_cfg_t *cfg);
 lb_status_t core_align_run(const lb_cfg_t *cfg);
 lb_status_t core_stlf_run(const lb_cfg_t *cfg);
+lb_status_t core_op_run(const lb_cfg_t *cfg);
+lb_status_t core_rob_run(const lb_cfg_t *cfg);
 
 /* Branch predictor, RSB, and BTB subtests, implemented in bench_branch.c. */
 lb_status_t br_hist_run(const lb_cfg_t *cfg);
@@ -109,5 +111,6 @@ size_t mem_assoc_knee(const double *row, size_t limit, double *ratio_out);
 bool br_rsb_detect_threshold(const uint64_t *depths, const double *ns_per_call, size_t count,
                              size_t *base_index_out, size_t *threshold_index_out);
 uint32_t topo_fs_estimate_line_offsets(const size_t *offsets, const double *samples, size_t count);
+bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count, size_t *rob_out);
 
 #endif /* LB_BENCH_H */

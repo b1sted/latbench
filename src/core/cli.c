@@ -40,6 +40,8 @@ static const lb_subtest_t CORE_SUBTESTS[] = {
     {"mlp", "parallel pointer-chase throughput and memory-level parallelism", core_mlp_run},
     {"align", "unaligned read latency inside and across a cache line", core_align_run},
     {"stlf", "store-to-load forwarding latency and 4K aliasing", core_stlf_run},
+    {"op", "pure dependent latency of load-to-use, imul, idiv, fdiv, fsqrt", core_op_run},
+    {"rob", "reorder buffer capacity from two independent DRAM misses", core_rob_run},
 };
 
 static const lb_subtest_t BRANCH_SUBTESTS[] = {

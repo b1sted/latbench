@@ -39,6 +39,8 @@ static const lb_auto_probe_t AUTO_PROBES[] = {
     {"core", "mlp", core_mlp_run},
     {"core", "align", core_align_run},
     {"core", "stlf", core_stlf_run},
+    {"core", "op", core_op_run},
+    {"core", "rob", core_rob_run},
     {"branch", "hist", br_hist_run},
     {"branch", "rsb", br_rsb_run},
     {"branch", "btb", br_btb_run},
@@ -186,6 +188,16 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     } else {
         tty_kv(cfg, "ALU/FPU ILP", "not detected");
     }
+    if (p->l1_load_ns > 0.0) {
+        tty_kv(cfg, "L1 load-to-use", "%.2f ns", p->l1_load_ns);
+    } else {
+        tty_kv(cfg, "L1 load-to-use", "not detected");
+    }
+    if (p->rob_entries > 0u) {
+        tty_kv(cfg, "ROB est.", "~%" PRIu32 " entries", p->rob_entries);
+    } else {
+        tty_kv(cfg, "ROB est.", "not detected");
+    }
     if (p->stlf_stall_ns > 0.0) {
         tty_kv(cfg, "STLF stall", "%.2f ns (%s)", p->stlf_stall_ns,
                auto_text(p->stlf_variant, "4B @ +1"));
@@ -291,6 +303,8 @@ static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_csv_row(cfg, "auto,passport,alu_ilp_speedup,%.3f,x", p->alu_ilp_speedup);
     tty_csv_row(cfg, "auto,passport,fpu_ilp_chains,%" PRIu32 ",chains", p->fpu_ilp_chains);
     tty_csv_row(cfg, "auto,passport,fpu_ilp_speedup,%.3f,x", p->fpu_ilp_speedup);
+    tty_csv_row(cfg, "auto,passport,l1_load_ns,%.3f,ns", p->l1_load_ns);
+    tty_csv_row(cfg, "auto,passport,rob_entries,%" PRIu32 ",entries", p->rob_entries);
     tty_csv_row(cfg, "auto,passport,stlf_stall,%.3f,ns", p->stlf_stall_ns);
     tty_csv_row(cfg, "auto,passport,stlf_variant,%s,text", auto_text(p->stlf_variant, "none"));
     tty_csv_row(cfg, "auto,passport,rsb,%" PRIu64 ",frames", p->rsb_frames);

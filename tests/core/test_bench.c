@@ -157,6 +157,59 @@ static void test_sys_freq(void)
     check_true(sys_freq_measure_ghz(&cfg) > 0.0, "sys_freq_measure_ghz returns positive GHz");
 }
 
+static void test_core_rob_estimator(void)
+{
+    static const size_t OPS[16] = {
+        12u, 44u, 76u, 108u, 140u, 172u, 204u, 236u, 268u, 332u, 396u, 460u, 524u, 588u, 652u, 780u,
+    };
+    static const double SKYLAKE[16] = {
+        65.0,  65.0,  65.0,  66.0,  67.0,  68.0,  72.0,  118.0,
+        124.0, 128.0, 130.0, 132.0, 134.0, 135.0, 136.0, 138.0,
+    };
+    static const double RAPTOR[16] = {
+        64.0, 64.0, 64.0, 65.0, 66.0,  67.0,  69.0,  71.0,
+        74.0, 78.0, 82.0, 86.0, 126.0, 130.0, 133.0, 138.0,
+    };
+    static const double ZEN4[16] = {
+        125.82, 177.93, 180.81, 180.70, 171.32, 174.57, 182.93, 179.89,
+        188.23, 329.24, 342.63, 342.31, 347.04, 342.16, 350.93, 363.12,
+    };
+    static const double IN_ORDER[16] = {
+        430.0, 456.0, 481.0, 507.0, 532.0, 558.0, 584.0, 609.0,
+        635.0, 686.0, 737.0, 788.0, 840.0, 891.0, 942.0, 1044.0,
+    };
+    static const double FLAT[16] = {
+        65.0, 65.1, 65.0, 64.9, 65.2, 65.0, 65.1, 65.0,
+        65.2, 65.1, 65.0, 65.2, 65.1, 65.0, 65.1, 65.2,
+    };
+    static const double LINEAR_CACHE[16] = {
+        9.84,  9.16,  10.85, 13.83, 17.08, 20.38, 23.57, 26.58,
+        29.89, 36.23, 42.67, 48.33, 55.05, 61.15, 66.98, 79.60,
+    };
+    static const double IN_ORDER_STEP[16] = {
+        264.50, 370.59, 486.82, 500.71, 510.70,  547.05,  580.30,  625.43,
+        665.42, 753.10, 825.48, 882.23, 1560.21, 1600.60, 1655.06, 1817.03,
+    };
+    size_t rob = 0u;
+
+    check_true(core_rob_detect(OPS, SKYLAKE, 16u, &rob) && rob == 236u,
+               "core_rob detects Skylake-scale ROB transition");
+    check_true(core_rob_detect(OPS, RAPTOR, 16u, &rob) && rob == 524u,
+               "core_rob detects Raptor-scale ROB transition");
+    check_true(core_rob_detect(OPS, ZEN4, 16u, &rob) && rob == 332u,
+               "core_rob detects Zen 4 320-filler ROB transition");
+    check_true(!core_rob_detect(OPS, IN_ORDER, 16u, &rob),
+               "core_rob rejects linear in-order filler ramp");
+    check_true(!core_rob_detect(OPS, LINEAR_CACHE, 16u, &rob),
+               "core_rob rejects linear cache-resident filler ramp");
+    check_true(!core_rob_detect(OPS, IN_ORDER_STEP, 16u, &rob),
+               "core_rob rejects noisy in-order curve");
+    check_true(!core_rob_detect(OPS, FLAT, 16u, &rob), "core_rob rejects flat curve");
+    check_true(!core_rob_detect(NULL, FLAT, 16u, &rob), "core_rob rejects NULL ops");
+    check_true(!core_rob_detect(OPS, NULL, 16u, &rob), "core_rob rejects NULL latencies");
+    check_true(!core_rob_detect(OPS, FLAT, 3u, &rob), "core_rob rejects count < 4");
+}
+
 int main(void)
 {
     test_mem_line_estimator();
@@ -164,6 +217,7 @@ int main(void)
     test_topo_fs_estimator();
     test_br_rsb_estimator();
     test_sys_freq();
+    test_core_rob_estimator();
 
     printf("test_bench: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

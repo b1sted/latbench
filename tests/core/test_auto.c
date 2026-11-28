@@ -114,6 +114,10 @@ static int test_auto_csv(void)
         fprintf(stderr, "FAIL: auto did not publish the effective clock frequency\n");
         failures++;
     }
+    if (!(passport->l1_load_ns > 0.0)) {
+        fprintf(stderr, "FAIL: auto did not publish L1 load-to-use latency\n");
+        failures++;
+    }
 
     if (captured) {
         if (strstr(output, TEST_CSV_HEADER) != output) {
@@ -150,6 +154,14 @@ static int test_auto_csv(void)
         }
         if (strstr(output, "auto,passport,freq_ghz,") == NULL) {
             fprintf(stderr, "FAIL: auto CSV has no effective frequency row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,l1_load_ns,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no l1_load_ns row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,rob_entries,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no rob_entries row\n");
             failures++;
         }
         if (strstr(output, "auto,passport,l1d_ns,") == NULL) {

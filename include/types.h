@@ -83,6 +83,8 @@ typedef struct lb_passport_t {
     uint32_t fpu_ilp_chains;
     double alu_ilp_speedup;
     double fpu_ilp_speedup;
+    double l1_load_ns;
+    uint32_t rob_entries;
     double stlf_stall_ns;
     const char *stlf_variant;
     uint64_t rsb_frames;
