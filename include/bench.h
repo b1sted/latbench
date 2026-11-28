@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "pal/compiler.h"
 #include "types.h"
 
 /*
@@ -54,6 +55,9 @@ const lb_module_t *lb_bench_modules(size_t *count);
 lb_status_t sys_info_run(const lb_cfg_t *cfg);
 lb_status_t sys_timer_run(const lb_cfg_t *cfg);
 lb_status_t sys_throttle_run(const lb_cfg_t *cfg);
+lb_status_t sys_freq_run(const lb_cfg_t *cfg);
+PAL_NOINLINE uint32_t sys_freq_chain(uint64_t iterations);
+double sys_freq_measure_ghz(const lb_cfg_t *cfg);
 
 /* Cache subtests, implemented in src/bench/bench_mem.c. */
 lb_status_t mem_size_run(const lb_cfg_t *cfg);

@@ -20,6 +20,7 @@ static const lb_subtest_t SYS_SUBTESTS[] = {
     {"info", "platform limits and runtime settings", sys_info_run},
     {"timer", "clock resolution and pal_now_ns() overhead", sys_timer_run},
     {"throttle", "5-10 s sustained-load turbo and throttle decay", sys_throttle_run},
+    {"freq", "effective core clock frequency from a 1-cycle add chain", sys_freq_run},
 };
 
 static const lb_subtest_t MEM_SUBTESTS[] = {

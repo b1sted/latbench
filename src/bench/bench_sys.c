@@ -12,6 +12,8 @@
 #include "defs.h"
 #include "pal/compiler.h"
 #include "pal/pal.h"
+#include "passport.h"
+#include "stats.h"
 #include "tty.h"
 #include "types.h"
 
@@ -24,6 +26,25 @@
 #define SYS_THROTTLE_INTERVAL_MS 500u
 #define SYS_THROTTLE_SHORT_INTERVALS 10u
 #define SYS_THROTTLE_LONG_INTERVALS 20u
+
+/* sys freq: calibrated 1-cycle dependent integer add chain (64 adds/iter). */
+#define SYS_FREQ_OPS_PER_ITER 64u
+#define SYS_FREQ_CALIB_MIN_ITERS UINT64_C(4096)
+#define SYS_FREQ_CALIB_MAX_ITERS UINT64_C(8388608)
+#define SYS_FREQ_CALIB_TARGET_NS UINT64_C(1000000)
+#define SYS_FREQ_MAX_ITERS UINT64_C(67108864)
+#define SYS_FREQ_DEFAULT_MS 20u
+#define SYS_FREQ_FAST_MS 10u
+#define SYS_FREQ_REPEATS 5u
+#define SYS_FREQ_FAST_REPEATS 3u
+
+#define SYS_FREQ_STEP(x)                                                                           \
+    do {                                                                                           \
+        (x) += 1u;                                                                                 \
+        PAL_KEEP_INT(x);                                                                           \
+    } while (0)
+
+static volatile uint64_t g_sys_sink = 0u;
 
 static uint64_t sys_bytes_to_mib(uint64_t bytes)
 {
@@ -309,5 +330,160 @@ lb_status_t sys_throttle_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "sys,throttle,drop,%.1f,percent", 100.0 - min_pct);
     tty_csv_row(cfg, "sys,throttle,final,%.1f,percent", final_pct);
 
+    return LB_STATUS_OK;
+}
+
+PAL_NOINLINE uint32_t sys_freq_chain(uint64_t iterations)
+{
+    uint32_t x = UINT32_C(1);
+    uint64_t i = 0u;
+
+    for (i = 0u; i < iterations; i++) {
+        LB_UNROLL_8(SYS_FREQ_STEP(x));
+        LB_UNROLL_8(SYS_FREQ_STEP(x));
+        LB_UNROLL_8(SYS_FREQ_STEP(x));
+        LB_UNROLL_8(SYS_FREQ_STEP(x));
+        LB_UNROLL_8(SYS_FREQ_STEP(x));
+        LB_UNROLL_8(SYS_FREQ_STEP(x));
+        LB_UNROLL_8(SYS_FREQ_STEP(x));
+        LB_UNROLL_8(SYS_FREQ_STEP(x));
+    }
+
+    PAL_BARRIER();
+    g_sys_sink = (uint64_t)x;
+    return x;
+}
+
+static uint32_t sys_freq_target_ms(const lb_cfg_t *cfg)
+{
+    uint32_t target_ms = SYS_FREQ_DEFAULT_MS;
+
+    if (cfg != NULL && cfg->batch_ms > 0u) {
+        target_ms = cfg->batch_ms;
+    }
+    if (cfg != NULL && cfg->fast && target_ms > SYS_FREQ_FAST_MS) {
+        target_ms = SYS_FREQ_FAST_MS;
+    }
+    return target_ms;
+}
+
+static uint64_t sys_freq_calibrate_iters(uint32_t target_ms)
+{
+    const uint64_t target_ns = (uint64_t)target_ms * UINT64_C(1000000);
+    uint64_t chunk = SYS_FREQ_CALIB_MIN_ITERS;
+    uint64_t elapsed = 0u;
+    uint64_t scaled = 0u;
+
+    while (chunk <= SYS_FREQ_CALIB_MAX_ITERS) {
+        const uint64_t begin = pal_now_ns();
+        const uint32_t sink = sys_freq_chain(chunk);
+        const uint64_t end = pal_now_ns();
+
+        g_sys_sink = (uint64_t)sink;
+        elapsed = (end > begin) ? (end - begin) : 0u;
+        if (elapsed >= SYS_FREQ_CALIB_TARGET_NS || chunk == SYS_FREQ_CALIB_MAX_ITERS) {
+            break;
+        }
+        chunk *= UINT64_C(2);
+    }
+
+    if (elapsed == 0u) {
+        return SYS_FREQ_CALIB_MIN_ITERS;
+    }
+    scaled = (uint64_t)(((double)chunk * (double)target_ns) / (double)elapsed);
+    if (scaled < SYS_FREQ_CALIB_MIN_ITERS) {
+        scaled = SYS_FREQ_CALIB_MIN_ITERS;
+    }
+    if (scaled > SYS_FREQ_MAX_ITERS) {
+        scaled = SYS_FREQ_MAX_ITERS;
+    }
+    return scaled;
+}
+
+double sys_freq_measure_ghz(const lb_cfg_t *cfg)
+{
+    const uint32_t target_ms = sys_freq_target_ms(cfg);
+    const uint64_t iters = sys_freq_calibrate_iters(target_ms);
+    const uint64_t ops = iters * (uint64_t)SYS_FREQ_OPS_PER_ITER;
+    double samples[SYS_FREQ_FAST_REPEATS] = {0.0};
+    size_t repeat = 0u;
+    double p10_ns = 0.0;
+
+    for (repeat = 0u; repeat < SYS_FREQ_FAST_REPEATS; repeat++) {
+        const uint64_t begin = pal_now_ns();
+        const uint32_t sink = sys_freq_chain(iters);
+        const uint64_t end = pal_now_ns();
+
+        g_sys_sink = (uint64_t)sink;
+        samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+    }
+    p10_ns = stats_percentile(samples, SYS_FREQ_FAST_REPEATS, STATS_NOISE_PERCENTILE);
+    return (p10_ns > 0.0) ? (1.0 / p10_ns) : 0.0;
+}
+
+lb_status_t sys_freq_run(const lb_cfg_t *cfg)
+{
+    double samples[SYS_FREQ_REPEATS] = {0.0};
+    uint32_t target_ms = 0u;
+    size_t repeats = 0u;
+    uint64_t iters = 0u;
+    uint64_t ops = 0u;
+    uint64_t baseline = 0u;
+    double p10_ns = 0.0;
+    double p50_ns = 0.0;
+    double p90_ns = 0.0;
+    double p10_ghz = 0.0;
+    double p50_ghz = 0.0;
+    double p90_ghz = 0.0;
+    size_t repeat = 0u;
+
+    if (cfg == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    lb_bench_apply_runtime(cfg);
+    target_ms = sys_freq_target_ms(cfg);
+    repeats = cfg->fast ? SYS_FREQ_FAST_REPEATS : SYS_FREQ_REPEATS;
+
+    baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
+    iters = sys_freq_calibrate_iters(target_ms);
+    ops = iters * (uint64_t)SYS_FREQ_OPS_PER_ITER;
+
+    tty_section(cfg, "Effective frequency");
+    tty_kv(cfg, "Chain", "%u dependent 1-cycle adds/iter", SYS_FREQ_OPS_PER_ITER);
+    tty_kv(cfg, "Iterations / repeats", "%" PRIu64 " / %zu", iters, repeats);
+    tty_blank(cfg);
+    tty_header(cfg, "  %-14s %12s %12s", "Metric", "ns/cycle", "GHz");
+    tty_csv_row(cfg, "module,subtest,metric,value,unit");
+
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        const uint64_t begin = pal_now_ns();
+        const uint32_t sink = sys_freq_chain(iters);
+        const uint64_t end = pal_now_ns();
+
+        g_sys_sink = (uint64_t)sink;
+        samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+    }
+    lb_bench_cool(cfg);
+
+    p10_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    p50_ns = stats_percentile(samples, repeats, 50.0);
+    p90_ns = stats_percentile(samples, repeats, 90.0);
+    p10_ghz = (p10_ns > 0.0) ? (1.0 / p10_ns) : 0.0;
+    p50_ghz = (p50_ns > 0.0) ? (1.0 / p50_ns) : 0.0;
+    p90_ghz = (p90_ns > 0.0) ? (1.0 / p90_ns) : 0.0;
+
+    lb_passport_mutable()->freq_ghz = p10_ghz;
+
+    tty_header(cfg, "  %-14s %12.4f %12.3f", "p10 (peak)", p10_ns, p10_ghz);
+    tty_header(cfg, "  %-14s %12.4f %12.3f", "p50 (median)", p50_ns, p50_ghz);
+    tty_header(cfg, "  %-14s %12.4f %12.3f", "p90", p90_ns, p90_ghz);
+
+    tty_csv_row(cfg, "sys,freq,freq_ghz,%.3f,ghz", p10_ghz);
+    tty_csv_row(cfg, "sys,freq,freq_p50_ghz,%.3f,ghz", p50_ghz);
+    tty_csv_row(cfg, "sys,freq,ns_per_cycle,%.4f,ns", p10_ns);
+
+    tty_blank(cfg);
+    lb_bench_canary_finish(cfg, baseline, true);
     return LB_STATUS_OK;
 }

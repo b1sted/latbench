@@ -110,6 +110,10 @@ static int test_auto_csv(void)
         fprintf(stderr, "FAIL: auto did not publish the RAM latency\n");
         failures++;
     }
+    if (!(passport->freq_ghz > 0.0)) {
+        fprintf(stderr, "FAIL: auto did not publish the effective clock frequency\n");
+        failures++;
+    }
 
     if (captured) {
         if (strstr(output, TEST_CSV_HEADER) != output) {
@@ -142,6 +146,10 @@ static int test_auto_csv(void)
         }
         if (strstr(output, TEST_PASSPORT_PREFIX) == NULL) {
             fprintf(stderr, "FAIL: auto CSV contains no passport records\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,freq_ghz,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no effective frequency row\n");
             failures++;
         }
         if (strstr(output, "auto,passport,l1d_ns,") == NULL) {
@@ -202,7 +210,8 @@ static int test_auto_tty(void)
             fprintf(stderr, "FAIL: auto TTY output lacks Passport heading\n");
             failures++;
         }
-        if (strstr(output, "Logical CPUs") == NULL || strstr(output, "RAM lat") == NULL) {
+        if (strstr(output, "Logical CPUs") == NULL || strstr(output, "Clock est.") == NULL ||
+            strstr(output, "RAM lat") == NULL) {
             fprintf(stderr, "FAIL: auto TTY output lacks expected Passport fields\n");
             failures++;
         }

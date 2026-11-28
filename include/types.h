@@ -66,6 +66,7 @@ typedef struct lb_passport_t {
     size_t page_size;
     uint64_t ram_bytes;
     uint32_t cpu_count;
+    double freq_ghz;
 
     uint64_t l1d_bytes;
     double l1d_ns;

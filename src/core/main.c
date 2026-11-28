@@ -46,6 +46,13 @@
 #define LB_SELFTEST_ILP_MUL UINT64_C(6364136223846793005)
 #define LB_SELFTEST_ILP_ADD UINT64_C(1)
 
+/* Effective-frequency chain sanity: 64 dependent adds must not fold away. */
+#define LB_SELFTEST_FREQ_ITERS UINT64_C(131072)
+#define LB_SELFTEST_FREQ_OPS_PER_ITER UINT64_C(64)
+#define LB_SELFTEST_FREQ_ROUNDS 3u
+#define LB_SELFTEST_FREQ_RATIO_MIN 1.5
+#define LB_SELFTEST_FREQ_MAX_GHZ 25.0
+
 /* Two leading spaces plus a 22-column label: descriptions start at column 25. */
 #define HELP_LINE_FMT "  %-22s%s"
 
@@ -398,6 +405,60 @@ static bool lb_selftest_ilp_check(const lb_cfg_t *cfg)
     return true;
 }
 
+static bool lb_selftest_freq_check(const lb_cfg_t *cfg)
+{
+    const uint64_t ops = LB_SELFTEST_FREQ_ITERS * LB_SELFTEST_FREQ_OPS_PER_ITER;
+    uint64_t best_one = UINT64_MAX;
+    uint64_t best_two = UINT64_MAX;
+    double ratio = 0.0;
+    double ghz = 0.0;
+    size_t round = 0u;
+
+    (void)sys_freq_chain(LB_SELFTEST_FREQ_ITERS / UINT64_C(4));
+    for (round = 0u; round < LB_SELFTEST_FREQ_ROUNDS; round++) {
+        uint64_t begin = pal_now_ns();
+        uint64_t end = 0u;
+        uint64_t elapsed = 0u;
+
+        g_lb_selftest_sink = (uint64_t)sys_freq_chain(LB_SELFTEST_FREQ_ITERS);
+        end = pal_now_ns();
+        elapsed = (end > begin) ? (end - begin) : 0u;
+        if (elapsed > 0u && elapsed < best_one) {
+            best_one = elapsed;
+        }
+
+        begin = pal_now_ns();
+        g_lb_selftest_sink = (uint64_t)sys_freq_chain(LB_SELFTEST_FREQ_ITERS * UINT64_C(2));
+        end = pal_now_ns();
+        elapsed = (end > begin) ? (end - begin) : 0u;
+        if (elapsed > 0u && elapsed < best_two) {
+            best_two = elapsed;
+        }
+    }
+
+    if (best_one == 0u || best_two == 0u || best_one == UINT64_MAX || best_two == UINT64_MAX) {
+        tty_err("selftest: sys freq chain was optimized away");
+        return false;
+    }
+
+    ratio = (double)best_two / (double)best_one;
+    ghz = (double)ops / (double)best_one;
+    tty_header(cfg,
+               "  Sys freq: %.3f ms @ %" PRIu64 ", %.3f ms @ %" PRIu64 ", ratio %.2fx (%.2f GHz)",
+               (double)best_one / 1.0e6, LB_SELFTEST_FREQ_ITERS, (double)best_two / 1.0e6,
+               LB_SELFTEST_FREQ_ITERS * UINT64_C(2), ratio, ghz);
+
+    if (cfg->selftest_no_timing) {
+        tty_header(cfg, "  Sys freq: timing threshold skipped (--no-timing)");
+        return true;
+    }
+    if (ratio < LB_SELFTEST_FREQ_RATIO_MIN || ghz > LB_SELFTEST_FREQ_MAX_GHZ) {
+        tty_err("selftest: sys freq sanity failed (ratio %.2fx, %.2f GHz)", ratio, ghz);
+        return false;
+    }
+    return true;
+}
+
 static lb_status_t lb_selftest_run(const lb_cfg_t *cfg)
 {
     bool ok = true;
@@ -417,6 +478,9 @@ static lb_status_t lb_selftest_run(const lb_cfg_t *cfg)
         ok = false;
     }
     if (!lb_selftest_ilp_check(cfg)) {
+        ok = false;
+    }
+    if (!lb_selftest_freq_check(cfg)) {
         ok = false;
     }
 
