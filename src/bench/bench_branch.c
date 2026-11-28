@@ -191,10 +191,7 @@ static double br_hist_sample(const uint64_t *pattern, uint64_t iterations, uint6
     uint64_t end = pal_now_ns();
 
     g_br_sink = sink;
-    if (end <= begin) {
-        end = begin + 1u;
-    }
-    return (double)(end - begin) / (double)iterations;
+    return lb_bench_ns_per_op(begin, end, iterations);
 }
 
 static double br_hist_measure(const lb_cfg_t *cfg, const uint64_t *pattern, uint64_t seed,
@@ -388,10 +385,7 @@ static double br_rsb_sample(uint64_t depth, uint64_t iterations)
     uint64_t end = pal_now_ns();
 
     g_br_sink = sink;
-    if (end <= begin || calls == 0u) {
-        return 0.0;
-    }
-    return (double)(end - begin) / (double)calls;
+    return lb_bench_ns_per_op(begin, end, calls);
 }
 
 bool br_rsb_detect_threshold(const uint64_t *depths, const double *ns_per_call, size_t count,
@@ -827,10 +821,7 @@ static double br_btb_sites_sample(size_t blocks, uint64_t iterations)
     uint64_t end = pal_now_ns();
 
     g_br_sink = sink;
-    if (end <= begin || calls == 0u) {
-        return 0.0;
-    }
-    return (double)(end - begin) / (double)calls;
+    return lb_bench_ns_per_op(begin, end, calls);
 }
 
 static double br_btb_sample(size_t count, uint64_t iterations)
@@ -841,10 +832,7 @@ static double br_btb_sample(size_t count, uint64_t iterations)
     uint64_t end = pal_now_ns();
 
     g_br_sink = sink;
-    if (end <= begin || calls == 0u) {
-        return 0.0;
-    }
-    return (double)(end - begin) / (double)calls;
+    return lb_bench_ns_per_op(begin, end, calls);
 }
 
 lb_status_t br_btb_run(const lb_cfg_t *cfg)
