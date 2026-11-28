@@ -29,6 +29,7 @@ typedef struct lb_auto_probe_t {
 static const lb_auto_probe_t AUTO_PROBES[] = {
     {"sys", "info", sys_info_run},
     {"sys", "timer", sys_timer_run},
+    {"sys", "freq", sys_freq_run},
     {"mem", "size", mem_size_run},
     {"mem", "assoc", mem_assoc_run},
     {"mem", "prefetch", mem_prefetch_run},
@@ -109,6 +110,11 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
         tty_kv(cfg, "RAM", "unknown");
     }
     tty_kv(cfg, "Logical CPUs", "%" PRIu32, p->cpu_count);
+    if (p->freq_ghz > 0.0) {
+        tty_kv(cfg, "Clock est.", "%.2f GHz", p->freq_ghz);
+    } else {
+        tty_kv(cfg, "Clock est.", "not detected");
+    }
 
     tty_header(cfg, "  Cache/TLB");
     if (p->l1d_bytes > 0u) {
@@ -270,6 +276,7 @@ static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_csv_row(cfg, "auto,passport,page_size,%zu,bytes", p->page_size);
     tty_csv_row(cfg, "auto,passport,ram,%" PRIu64 ",bytes", p->ram_bytes);
     tty_csv_row(cfg, "auto,passport,cpu_count,%" PRIu32 ",count", p->cpu_count);
+    tty_csv_row(cfg, "auto,passport,freq_ghz,%.3f,ghz", p->freq_ghz);
     tty_csv_row(cfg, "auto,passport,l1d,%" PRIu64 ",bytes", p->l1d_bytes);
     tty_csv_row(cfg, "auto,passport,l1d_ways,%" PRIu32 ",ways", p->l1d_ways);
     tty_csv_row(cfg, "auto,passport,l2,%" PRIu64 ",bytes", p->l2_bytes);

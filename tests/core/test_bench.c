@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "bench.h"
+#include "types.h"
 #include "../test_common.h"
 
 static int g_checks = 0;
@@ -147,12 +148,22 @@ static void test_br_rsb_estimator(void)
                "br_rsb rejects count < 2");
 }
 
+static void test_sys_freq(void)
+{
+    lb_cfg_t cfg = {0};
+
+    cfg.fast = true;
+    cfg.batch_ms = 1u;
+    check_true(sys_freq_measure_ghz(&cfg) > 0.0, "sys_freq_measure_ghz returns positive GHz");
+}
+
 int main(void)
 {
     test_mem_line_estimator();
     test_mem_assoc_estimator();
     test_topo_fs_estimator();
     test_br_rsb_estimator();
+    test_sys_freq();
 
     printf("test_bench: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;
