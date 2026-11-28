@@ -63,6 +63,27 @@
 #define CORE_ALIGN_FAST_ITERATIONS UINT64_C(1000000)
 #define CORE_STLF_FAST_ITERATIONS UINT64_C(1000000)
 
+/* core op: pure dependent latency of L1 load-to-use, imul, idiv, fdiv, fsqrt. */
+#define CORE_OP_LOAD_NODES 64u
+#define CORE_OP_LOAD_BYTES ((size_t)CORE_OP_LOAD_NODES * (size_t)CORE_MLP_NODE_BYTES)
+#define CORE_OP_FAST_LOAD_ITERS UINT64_C(500000)
+#define CORE_OP_LOAD_ITERS UINT64_C(4000000)
+#define CORE_OP_FAST_SLOW_ITERS UINT64_C(100000)
+#define CORE_OP_SLOW_ITERS UINT64_C(500000)
+#define CORE_OP_FSQRT_UNROLL 16u
+#define CORE_OP_REPEATS 3u
+
+/* core rob: two independent L3/DRAM misses separated by N mixed int/FP fillers. */
+#define CORE_ROB_MAX_BYTES (UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024))
+#define CORE_ROB_FAST_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
+#define CORE_ROB_MIN_NODES 256u
+#define CORE_ROB_PAIRS UINT64_C(393216)
+#define CORE_ROB_FAST_PAIRS UINT64_C(262144)
+#define CORE_ROB_REPEATS 2u
+#define CORE_ROB_CHUNK_OPS 32u
+#define CORE_ROB_POINTS 16u
+#define CORE_ROB_OVERHEAD_OPS 12u
+
 typedef uint64_t (*core_ilp_fn_t)(uint64_t iterations);
 
 typedef uint64_t (*core_stlf_fn_t)(uint8_t *buf, size_t page_size, uint64_t iterations,
@@ -87,6 +108,10 @@ static const char *const CORE_STLF_NAMES[CORE_STLF_CASES] = {
     "8B @ +0", "4B @ +0", "4B @ +1", "1B @ +1", "8B @ +4", "8B @ page",
 };
 
+static const size_t CORE_ROB_CHUNKS[CORE_ROB_POINTS] = {
+    0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 18u, 20u, 24u,
+};
+
 /*
  * Volatile result sink. Every timed loop publishes its checksum here so the
  * optimizer cannot discard the dependent loads or the dirty stores.
@@ -99,6 +124,15 @@ static volatile uint64_t g_core_sink = 0u;
  * genuine data dependency from the previous load to the next address.
  */
 static volatile uint64_t g_core_zero_mask = 0u;
+
+/*
+ * Runtime divisors/multipliers loaded from volatile storage before entering
+ * timed loops so the compiler cannot replace divisions with reciprocal shifts.
+ */
+static volatile uint32_t g_core_op_imul = UINT32_C(0x9e3779b9);
+static volatile uint32_t g_core_op_idiv = UINT32_C(7);
+static volatile uint32_t g_core_op_idiv_mask = UINT32_C(0x80000000);
+static volatile double g_core_op_fdiv = 1.000000000931322574615478515625;
 
 /* ---------------------------------------------------------------- core ilp */
 
@@ -1052,6 +1086,498 @@ lb_status_t core_stlf_run(const lb_cfg_t *cfg)
     status = LB_STATUS_OK;
 
 cleanup:
+    pal_mem_free(arena);
+    return status;
+}
+
+/* ---------------------------------------------------------------- core op */
+
+#define CORE_OP_IMUL_STEP(x, mul)                                                                  \
+    do {                                                                                           \
+        (x) *= (mul);                                                                              \
+        PAL_KEEP_INT(x);                                                                           \
+    } while (0)
+
+#define CORE_OP_IDIV_STEP(x, div, high_bit)                                                        \
+    do {                                                                                           \
+        (x) = ((x) / (div)) | (high_bit);                                                          \
+        PAL_KEEP_INT(x);                                                                           \
+    } while (0)
+
+#define CORE_OP_FDIV_STEP(x, div)                                                                  \
+    do {                                                                                           \
+        (x) /= (div);                                                                              \
+        PAL_KEEP_FP(x);                                                                            \
+    } while (0)
+
+#define CORE_OP_FSQRT_STEP(x)                                                                      \
+    do {                                                                                           \
+        (x) = pal_fsqrt_f64(x);                                                                    \
+        PAL_KEEP_FP(x);                                                                            \
+    } while (0)
+
+static PAL_NOINLINE uint64_t core_op_imul_loop(uint32_t mul, uint64_t iterations)
+{
+    uint32_t x = UINT32_C(0x517cc1b7);
+    uint64_t i = 0u;
+
+    for (i = 0u; i < iterations; i++) {
+        LB_UNROLL_8(CORE_OP_IMUL_STEP(x, mul));
+    }
+
+    PAL_BARRIER();
+    g_core_sink = (uint64_t)x;
+    return g_core_sink;
+}
+
+static PAL_NOINLINE uint64_t core_op_idiv_loop(uint32_t div, uint32_t high_bit, uint64_t iterations)
+{
+    uint32_t x = UINT32_C(0x80000001);
+    uint64_t i = 0u;
+
+    if (div == 0u) {
+        div = UINT32_C(7);
+    }
+    for (i = 0u; i < iterations; i++) {
+        LB_UNROLL_8(CORE_OP_IDIV_STEP(x, div, high_bit));
+    }
+
+    PAL_BARRIER();
+    g_core_sink = (uint64_t)x;
+    return g_core_sink;
+}
+
+static PAL_NOINLINE uint64_t core_op_fdiv_loop(double div, uint64_t iterations)
+{
+    double x = 1.5;
+    uint64_t i = 0u;
+
+    if (!(div > 1.0)) {
+        div = 1.000000000931322574615478515625;
+    }
+    for (i = 0u; i < iterations; i++) {
+        LB_UNROLL_8(CORE_OP_FDIV_STEP(x, div));
+    }
+
+    PAL_BARRIER();
+    g_core_sink = (uint64_t)x;
+    return g_core_sink;
+}
+
+static PAL_NOINLINE uint64_t core_op_fsqrt_loop(uint64_t iterations)
+{
+    double x = 2.5;
+    uint64_t i = 0u;
+
+    for (i = 0u; i < iterations; i++) {
+        LB_UNROLL_8(CORE_OP_FSQRT_STEP(x));
+        LB_UNROLL_8(CORE_OP_FSQRT_STEP(x));
+        x += 1.0;
+        PAL_KEEP_FP(x);
+    }
+
+    PAL_BARRIER();
+    g_core_sink = (uint64_t)x;
+    return g_core_sink;
+}
+
+static void core_op_report(const lb_cfg_t *cfg, const char *name, const char *csv_name,
+                           double ns_per_op, double freq_ghz)
+{
+    if (freq_ghz > 0.0) {
+        const double cycles = ns_per_op * freq_ghz;
+
+        tty_header(cfg, "  %-20s %10.4f %10.2f", name, ns_per_op, cycles);
+        tty_csv_row(cfg, "core,op,%s,%.4f,%.2f", csv_name, ns_per_op, cycles);
+    } else {
+        tty_header(cfg, "  %-20s %10.4f %10s", name, ns_per_op, "n/a");
+        tty_csv_row(cfg, "core,op,%s,%.4f,0.00", csv_name, ns_per_op);
+    }
+}
+
+lb_status_t core_op_run(const lb_cfg_t *cfg)
+{
+    pal_mem_t *arena = NULL;
+    core_node_t *nodes = NULL;
+    size_t order[CORE_OP_LOAD_NODES] = {0u};
+    double samples[CORE_OP_REPEATS] = {0.0};
+    const uint64_t fast_iters =
+        cfg != NULL && cfg->fast ? CORE_OP_FAST_LOAD_ITERS : CORE_OP_LOAD_ITERS;
+    const uint64_t slow_iters =
+        cfg != NULL && cfg->fast ? CORE_OP_FAST_SLOW_ITERS : CORE_OP_SLOW_ITERS;
+    const size_t repeats = (cfg != NULL && cfg->fast) ? CORE_FAST_REPEATS : CORE_OP_REPEATS;
+    const uint32_t mul = g_core_op_imul;
+    const uint32_t div = g_core_op_idiv;
+    const uint32_t high_bit = g_core_op_idiv_mask;
+    const double fdiv = g_core_op_fdiv;
+    double freq_ghz = 0.0;
+    double load_ns = 0.0;
+    double imul_ns = 0.0;
+    double idiv_ns = 0.0;
+    double fdiv_ns = 0.0;
+    double fsqrt_ns = 0.0;
+    uint64_t baseline = 0u;
+    size_t repeat = 0u;
+    lb_status_t status = LB_STATUS_NOMEM;
+
+    if (cfg == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    lb_bench_apply_runtime(cfg);
+
+    arena = pal_mem_alloc(CORE_OP_LOAD_BYTES, lb_bench_arena_flags(cfg));
+    if (arena == NULL) {
+        tty_err("cannot allocate a %zu-byte core op buffer", CORE_OP_LOAD_BYTES);
+        return LB_STATUS_NOMEM;
+    }
+    nodes = pal_mem_data(arena);
+    if (nodes == NULL) {
+        goto cleanup;
+    }
+
+    status = lb_bench_link_strided(nodes, CORE_OP_LOAD_NODES, sizeof(*nodes), order,
+                                   UINT64_C(0x9e3779b97f4a7c15));
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
+    }
+
+    freq_ghz = cfg->auto_mode ? lb_passport_get()->freq_ghz : 0.0;
+    if (!(freq_ghz > 0.0)) {
+        freq_ghz = sys_freq_measure_ghz(cfg);
+    }
+
+    tty_section(cfg, "Operation latency");
+    if (freq_ghz > 0.0) {
+        tty_kv(cfg, "Clock reference", "%.3f GHz", freq_ghz);
+    } else {
+        tty_kv(cfg, "Clock reference", "unavailable");
+    }
+    tty_kv(cfg, "Repeats", "%zu", repeats);
+    tty_blank(cfg);
+    tty_header(cfg, "  %-20s %10s %10s", "Operation", "ns/op", "~cycles");
+    tty_csv_row(cfg, "core,op,operation,ns_per_op,cycles");
+
+    baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
+
+    (void)lb_bench_chase_hops(&nodes[0].head, fast_iters / UINT64_C(10));
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        samples[repeat] = lb_bench_chase_sample(&nodes[0].head, fast_iters);
+    }
+    load_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    lb_passport_mutable()->l1_load_ns = load_ns;
+    core_op_report(cfg, "load-to-use (L1)", "load_l1", load_ns, freq_ghz);
+
+    (void)core_op_imul_loop(mul, (fast_iters / UINT64_C(8)) / UINT64_C(10));
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        const uint64_t iters = fast_iters / UINT64_C(8);
+        const uint64_t begin = pal_now_ns();
+        const uint64_t sink = core_op_imul_loop(mul, iters);
+        const uint64_t end = pal_now_ns();
+
+        g_core_sink = sink;
+        samples[repeat] = lb_bench_ns_per_op(begin, end, iters * UINT64_C(8));
+    }
+    imul_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    core_op_report(cfg, "imul (u32)", "imul_u32", imul_ns, freq_ghz);
+
+    (void)core_op_idiv_loop(div, high_bit, (slow_iters / UINT64_C(8)) / UINT64_C(10));
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        const uint64_t iters = slow_iters / UINT64_C(8);
+        const uint64_t begin = pal_now_ns();
+        const uint64_t sink = core_op_idiv_loop(div, high_bit, iters);
+        const uint64_t end = pal_now_ns();
+
+        g_core_sink = sink;
+        samples[repeat] = lb_bench_ns_per_op(begin, end, iters * UINT64_C(8));
+    }
+    idiv_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    core_op_report(cfg, "idiv (u32)", "idiv_u32", idiv_ns, freq_ghz);
+
+    (void)core_op_fdiv_loop(fdiv, (slow_iters / UINT64_C(8)) / UINT64_C(10));
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        const uint64_t iters = slow_iters / UINT64_C(8);
+        const uint64_t begin = pal_now_ns();
+        const uint64_t sink = core_op_fdiv_loop(fdiv, iters);
+        const uint64_t end = pal_now_ns();
+
+        g_core_sink = sink;
+        samples[repeat] = lb_bench_ns_per_op(begin, end, iters * UINT64_C(8));
+    }
+    fdiv_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    core_op_report(cfg, "fdiv (f64)", "fdiv_f64", fdiv_ns, freq_ghz);
+
+    /* cppcheck-suppress knownConditionTrueFalse */
+    if (pal_fsqrt_supported()) {
+        (void)core_op_fsqrt_loop((slow_iters / CORE_OP_FSQRT_UNROLL) / UINT64_C(10));
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t iters = slow_iters / CORE_OP_FSQRT_UNROLL;
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_op_fsqrt_loop(iters);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, iters * CORE_OP_FSQRT_UNROLL);
+        }
+        fsqrt_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+        core_op_report(cfg, "fsqrt (f64)", "fsqrt_f64", fsqrt_ns, freq_ghz);
+    } else {
+        tty_header(cfg, "  %-20s %10s %10s", "fsqrt (f64)", "unsupported", "n/a");
+        tty_csv_row(cfg, "core,op,fsqrt_f64,unsupported,0.00");
+    }
+
+    tty_blank(cfg);
+    lb_bench_canary_finish(cfg, baseline, true);
+    status = LB_STATUS_OK;
+
+cleanup:
+    pal_mem_free(arena);
+    return status;
+}
+
+/* ---------------------------------------------------------------- core rob */
+
+#define CORE_ROB_FILL_8(a, b, c, d, e, f, g, h)                                                    \
+    do {                                                                                           \
+        (a) += 1u;                                                                                 \
+        (b) += 1u;                                                                                 \
+        (c) += 1u;                                                                                 \
+        (d) += 1u;                                                                                 \
+        (e) += 1.0;                                                                                \
+        (f) += 1.0;                                                                                \
+        (g) += 1.0;                                                                                \
+        (h) += 1.0;                                                                                \
+        PAL_KEEP_INT(a);                                                                           \
+        PAL_KEEP_INT(b);                                                                           \
+        PAL_KEEP_INT(c);                                                                           \
+        PAL_KEEP_INT(d);                                                                           \
+        PAL_KEEP_FP(e);                                                                            \
+        PAL_KEEP_FP(f);                                                                            \
+        PAL_KEEP_FP(g);                                                                            \
+        PAL_KEEP_FP(h);                                                                            \
+    } while (0)
+
+#define CORE_ROB_FILL_32(a, b, c, d, e, f, g, h)                                                   \
+    do {                                                                                           \
+        CORE_ROB_FILL_8(a, b, c, d, e, f, g, h);                                                   \
+        CORE_ROB_FILL_8(a, b, c, d, e, f, g, h);                                                   \
+        CORE_ROB_FILL_8(a, b, c, d, e, f, g, h);                                                   \
+        CORE_ROB_FILL_8(a, b, c, d, e, f, g, h);                                                   \
+    } while (0)
+
+static PAL_NOINLINE uint64_t core_rob_walk(const lb_chase_node_t *start_a,
+                                           const lb_chase_node_t *start_b, size_t chunks,
+                                           uint64_t pairs)
+{
+    const lb_chase_node_t *pa = start_a;
+    const lb_chase_node_t *pb = start_b;
+    uint32_t f0 = 1u;
+    uint32_t f1 = 2u;
+    uint32_t f2 = 3u;
+    uint32_t f3 = 4u;
+    double d0 = 1.0;
+    double d1 = 2.0;
+    double d2 = 3.0;
+    double d3 = 4.0;
+    uint64_t i = 0u;
+
+    for (i = 0u; i < pairs; i++) {
+        size_t k = 0u;
+
+        pa = pa->next;
+        for (k = 0u; k < chunks; k++) {
+            CORE_ROB_FILL_32(f0, f1, f2, f3, d0, d1, d2, d3);
+        }
+        pb = pb->next;
+        for (k = 0u; k < chunks; k++) {
+            CORE_ROB_FILL_32(f0, f1, f2, f3, d0, d1, d2, d3);
+        }
+    }
+
+    PAL_BARRIER();
+    g_core_sink = (uint64_t)(uintptr_t)pa ^ (uint64_t)(uintptr_t)pb ^
+                  (uint64_t)(f0 + f1 + f2 + f3) ^ (uint64_t)(d0 + d1 + d2 + d3);
+    return g_core_sink;
+}
+
+bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count, size_t *rob_out)
+{
+    double base_ns = 0.0;
+    size_t start_idx = 0u;
+    size_t i = 0u;
+
+    if (rob_out != NULL) {
+        *rob_out = 0u;
+    }
+    if (ops == NULL || ns_per_pair == NULL || count < 4u) {
+        return false;
+    }
+
+    /*
+     * When the first point has zero filler chunks, skip its loop-entry delta
+     * (0 -> 32) so activating the inner filler loop cannot look like a ROB cliff.
+     */
+    start_idx = (ops[0] < 32u) ? 1u : 0u;
+    base_ns = ns_per_pair[start_idx];
+    for (i = start_idx + 1u; i < count && ops[i] <= 96u; i++) {
+        if (ns_per_pair[i] > 0.0 && (base_ns <= 0.0 || ns_per_pair[i] < base_ns)) {
+            base_ns = ns_per_pair[i];
+        }
+    }
+    if (!(base_ns > 0.0)) {
+        return false;
+    }
+
+    for (i = start_idx + 1u; (i + 1u) < count; i++) {
+        const double prev = ns_per_pair[i - 1u];
+        const double cur = ns_per_pair[i];
+        const double next = ns_per_pair[i + 1u];
+
+        if (prev <= 0.0) {
+            continue;
+        }
+        if (prev <= (base_ns * 1.60) && cur >= (prev * 1.35) && cur >= (base_ns * 1.35) &&
+            next >= (base_ns * 1.30)) {
+            if (rob_out != NULL) {
+                *rob_out = ops[i];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+lb_status_t core_rob_run(const lb_cfg_t *cfg)
+{
+    pal_mem_t *arena = NULL;
+    core_node_t *nodes = NULL;
+    size_t *order = NULL;
+    size_t ops_grid[CORE_ROB_POINTS] = {0u};
+    double lat[CORE_ROB_POINTS] = {0.0};
+    size_t arena_bytes = 0u;
+    size_t node_count = 0u;
+    size_t half = 0u;
+    uint64_t pairs = 0u;
+    size_t repeats = 0u;
+    size_t rob_est = 0u;
+    bool detected = false;
+    uint64_t baseline = 0u;
+    size_t point = 0u;
+    lb_status_t status = LB_STATUS_NOMEM;
+
+    if (cfg == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    pairs = cfg->fast ? CORE_ROB_FAST_PAIRS : CORE_ROB_PAIRS;
+    repeats = CORE_ROB_REPEATS;
+
+    lb_bench_apply_runtime(cfg);
+
+    arena_bytes =
+        lb_bench_arena_cap(cfg, cfg->fast ? CORE_ROB_FAST_BYTES : CORE_ROB_MAX_BYTES, true);
+    arena_bytes = (arena_bytes / CORE_MLP_NODE_BYTES) * CORE_MLP_NODE_BYTES;
+    node_count = arena_bytes / CORE_MLP_NODE_BYTES;
+    half = node_count / 2u;
+    if (half < (CORE_ROB_MIN_NODES / 2u)) {
+        tty_err("memory budget is too small for core rob");
+        return LB_STATUS_NOMEM;
+    }
+    node_count = half * 2u;
+    arena_bytes = node_count * CORE_MLP_NODE_BYTES;
+    if (pairs > (uint64_t)half) {
+        pairs = (uint64_t)half;
+    }
+    if (pairs < UINT64_C(4096)) {
+        pairs = UINT64_C(4096);
+    }
+
+    arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
+    if (arena == NULL) {
+        tty_err("cannot allocate a %zu-byte core rob arena", arena_bytes);
+        goto cleanup;
+    }
+    nodes = pal_mem_data(arena);
+    if (nodes == NULL) {
+        goto cleanup;
+    }
+    order = malloc(half * sizeof(*order));
+    if (order == NULL) {
+        goto cleanup;
+    }
+
+    status =
+        lb_bench_link_strided(&nodes[0], half, sizeof(*nodes), order, UINT64_C(0x6a09e667f3bcc909));
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
+    }
+    status = lb_bench_link_strided(&nodes[half], half, sizeof(*nodes), order,
+                                   UINT64_C(0xbb67ae8584caa73b));
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
+    }
+
+    {
+        char human[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes((uint64_t)arena_bytes, human, sizeof(human));
+        tty_section(cfg, "Reorder buffer");
+        tty_kv(cfg, "Arena", "%s (2 independent chains)", human);
+        tty_kv(cfg, "Pairs / repeats", "%" PRIu64 " / %zu", pairs, repeats);
+    }
+    tty_blank(cfg);
+    tty_header(cfg, "  %9s %12s %10s", "Fillers", "ns/pair", "delta");
+    tty_csv_row(cfg, "core,rob,fillers,ns_per_pair,delta_pct");
+
+    baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
+
+    (void)core_rob_walk(&nodes[0].head, &nodes[half].head, 0u, pairs / UINT64_C(4));
+    for (point = 0u; point < CORE_ROB_POINTS; point++) {
+        const size_t chunks = CORE_ROB_CHUNKS[point];
+        const size_t fillers = chunks * (size_t)CORE_ROB_CHUNK_OPS;
+        double samples[CORE_ROB_REPEATS] = {0.0};
+        size_t repeat = 0u;
+
+        ops_grid[point] = fillers + (size_t)CORE_ROB_OVERHEAD_OPS;
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_rob_walk(&nodes[0].head, &nodes[half].head, chunks, pairs);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, pairs);
+        }
+        lb_bench_cool(cfg);
+        lat[point] = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    }
+
+    for (point = 0u; point < CORE_ROB_POINTS; point++) {
+        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
+        const double delta_pct = (lat[0] > 0.0) ? (((lat[point] - lat[0]) / lat[0]) * 100.0) : 0.0;
+
+        tty_header(cfg, "  %9zu %12.2f %9.1f%%", fillers, lat[point], delta_pct);
+        tty_csv_row(cfg, "core,rob,%zu,%.2f,%.2f", fillers, lat[point], delta_pct);
+    }
+
+    detected = core_rob_detect(ops_grid, lat, CORE_ROB_POINTS, &rob_est);
+    tty_blank(cfg);
+    if (detected && rob_est <= (size_t)UINT32_MAX) {
+        lb_passport_mutable()->rob_entries = (uint32_t)rob_est;
+        tty_header(cfg, "  ROB threshold: ~%zu entries", rob_est);
+        tty_csv_row(cfg, "core,rob,threshold,%zu,entries", rob_est);
+    } else {
+        lb_passport_mutable()->rob_entries = 0u;
+        tty_header(cfg, "  ROB threshold: not detected (in-order or beyond %zu)",
+                   ops_grid[CORE_ROB_POINTS - 1u]);
+        tty_csv_row(cfg, "core,rob,threshold,0,entries");
+    }
+
+    tty_blank(cfg);
+    lb_bench_canary_finish(cfg, baseline, true);
+    status = LB_STATUS_OK;
+
+cleanup:
+    free(order);
     pal_mem_free(arena);
     return status;
 }

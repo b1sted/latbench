@@ -538,6 +538,9 @@ static void test_compiler_primitives(void)
     check_true(sum == 10u, "scalar sum helper stays correct");
     check_true(aligned_ptr == aligned && aligned_ptr[1] == UINT64_C(0x99aabbccddeeff00),
                "PAL_ASSUME_ALIGNED preserves pointer and values");
+    if (pal_fsqrt_supported()) {
+        check_true(pal_fsqrt_f64(4.0) == 2.0, "pal_fsqrt_f64 computes square root");
+    }
 }
 
 int main(void)
