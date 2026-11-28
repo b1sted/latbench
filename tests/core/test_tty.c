@@ -10,6 +10,7 @@
 #include "stats.h"
 #include "tty.h"
 #include "types.h"
+#include "../test_common.h"
 
 /* Capture files live in the working directory: standalone test binaries are
  * also run on targets where no build/ tree was copied. */
@@ -25,40 +26,18 @@ static bool g_stdout_captured = false;
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stderr, &g_checks, &g_failures, condition, name);
 }
 
 static bool capture_start(const char *path)
 {
-    g_stdout_captured = (freopen(path, "w", stdout) != NULL);
+    g_stdout_captured = test_capture_start(path);
     return g_stdout_captured;
 }
 
 static size_t capture_read(const char *path, char *out, size_t capacity)
 {
-    FILE *stream = NULL;
-    size_t bytes = 0u;
-
-    if (out == NULL || capacity == 0u) {
-        return 0u;
-    }
-    out[0] = '\0';
-    if (g_stdout_captured) {
-        (void)fflush(stdout);
-    }
-
-    stream = fopen(path, "r");
-    if (stream == NULL) {
-        return 0u;
-    }
-    bytes = fread(out, 1u, capacity - 1u, stream);
-    out[bytes] = '\0';
-    (void)fclose(stream);
-    return bytes;
+    return test_capture_read(path, out, capacity, g_stdout_captured);
 }
 
 static bool lines_fit(const char *text, size_t width)
@@ -116,39 +95,9 @@ static size_t count_substring(const char *text, const char *needle)
     return count;
 }
 
-static bool csv_rows_valid_cols(const char *text, size_t columns)
-{
-    const char *line = text;
-
-    if (text == NULL || columns == 0u) {
-        return false;
-    }
-
-    while (*line != '\0') {
-        const char *end = strchr(line, '\n');
-        const size_t length = (end != NULL) ? (size_t)(end - line) : strlen(line);
-        size_t i = 0u;
-        size_t commas = 0u;
-
-        for (i = 0u; i < length; i++) {
-            if (line[i] == ',') {
-                commas++;
-            }
-        }
-        if (length > 0u && commas != (columns - 1u)) {
-            return false;
-        }
-        if (end == NULL) {
-            break;
-        }
-        line = end + 1;
-    }
-    return true;
-}
-
 static bool csv_rows_valid(const char *text)
 {
-    return csv_rows_valid_cols(text, TEST_CSV_COLUMNS);
+    return test_csv_has_columns(text, TEST_CSV_COLUMNS);
 }
 
 static stats_series_t *make_series(void)
@@ -442,7 +391,7 @@ static void test_matrix_csv(void)
         check_true(strstr(output, "3,2,70") != NULL, "matrix CSV prints the mirrored pair");
         check_true(strstr(output, "0,0,") == NULL, "matrix CSV skips the diagonal");
         check_true(count_lines(output) == 13u, "matrix CSV has a header and twelve pairs");
-        check_true(csv_rows_valid_cols(output, 3u), "matrix CSV rows have three columns");
+        check_true(test_csv_has_columns(output, 3u), "matrix CSV rows have three columns");
         check_true(strstr(output, "Topology") == NULL, "matrix CSV stdout has no prose");
     }
 }
@@ -534,7 +483,7 @@ static void test_matrix_cpus_csv(void)
         check_true(strstr(output, "0,") == NULL, "sparse matrix CSV does not invent cpu 0");
         check_true(strstr(output, "Sparse") == NULL, "sparse matrix CSV stdout has no prose");
         check_true(count_lines(output) == 7u, "sparse matrix CSV has a header and six pairs");
-        check_true(csv_rows_valid_cols(output, 3u), "sparse matrix CSV rows have three columns");
+        check_true(test_csv_has_columns(output, 3u), "sparse matrix CSV rows have three columns");
     }
 }
 

@@ -9,6 +9,7 @@
 #include "cli.h"
 #include "tty.h"
 #include "types.h"
+#include "../test_common.h"
 
 #define TEST_CAPTURE_ERR "test_cli_capture.err"
 #define TEST_MAX_ARGS 32
@@ -19,11 +20,7 @@ static int g_failures = 0;
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stdout, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stdout, &g_checks, &g_failures, condition, name);
 }
 
 static lb_status_t parse_list(const char *const *args, int count, lb_cfg_t *cfg,

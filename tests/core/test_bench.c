@@ -7,17 +7,14 @@
 #include <string.h>
 
 #include "bench.h"
+#include "../test_common.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stderr, &g_checks, &g_failures, condition, name);
 }
 
 static void test_mem_line_estimator(void)
