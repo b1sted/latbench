@@ -164,6 +164,14 @@ static int test_auto_csv(void)
             fprintf(stderr, "FAIL: auto CSV has no rob_entries row\n");
             failures++;
         }
+        if (strstr(output, "auto,passport,l1i,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no l1i capacity row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,l1i_ns,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no l1i nanosecond row\n");
+            failures++;
+        }
         if (strstr(output, "auto,passport,l1d_ns,") == NULL) {
             fprintf(stderr, "FAIL: auto CSV has no l1d nanosecond row\n");
             failures++;
@@ -223,7 +231,7 @@ static int test_auto_tty(void)
             failures++;
         }
         if (strstr(output, "Logical CPUs") == NULL || strstr(output, "Clock est.") == NULL ||
-            strstr(output, "RAM lat") == NULL) {
+            strstr(output, "L1i est.") == NULL || strstr(output, "RAM lat") == NULL) {
             fprintf(stderr, "FAIL: auto TTY output lacks expected Passport fields\n");
             failures++;
         }
