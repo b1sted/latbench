@@ -122,6 +122,36 @@ static const size_t MEM_SIZE_GRID_KIB[] = {
 #define MEM_PREFETCH_CASES 5u
 
 /*
+ * mem l1i: six independent add chains per 256-byte chunk plus a permuted order
+ * of direct calls, which keeps the linear instruction prefetcher from hiding
+ * the L1i-to-L2 transition.
+ */
+#define MEM_L1I_POINTS 17u
+#define MEM_L1I_SAMPLES 5u
+#define MEM_L1I_OPS_PER_LINE 15u
+#define MEM_L1I_TARGET_CHUNK_OPS UINT64_C(524288)
+#define MEM_L1I_UOP_MAX_BYTES ((size_t)24u * 1024u)
+#define MEM_L1I_UOP_MAX_RATIO 2.0
+#define MEM_L1I_MAX_BYTES ((size_t)64u * 1024u)
+#define MEM_L1I_MAX_LEVELS 3u
+
+/* Low-noise fallback thresholds used when stats_detect_steps() sees nothing. */
+#define MEM_L1I_LOW_NOISE_WINDOW 3u
+#define MEM_L1I_LOW_NOISE_SPREAD_MAX 1.10
+#define MEM_L1I_LOW_NOISE_RATIO_MIN 1.15
+#define MEM_L1I_LOW_NOISE_JUMP_NS 0.05
+#define MEM_L1I_LOW_NOISE_SUSTAIN_RATIO 1.12
+#define MEM_L1I_LOW_NOISE_MERGE_POINTS 2u
+
+/*
+ * A single transition point between two plateaus (for example the uop-cache
+ * overflow on Intel) must not break both three-point windows. When the
+ * candidate is already above the lower plateau and the next point climbs again,
+ * skip that one point and measure the upper window one slot later.
+ */
+#define MEM_L1I_LOW_NOISE_SKIP_RATIO 1.06
+
+/*
  * The 64-bit payload comes first so the pointer that follows it never needs
  * implicit alignment padding. On 32-bit ARM, placing the pointer first would
  * insert four bytes before the uint64_t and grow the node to 72 bytes, while
@@ -1204,5 +1234,702 @@ lb_status_t mem_prefetch_run(const lb_cfg_t *cfg)
 cleanup:
     free(indices);
     pal_mem_free(arena);
+    return status;
+}
+
+/* ----------------------------------------------------------------- mem l1i */
+
+/*
+ * Six independent add chains per chunk. Every addend is above 31 and at most
+ * 127 because RISC-V c.addi only encodes [-32, 31]; this keeps each add at four
+ * bytes on x86_64, aarch64, and riscv64, so the code footprint stays tied to the
+ * operation count. Six chains keep enough independent work in flight and still
+ * fit in caller-saved registers on x86_64, so a chunk needs no callee-saved
+ * spill.
+ */
+#define MEM_L1I_HEX(a0, a1, a2, a3, a4, a5)                                                        \
+    do {                                                                                           \
+        (a0) += (uintptr_t)41u;                                                                    \
+        PAL_KEEP_INT(a0);                                                                          \
+        (a1) += (uintptr_t)43u;                                                                    \
+        PAL_KEEP_INT(a1);                                                                          \
+        (a2) += (uintptr_t)47u;                                                                    \
+        PAL_KEEP_INT(a2);                                                                          \
+        (a3) += (uintptr_t)53u;                                                                    \
+        PAL_KEEP_INT(a3);                                                                          \
+        (a4) += (uintptr_t)59u;                                                                    \
+        PAL_KEEP_INT(a4);                                                                          \
+        (a5) += (uintptr_t)61u;                                                                    \
+        PAL_KEEP_INT(a5);                                                                          \
+    } while (0)
+
+/* One 256-byte chunk: 60 independent adds spread over six chains. */
+#define MEM_L1I_60(a0, a1, a2, a3, a4, a5)                                                         \
+    do {                                                                                           \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+        MEM_L1I_HEX(a0, a1, a2, a3, a4, a5);                                                       \
+    } while (0)
+
+/*
+ * A row is 16 chunks of 256 B, i.e. 4 KiB, and 96 rows cover the 384 KiB
+ * sweep. The unique (row, col) salt in the final mixing keeps -fipa-icf from
+ * folding two chunks into one. It is a compile-time 31-bit constant, so on
+ * x86_64 it is encoded directly in xor rax, imm32 without a register.
+ */
+#define MEM_L1I_CHUNK(row, col)                                                                    \
+    static PAL_NOINLINE uintptr_t mem_l1i_c_##row##_##col(uintptr_t acc)                           \
+    {                                                                                              \
+        uintptr_t a0 = acc;                                                                        \
+        uintptr_t a1 = acc ^ (uintptr_t)0x101u;                                                    \
+        uintptr_t a2 = acc + (uintptr_t)0x203u;                                                    \
+        uintptr_t a3 = acc ^ (uintptr_t)0x405u;                                                    \
+        uintptr_t a4 = acc + (uintptr_t)0x807u;                                                    \
+        uintptr_t a5 = acc ^ (uintptr_t)0x1009u;                                                   \
+                                                                                                   \
+        MEM_L1I_60(a0, a1, a2, a3, a4, a5);                                                        \
+        return ((a0 + a1 + a2) ^ (a3 + a4 + a5)) ^                                                 \
+               (uintptr_t)((((uint32_t)(row) * 16u) + (uint32_t)(col) + 1u) * 0x10203u);           \
+    }
+
+/* clang-format off */
+#define MEM_L1I_SEQ_16(m, row)                                                                     \
+    m(row, 0) m(row, 1) m(row, 2) m(row, 3) m(row, 4) m(row, 5) m(row, 6) m(row, 7)                \
+    m(row, 8) m(row, 9) m(row, 10) m(row, 11) m(row, 12) m(row, 13) m(row, 14) m(row, 15)
+
+/* 96 rows of 16 chunks: all 1536 chunk functions of the 384 KiB sweep. */
+#define MEM_L1I_ALL_96(m)                                                                          \
+    MEM_L1I_SEQ_16(m, 0) MEM_L1I_SEQ_16(m, 1) MEM_L1I_SEQ_16(m, 2) MEM_L1I_SEQ_16(m, 3)            \
+    MEM_L1I_SEQ_16(m, 4) MEM_L1I_SEQ_16(m, 5) MEM_L1I_SEQ_16(m, 6) MEM_L1I_SEQ_16(m, 7)            \
+    MEM_L1I_SEQ_16(m, 8) MEM_L1I_SEQ_16(m, 9) MEM_L1I_SEQ_16(m, 10) MEM_L1I_SEQ_16(m, 11)          \
+    MEM_L1I_SEQ_16(m, 12) MEM_L1I_SEQ_16(m, 13) MEM_L1I_SEQ_16(m, 14) MEM_L1I_SEQ_16(m, 15)        \
+    MEM_L1I_SEQ_16(m, 16) MEM_L1I_SEQ_16(m, 17) MEM_L1I_SEQ_16(m, 18) MEM_L1I_SEQ_16(m, 19)        \
+    MEM_L1I_SEQ_16(m, 20) MEM_L1I_SEQ_16(m, 21) MEM_L1I_SEQ_16(m, 22) MEM_L1I_SEQ_16(m, 23)        \
+    MEM_L1I_SEQ_16(m, 24) MEM_L1I_SEQ_16(m, 25) MEM_L1I_SEQ_16(m, 26) MEM_L1I_SEQ_16(m, 27)        \
+    MEM_L1I_SEQ_16(m, 28) MEM_L1I_SEQ_16(m, 29) MEM_L1I_SEQ_16(m, 30) MEM_L1I_SEQ_16(m, 31)        \
+    MEM_L1I_SEQ_16(m, 32) MEM_L1I_SEQ_16(m, 33) MEM_L1I_SEQ_16(m, 34) MEM_L1I_SEQ_16(m, 35)        \
+    MEM_L1I_SEQ_16(m, 36) MEM_L1I_SEQ_16(m, 37) MEM_L1I_SEQ_16(m, 38) MEM_L1I_SEQ_16(m, 39)        \
+    MEM_L1I_SEQ_16(m, 40) MEM_L1I_SEQ_16(m, 41) MEM_L1I_SEQ_16(m, 42) MEM_L1I_SEQ_16(m, 43)        \
+    MEM_L1I_SEQ_16(m, 44) MEM_L1I_SEQ_16(m, 45) MEM_L1I_SEQ_16(m, 46) MEM_L1I_SEQ_16(m, 47)        \
+    MEM_L1I_SEQ_16(m, 48) MEM_L1I_SEQ_16(m, 49) MEM_L1I_SEQ_16(m, 50) MEM_L1I_SEQ_16(m, 51)        \
+    MEM_L1I_SEQ_16(m, 52) MEM_L1I_SEQ_16(m, 53) MEM_L1I_SEQ_16(m, 54) MEM_L1I_SEQ_16(m, 55)        \
+    MEM_L1I_SEQ_16(m, 56) MEM_L1I_SEQ_16(m, 57) MEM_L1I_SEQ_16(m, 58) MEM_L1I_SEQ_16(m, 59)        \
+    MEM_L1I_SEQ_16(m, 60) MEM_L1I_SEQ_16(m, 61) MEM_L1I_SEQ_16(m, 62) MEM_L1I_SEQ_16(m, 63)        \
+    MEM_L1I_SEQ_16(m, 64) MEM_L1I_SEQ_16(m, 65) MEM_L1I_SEQ_16(m, 66) MEM_L1I_SEQ_16(m, 67)        \
+    MEM_L1I_SEQ_16(m, 68) MEM_L1I_SEQ_16(m, 69) MEM_L1I_SEQ_16(m, 70) MEM_L1I_SEQ_16(m, 71)        \
+    MEM_L1I_SEQ_16(m, 72) MEM_L1I_SEQ_16(m, 73) MEM_L1I_SEQ_16(m, 74) MEM_L1I_SEQ_16(m, 75)        \
+    MEM_L1I_SEQ_16(m, 76) MEM_L1I_SEQ_16(m, 77) MEM_L1I_SEQ_16(m, 78) MEM_L1I_SEQ_16(m, 79)        \
+    MEM_L1I_SEQ_16(m, 80) MEM_L1I_SEQ_16(m, 81) MEM_L1I_SEQ_16(m, 82) MEM_L1I_SEQ_16(m, 83)        \
+    MEM_L1I_SEQ_16(m, 84) MEM_L1I_SEQ_16(m, 85) MEM_L1I_SEQ_16(m, 86) MEM_L1I_SEQ_16(m, 87)        \
+    MEM_L1I_SEQ_16(m, 88) MEM_L1I_SEQ_16(m, 89) MEM_L1I_SEQ_16(m, 90) MEM_L1I_SEQ_16(m, 91)        \
+    MEM_L1I_SEQ_16(m, 92) MEM_L1I_SEQ_16(m, 93) MEM_L1I_SEQ_16(m, 94) MEM_L1I_SEQ_16(m, 95)
+
+MEM_L1I_ALL_96(MEM_L1I_CHUNK)
+
+/* One direct call to chunk (row, col). */
+#define MEM_L1I_TAP_1(c, r0)                                                                       \
+    acc = mem_l1i_c_##r0##_##c(acc);
+
+#define MEM_L1I_TAP_2(c, r0, r1)                                                                   \
+    acc = mem_l1i_c_##r0##_##c(acc);                                                               \
+    acc = mem_l1i_c_##r1##_##c(acc);
+
+#define MEM_L1I_TAP_3(c, r0, r1, r2)                                                               \
+    acc = mem_l1i_c_##r0##_##c(acc);                                                               \
+    acc = mem_l1i_c_##r1##_##c(acc);                                                               \
+    acc = mem_l1i_c_##r2##_##c(acc);
+
+#define MEM_L1I_TAP_4(c, r0, r1, r2, r3)                                                           \
+    acc = mem_l1i_c_##r0##_##c(acc);                                                               \
+    acc = mem_l1i_c_##r1##_##c(acc);                                                               \
+    acc = mem_l1i_c_##r2##_##c(acc);                                                               \
+    acc = mem_l1i_c_##r3##_##c(acc);
+
+/*
+ * Strided column order: consecutive chunks land 5 slots apart modulo 16, so
+ * the next 256-byte chunk is neither adjacent nor on the next cache line of
+ * an obvious linear stream.
+ */
+#define MEM_L1I_CALL_1(r0)                                                                         \
+    MEM_L1I_TAP_1(0, r0) MEM_L1I_TAP_1(5, r0)                                                      \
+    MEM_L1I_TAP_1(10, r0) MEM_L1I_TAP_1(15, r0)                                                    \
+    MEM_L1I_TAP_1(4, r0) MEM_L1I_TAP_1(9, r0)                                                      \
+    MEM_L1I_TAP_1(14, r0) MEM_L1I_TAP_1(3, r0)                                                     \
+    MEM_L1I_TAP_1(8, r0) MEM_L1I_TAP_1(13, r0)                                                     \
+    MEM_L1I_TAP_1(2, r0) MEM_L1I_TAP_1(7, r0)                                                      \
+    MEM_L1I_TAP_1(12, r0) MEM_L1I_TAP_1(1, r0)                                                     \
+    MEM_L1I_TAP_1(6, r0) MEM_L1I_TAP_1(11, r0)
+
+#define MEM_L1I_CALL_2(r0, r1)                                                                     \
+    MEM_L1I_TAP_2(0, r0, r1) MEM_L1I_TAP_2(5, r0, r1)                                              \
+    MEM_L1I_TAP_2(10, r0, r1) MEM_L1I_TAP_2(15, r0, r1)                                            \
+    MEM_L1I_TAP_2(4, r0, r1) MEM_L1I_TAP_2(9, r0, r1)                                              \
+    MEM_L1I_TAP_2(14, r0, r1) MEM_L1I_TAP_2(3, r0, r1)                                             \
+    MEM_L1I_TAP_2(8, r0, r1) MEM_L1I_TAP_2(13, r0, r1)                                             \
+    MEM_L1I_TAP_2(2, r0, r1) MEM_L1I_TAP_2(7, r0, r1)                                              \
+    MEM_L1I_TAP_2(12, r0, r1) MEM_L1I_TAP_2(1, r0, r1)                                             \
+    MEM_L1I_TAP_2(6, r0, r1) MEM_L1I_TAP_2(11, r0, r1)
+
+#define MEM_L1I_CALL_3(r0, r1, r2)                                                                 \
+    MEM_L1I_TAP_3(0, r0, r1, r2) MEM_L1I_TAP_3(5, r0, r1, r2)                                      \
+    MEM_L1I_TAP_3(10, r0, r1, r2) MEM_L1I_TAP_3(15, r0, r1, r2)                                    \
+    MEM_L1I_TAP_3(4, r0, r1, r2) MEM_L1I_TAP_3(9, r0, r1, r2)                                      \
+    MEM_L1I_TAP_3(14, r0, r1, r2) MEM_L1I_TAP_3(3, r0, r1, r2)                                     \
+    MEM_L1I_TAP_3(8, r0, r1, r2) MEM_L1I_TAP_3(13, r0, r1, r2)                                     \
+    MEM_L1I_TAP_3(2, r0, r1, r2) MEM_L1I_TAP_3(7, r0, r1, r2)                                      \
+    MEM_L1I_TAP_3(12, r0, r1, r2) MEM_L1I_TAP_3(1, r0, r1, r2)                                     \
+    MEM_L1I_TAP_3(6, r0, r1, r2) MEM_L1I_TAP_3(11, r0, r1, r2)
+
+#define MEM_L1I_CALL_4ROWS(r0, r1, r2, r3)                                                         \
+    MEM_L1I_TAP_4(0, r0, r1, r2, r3) MEM_L1I_TAP_4(5, r0, r1, r2, r3)                              \
+    MEM_L1I_TAP_4(10, r0, r1, r2, r3) MEM_L1I_TAP_4(15, r0, r1, r2, r3)                            \
+    MEM_L1I_TAP_4(4, r0, r1, r2, r3) MEM_L1I_TAP_4(9, r0, r1, r2, r3)                              \
+    MEM_L1I_TAP_4(14, r0, r1, r2, r3) MEM_L1I_TAP_4(3, r0, r1, r2, r3)                             \
+    MEM_L1I_TAP_4(8, r0, r1, r2, r3) MEM_L1I_TAP_4(13, r0, r1, r2, r3)                             \
+    MEM_L1I_TAP_4(2, r0, r1, r2, r3) MEM_L1I_TAP_4(7, r0, r1, r2, r3)                              \
+    MEM_L1I_TAP_4(12, r0, r1, r2, r3) MEM_L1I_TAP_4(1, r0, r1, r2, r3)                             \
+    MEM_L1I_TAP_4(6, r0, r1, r2, r3) MEM_L1I_TAP_4(11, r0, r1, r2, r3)
+
+/* 1 KiB and 2 KiB keep their dedicated short permutations. */
+#define MEM_L1I_CALL_4CHUNKS(r0)                                                                   \
+    MEM_L1I_TAP_1(0, r0) MEM_L1I_TAP_1(2, r0) MEM_L1I_TAP_1(1, r0) MEM_L1I_TAP_1(3, r0)
+
+#define MEM_L1I_CALL_8CHUNKS(r0)                                                                   \
+    MEM_L1I_TAP_1(0, r0) MEM_L1I_TAP_1(5, r0) MEM_L1I_TAP_1(2, r0) MEM_L1I_TAP_1(7, r0)            \
+    MEM_L1I_TAP_1(4, r0) MEM_L1I_TAP_1(1, r0) MEM_L1I_TAP_1(6, r0) MEM_L1I_TAP_1(3, r0)
+
+#define MEM_L1I_DRV(tag, body)                                                                     \
+    static PAL_NOINLINE uint64_t mem_l1i_drv_##tag(uint64_t iters)                                 \
+    {                                                                                              \
+        uintptr_t acc = (uintptr_t)0x9e3779b9u;                                                    \
+        uint64_t i = 0u;                                                                           \
+                                                                                                   \
+        for (i = 0u; i < iters; i++) {                                                             \
+            body                                                                                   \
+        }                                                                                          \
+        PAL_BARRIER();                                                                             \
+        g_mem_sink = (uint64_t)acc;                                                                \
+        return (uint64_t)acc;                                                                      \
+    }
+
+MEM_L1I_DRV(1k, MEM_L1I_CALL_4CHUNKS(0))
+
+MEM_L1I_DRV(2k, MEM_L1I_CALL_8CHUNKS(0))
+
+MEM_L1I_DRV(4k, MEM_L1I_CALL_1(0))
+
+MEM_L1I_DRV(8k, MEM_L1I_CALL_2(0, 1))
+
+MEM_L1I_DRV(12k, MEM_L1I_CALL_3(0, 1, 2))
+
+MEM_L1I_DRV(16k, MEM_L1I_CALL_4ROWS(0, 1, 2, 3))
+
+MEM_L1I_DRV(20k,
+            MEM_L1I_CALL_3(0, 2, 4)
+            MEM_L1I_CALL_2(1, 3))
+
+MEM_L1I_DRV(24k,
+            MEM_L1I_CALL_3(0, 2, 4)
+            MEM_L1I_CALL_3(1, 3, 5))
+
+MEM_L1I_DRV(32k,
+            MEM_L1I_CALL_4ROWS(0, 2, 4, 6)
+            MEM_L1I_CALL_4ROWS(1, 3, 5, 7))
+
+MEM_L1I_DRV(48k,
+            MEM_L1I_CALL_4ROWS(0, 3, 6, 9)
+            MEM_L1I_CALL_4ROWS(1, 4, 7, 10)
+            MEM_L1I_CALL_4ROWS(2, 5, 8, 11))
+
+MEM_L1I_DRV(64k,
+            MEM_L1I_CALL_4ROWS(0, 4, 8, 12)
+            MEM_L1I_CALL_4ROWS(1, 5, 9, 13)
+            MEM_L1I_CALL_4ROWS(2, 6, 10, 14)
+            MEM_L1I_CALL_4ROWS(3, 7, 11, 15))
+
+MEM_L1I_DRV(96k,
+            MEM_L1I_CALL_4ROWS(0, 6, 12, 18)
+            MEM_L1I_CALL_4ROWS(1, 7, 13, 19)
+            MEM_L1I_CALL_4ROWS(2, 8, 14, 20)
+            MEM_L1I_CALL_4ROWS(3, 9, 15, 21)
+            MEM_L1I_CALL_4ROWS(4, 10, 16, 22)
+            MEM_L1I_CALL_4ROWS(5, 11, 17, 23))
+
+MEM_L1I_DRV(128k,
+            MEM_L1I_CALL_4ROWS(0, 8, 16, 24)
+            MEM_L1I_CALL_4ROWS(1, 9, 17, 25)
+            MEM_L1I_CALL_4ROWS(2, 10, 18, 26)
+            MEM_L1I_CALL_4ROWS(3, 11, 19, 27)
+            MEM_L1I_CALL_4ROWS(4, 12, 20, 28)
+            MEM_L1I_CALL_4ROWS(5, 13, 21, 29)
+            MEM_L1I_CALL_4ROWS(6, 14, 22, 30)
+            MEM_L1I_CALL_4ROWS(7, 15, 23, 31))
+
+MEM_L1I_DRV(192k,
+            MEM_L1I_CALL_4ROWS(0, 12, 24, 36)
+            MEM_L1I_CALL_4ROWS(1, 13, 25, 37)
+            MEM_L1I_CALL_4ROWS(2, 14, 26, 38)
+            MEM_L1I_CALL_4ROWS(3, 15, 27, 39)
+            MEM_L1I_CALL_4ROWS(4, 16, 28, 40)
+            MEM_L1I_CALL_4ROWS(5, 17, 29, 41)
+            MEM_L1I_CALL_4ROWS(6, 18, 30, 42)
+            MEM_L1I_CALL_4ROWS(7, 19, 31, 43)
+            MEM_L1I_CALL_4ROWS(8, 20, 32, 44)
+            MEM_L1I_CALL_4ROWS(9, 21, 33, 45)
+            MEM_L1I_CALL_4ROWS(10, 22, 34, 46)
+            MEM_L1I_CALL_4ROWS(11, 23, 35, 47))
+
+MEM_L1I_DRV(256k,
+            MEM_L1I_CALL_4ROWS(0, 16, 32, 48)
+            MEM_L1I_CALL_4ROWS(1, 17, 33, 49)
+            MEM_L1I_CALL_4ROWS(2, 18, 34, 50)
+            MEM_L1I_CALL_4ROWS(3, 19, 35, 51)
+            MEM_L1I_CALL_4ROWS(4, 20, 36, 52)
+            MEM_L1I_CALL_4ROWS(5, 21, 37, 53)
+            MEM_L1I_CALL_4ROWS(6, 22, 38, 54)
+            MEM_L1I_CALL_4ROWS(7, 23, 39, 55)
+            MEM_L1I_CALL_4ROWS(8, 24, 40, 56)
+            MEM_L1I_CALL_4ROWS(9, 25, 41, 57)
+            MEM_L1I_CALL_4ROWS(10, 26, 42, 58)
+            MEM_L1I_CALL_4ROWS(11, 27, 43, 59)
+            MEM_L1I_CALL_4ROWS(12, 28, 44, 60)
+            MEM_L1I_CALL_4ROWS(13, 29, 45, 61)
+            MEM_L1I_CALL_4ROWS(14, 30, 46, 62)
+            MEM_L1I_CALL_4ROWS(15, 31, 47, 63))
+
+MEM_L1I_DRV(320k,
+            MEM_L1I_CALL_4ROWS(0, 20, 40, 60)
+            MEM_L1I_CALL_4ROWS(1, 21, 41, 61)
+            MEM_L1I_CALL_4ROWS(2, 22, 42, 62)
+            MEM_L1I_CALL_4ROWS(3, 23, 43, 63)
+            MEM_L1I_CALL_4ROWS(4, 24, 44, 64)
+            MEM_L1I_CALL_4ROWS(5, 25, 45, 65)
+            MEM_L1I_CALL_4ROWS(6, 26, 46, 66)
+            MEM_L1I_CALL_4ROWS(7, 27, 47, 67)
+            MEM_L1I_CALL_4ROWS(8, 28, 48, 68)
+            MEM_L1I_CALL_4ROWS(9, 29, 49, 69)
+            MEM_L1I_CALL_4ROWS(10, 30, 50, 70)
+            MEM_L1I_CALL_4ROWS(11, 31, 51, 71)
+            MEM_L1I_CALL_4ROWS(12, 32, 52, 72)
+            MEM_L1I_CALL_4ROWS(13, 33, 53, 73)
+            MEM_L1I_CALL_4ROWS(14, 34, 54, 74)
+            MEM_L1I_CALL_4ROWS(15, 35, 55, 75)
+            MEM_L1I_CALL_4ROWS(16, 36, 56, 76)
+            MEM_L1I_CALL_4ROWS(17, 37, 57, 77)
+            MEM_L1I_CALL_4ROWS(18, 38, 58, 78)
+            MEM_L1I_CALL_4ROWS(19, 39, 59, 79))
+
+MEM_L1I_DRV(384k,
+            MEM_L1I_CALL_4ROWS(0, 24, 48, 72)
+            MEM_L1I_CALL_4ROWS(1, 25, 49, 73)
+            MEM_L1I_CALL_4ROWS(2, 26, 50, 74)
+            MEM_L1I_CALL_4ROWS(3, 27, 51, 75)
+            MEM_L1I_CALL_4ROWS(4, 28, 52, 76)
+            MEM_L1I_CALL_4ROWS(5, 29, 53, 77)
+            MEM_L1I_CALL_4ROWS(6, 30, 54, 78)
+            MEM_L1I_CALL_4ROWS(7, 31, 55, 79)
+            MEM_L1I_CALL_4ROWS(8, 32, 56, 80)
+            MEM_L1I_CALL_4ROWS(9, 33, 57, 81)
+            MEM_L1I_CALL_4ROWS(10, 34, 58, 82)
+            MEM_L1I_CALL_4ROWS(11, 35, 59, 83)
+            MEM_L1I_CALL_4ROWS(12, 36, 60, 84)
+            MEM_L1I_CALL_4ROWS(13, 37, 61, 85)
+            MEM_L1I_CALL_4ROWS(14, 38, 62, 86)
+            MEM_L1I_CALL_4ROWS(15, 39, 63, 87)
+            MEM_L1I_CALL_4ROWS(16, 40, 64, 88)
+            MEM_L1I_CALL_4ROWS(17, 41, 65, 89)
+            MEM_L1I_CALL_4ROWS(18, 42, 66, 90)
+            MEM_L1I_CALL_4ROWS(19, 43, 67, 91)
+            MEM_L1I_CALL_4ROWS(20, 44, 68, 92)
+            MEM_L1I_CALL_4ROWS(21, 45, 69, 93)
+            MEM_L1I_CALL_4ROWS(22, 46, 70, 94)
+            MEM_L1I_CALL_4ROWS(23, 47, 71, 95))
+
+/* clang-format on */
+
+typedef uint64_t (*mem_l1i_fn_t)(uint64_t iters);
+
+typedef struct mem_l1i_case_t {
+    size_t bytes;
+    uint64_t ops_per_iter;
+    mem_l1i_fn_t fn;
+} mem_l1i_case_t;
+
+static const mem_l1i_case_t MEM_L1I_CASES[MEM_L1I_POINTS] = {
+    {1024u, UINT64_C(240), mem_l1i_drv_1k},       {2048u, UINT64_C(480), mem_l1i_drv_2k},
+    {4096u, UINT64_C(960), mem_l1i_drv_4k},       {8192u, UINT64_C(1920), mem_l1i_drv_8k},
+    {12288u, UINT64_C(2880), mem_l1i_drv_12k},    {16384u, UINT64_C(3840), mem_l1i_drv_16k},
+    {20480u, UINT64_C(4800), mem_l1i_drv_20k},    {24576u, UINT64_C(5760), mem_l1i_drv_24k},
+    {32768u, UINT64_C(7680), mem_l1i_drv_32k},    {49152u, UINT64_C(11520), mem_l1i_drv_48k},
+    {65536u, UINT64_C(15360), mem_l1i_drv_64k},   {98304u, UINT64_C(23040), mem_l1i_drv_96k},
+    {131072u, UINT64_C(30720), mem_l1i_drv_128k}, {196608u, UINT64_C(46080), mem_l1i_drv_192k},
+    {262144u, UINT64_C(61440), mem_l1i_drv_256k}, {327680u, UINT64_C(76800), mem_l1i_drv_320k},
+    {393216u, UINT64_C(92160), mem_l1i_drv_384k},
+};
+
+static double mem_l1i_sample(mem_l1i_fn_t fn, uint64_t ops_per_iter, uint32_t batch_ms)
+{
+    const uint64_t batch_ns = (uint64_t)batch_ms * UINT64_C(1000000);
+    uint64_t chunk_iters = MEM_L1I_TARGET_CHUNK_OPS / ops_per_iter;
+    uint64_t total_ops = 0u;
+    uint64_t begin = 0u;
+    uint64_t deadline = 0u;
+    uint64_t end = 0u;
+
+    if (chunk_iters == 0u) {
+        chunk_iters = 1u;
+    }
+
+    begin = pal_now_ns();
+    deadline = begin + batch_ns;
+    for (;;) {
+        g_mem_sink = fn(chunk_iters);
+        total_ops += chunk_iters * ops_per_iter;
+        if (pal_now_ns() >= deadline) {
+            break;
+        }
+    }
+    end = pal_now_ns();
+    return lb_bench_ns_per_op(begin, end, total_ops) * (double)MEM_L1I_OPS_PER_LINE;
+}
+
+static bool mem_l1i_classify_steps(const stats_steps_t *steps, size_t *uop_bytes_out,
+                                   size_t *l1i_bytes_out, double *l1i_ns_out)
+{
+    size_t uop_bytes = 0u;
+    size_t l1i_bytes = 0u;
+    double l1i_ns = 0.0;
+
+    if (steps == NULL || steps->count == 0u) {
+        return false;
+    }
+
+    /*
+     * A uop-cache exit is a moderate 1.12x..1.65x rise. A much sharper jump at
+     * a small working set is the real L1i overflow of a core without a uop
+     * cache, so it must become the L1i estimate instead of the uop cache.
+     */
+    if (steps->count >= 2u && steps->items[0].x <= MEM_L1I_UOP_MAX_BYTES &&
+        steps->items[0].ratio <= MEM_L1I_UOP_MAX_RATIO && steps->items[1].x <= MEM_L1I_MAX_BYTES) {
+        uop_bytes = steps->items[0].x;
+        l1i_bytes = steps->items[1].x;
+        l1i_ns = steps->items[1].lower_ns;
+    } else {
+        l1i_bytes = steps->items[0].x;
+        l1i_ns = steps->items[0].lower_ns;
+    }
+
+    if (uop_bytes_out != NULL) {
+        *uop_bytes_out = uop_bytes;
+    }
+    if (l1i_bytes_out != NULL) {
+        *l1i_bytes_out = l1i_bytes;
+    }
+    if (l1i_ns_out != NULL) {
+        *l1i_ns_out = l1i_ns;
+    }
+    return true;
+}
+
+static double mem_l1i_median3(const double *values)
+{
+    const double a = values[0];
+    const double b = values[1];
+    const double c = values[2];
+
+    if (((a <= b) && (b <= c)) || ((c <= b) && (b <= a))) {
+        return b;
+    }
+    if (((b <= a) && (a <= c)) || ((c <= a) && (a <= b))) {
+        return a;
+    }
+    return c;
+}
+
+/*
+ * Median and max/min spread of one three-point window of the smoothed curve.
+ * Returns false when the window contains a non-positive value.
+ */
+static bool mem_l1i_window_stats(const double *values, size_t begin, double *median_out,
+                                 double *spread_out)
+{
+    double min_value = values[begin];
+    double max_value = values[begin];
+    size_t index = 0u;
+
+    for (index = begin + 1u; index < (begin + MEM_L1I_LOW_NOISE_WINDOW); index++) {
+        if (values[index] < min_value) {
+            min_value = values[index];
+        }
+        if (values[index] > max_value) {
+            max_value = values[index];
+        }
+    }
+    if (!(min_value > 0.0)) {
+        return false;
+    }
+
+    *median_out = mem_l1i_median3(values + begin);
+    *spread_out = max_value / min_value;
+    return true;
+}
+
+/*
+ * Detect mem l1i levels. stats_detect_steps() owns large, noisy cache steps;
+ * when it finds nothing, look for stable low-noise transitions such as the
+ * uop-cache-to-L1i and L1i-to-L2 steps of a desktop Intel core. Candidates
+ * must sit between two low-spread windows, rise by at least 15 percent and
+ * 0.05 ns, and the tail of the sweep must stay above the lower plateau. A
+ * single transition point between two plateaus may be skipped so one outlier
+ * at the uop-cache overflow does not hide both steps.
+ */
+static lb_status_t mem_l1i_find_steps(const size_t *bytes, const double *p10_ns, size_t count,
+                                      stats_steps_t *steps)
+{
+    double *smoothed = NULL;
+    size_t last_edge = 0u;
+    size_t index = 0u;
+    lb_status_t status = LB_STATUS_INVALID_ARG;
+
+    if (steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    status = stats_detect_steps(bytes, p10_ns, count, steps);
+    if (status != LB_STATUS_OK || steps->count > 0u ||
+        count < ((size_t)2u * MEM_L1I_LOW_NOISE_WINDOW)) {
+        return status;
+    }
+    if (count > SIZE_MAX / sizeof(*smoothed)) {
+        return LB_STATUS_NOMEM;
+    }
+
+    smoothed = malloc(count * sizeof(*smoothed));
+    if (smoothed == NULL) {
+        return LB_STATUS_NOMEM;
+    }
+    status = stats_smooth_median3(p10_ns, count, smoothed);
+    if (status != LB_STATUS_OK) {
+        free(smoothed);
+        return status;
+    }
+
+    for (index = MEM_L1I_LOW_NOISE_WINDOW; (index + MEM_L1I_LOW_NOISE_WINDOW) <= count; index++) {
+        size_t upper_start = index;
+        double lower = 0.0;
+        double upper = 0.0;
+        double spread_low = 0.0;
+        double spread_high = 0.0;
+
+        if (!mem_l1i_window_stats(smoothed, index - MEM_L1I_LOW_NOISE_WINDOW, &lower,
+                                  &spread_low)) {
+            continue;
+        }
+        if ((smoothed[index] > (lower * MEM_L1I_LOW_NOISE_SKIP_RATIO)) &&
+            ((index + MEM_L1I_LOW_NOISE_WINDOW) < count) &&
+            (smoothed[index + 1u] > (smoothed[index] * MEM_L1I_LOW_NOISE_SKIP_RATIO))) {
+            upper_start = index + 1u;
+        }
+        if (!mem_l1i_window_stats(smoothed, upper_start, &upper, &spread_high)) {
+            continue;
+        }
+        if (spread_low > MEM_L1I_LOW_NOISE_SPREAD_MAX ||
+            spread_high > MEM_L1I_LOW_NOISE_SPREAD_MAX) {
+            continue;
+        }
+        if (upper < (lower * MEM_L1I_LOW_NOISE_RATIO_MIN)) {
+            continue;
+        }
+        if ((upper - lower) < MEM_L1I_LOW_NOISE_JUMP_NS) {
+            continue;
+        }
+        if (p10_ns[count - 1u] < (lower * MEM_L1I_LOW_NOISE_SUSTAIN_RATIO) ||
+            p10_ns[count - 2u] < (lower * MEM_L1I_LOW_NOISE_SUSTAIN_RATIO)) {
+            continue;
+        }
+
+        if (steps->count > 0u && (index - last_edge) <= MEM_L1I_LOW_NOISE_MERGE_POINTS) {
+            stats_step_t *const previous = &steps->items[steps->count - 1u];
+
+            previous->x_upper = bytes[upper_start];
+            previous->upper_ns = upper;
+            previous->ratio = previous->upper_ns / previous->lower_ns;
+            last_edge = index;
+            if (upper_start != index) {
+                index = upper_start;
+            }
+            continue;
+        }
+        if (steps->count >= STATS_MAX_STEPS) {
+            break;
+        }
+        {
+            stats_step_t *const step = &steps->items[steps->count];
+
+            step->x_lower = bytes[index - 1u];
+            step->x_upper = bytes[upper_start];
+            step->x = step->x_lower;
+            step->lower_ns = lower;
+            step->upper_ns = upper;
+            step->ratio = upper / lower;
+        }
+        last_edge = index;
+        steps->count++;
+        if (upper_start != index) {
+            index = upper_start;
+        }
+    }
+
+    free(smoothed);
+    return LB_STATUS_OK;
+}
+
+bool mem_l1i_detect(const size_t *bytes, const double *ns_per_line, size_t count,
+                    size_t *uop_bytes_out, size_t *l1i_bytes_out, double *l1i_ns_out)
+{
+    stats_steps_t steps = {0};
+    lb_status_t status = LB_STATUS_INVALID_ARG;
+
+    if (uop_bytes_out != NULL) {
+        *uop_bytes_out = 0u;
+    }
+    if (l1i_bytes_out != NULL) {
+        *l1i_bytes_out = 0u;
+    }
+    if (l1i_ns_out != NULL) {
+        *l1i_ns_out = 0.0;
+    }
+    if (bytes == NULL || ns_per_line == NULL || count < 4u) {
+        return false;
+    }
+
+    status = mem_l1i_find_steps(bytes, ns_per_line, count, &steps);
+    if (status != LB_STATUS_OK) {
+        return false;
+    }
+    return mem_l1i_classify_steps(&steps, uop_bytes_out, l1i_bytes_out, l1i_ns_out);
+}
+
+lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
+{
+    stats_series_t *series = NULL;
+    stats_steps_t steps = {0};
+    double samples[MEM_L1I_SAMPLES] = {0.0};
+    const char *level_names[MEM_L1I_MAX_LEVELS] = {"L1i", "L2", "L3"};
+    size_t level_count = 2u;
+    size_t uop_bytes = 0u;
+    size_t l1i_bytes = 0u;
+    double l1i_ns = 0.0;
+    uint32_t batch_ms = 0u;
+    uint64_t baseline = 0u;
+    size_t point = 0u;
+    lb_status_t status = LB_STATUS_NOMEM;
+
+    if (cfg == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    batch_ms = lb_bench_batch_ms(cfg, MEM_FAST_BATCH_MS);
+    lb_bench_apply_runtime(cfg);
+
+    series = stats_series_create("mem l1i", MEM_L1I_POINTS);
+    if (series == NULL) {
+        return LB_STATUS_NOMEM;
+    }
+
+    tty_section(cfg, "Instruction cache");
+    tty_kv(cfg, "Code footprint", "1 KiB .. 384 KiB (permuted, 6 chains)");
+    tty_kv(cfg, "Metric", "ns per 64 B line (15 ops)");
+    tty_kv(cfg, "Batch / samples", "%" PRIu32 " ms / %u", batch_ms, MEM_L1I_SAMPLES);
+    tty_blank(cfg);
+
+    baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
+
+    for (point = 0u; point < MEM_L1I_POINTS; point++) {
+        const mem_l1i_case_t *entry = &MEM_L1I_CASES[point];
+        size_t sample = 0u;
+
+        g_mem_sink = entry->fn(1u);
+        for (sample = 0u; sample < MEM_L1I_SAMPLES; sample++) {
+            samples[sample] = mem_l1i_sample(entry->fn, entry->ops_per_iter, batch_ms);
+        }
+        lb_bench_cool(cfg);
+
+        status = stats_series_push(series, entry->bytes, samples, MEM_L1I_SAMPLES);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+    }
+
+    {
+        size_t bytes[MEM_L1I_POINTS] = {0u};
+        double p10_ns[MEM_L1I_POINTS] = {0.0};
+        size_t index = 0u;
+        size_t count = stats_series_count(series);
+
+        if (count > MEM_L1I_POINTS) {
+            count = MEM_L1I_POINTS;
+        }
+        for (index = 0u; index < count; index++) {
+            stats_point_summary_t summary = {0};
+
+            status = stats_series_summary(series, index, &summary);
+            if (status != LB_STATUS_OK) {
+                goto cleanup;
+            }
+            bytes[index] = summary.x;
+            p10_ns[index] = summary.p10_ns;
+        }
+        status = mem_l1i_find_steps(bytes, p10_ns, count, &steps);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+    }
+
+    if (mem_l1i_classify_steps(&steps, &uop_bytes, &l1i_bytes, &l1i_ns)) {
+        lb_passport_mutable()->l1i_bytes = (uint64_t)l1i_bytes;
+        lb_passport_mutable()->l1i_ns = l1i_ns;
+        if (uop_bytes > 0u) {
+            level_names[0] = "uop-cache";
+            level_names[1] = "L1i";
+            level_names[2] = "L2";
+            level_count = 3u;
+        }
+    }
+
+    status = tty_plot_series_ex(cfg, series, &steps, level_names, level_count, 0u, false);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
+    }
+
+    tty_blank(cfg);
+    if (uop_bytes > 0u) {
+        char uop_str[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes((uint64_t)uop_bytes, uop_str, sizeof(uop_str));
+        tty_kv(cfg, "uop-cache est.", "~%s", uop_str);
+    }
+    if (l1i_bytes > 0u) {
+        char l1i_str[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes((uint64_t)l1i_bytes, l1i_str, sizeof(l1i_str));
+        tty_kv(cfg, "L1i est.", "~%s (%.2f ns/line)", l1i_str, l1i_ns);
+    } else {
+        tty_kv(cfg, "L1i est.", "not detected");
+    }
+
+    tty_blank(cfg);
+    lb_bench_canary_finish(cfg, baseline, true);
+    status = LB_STATUS_OK;
+
+cleanup:
+    stats_series_free(series);
     return status;
 }

@@ -105,47 +105,89 @@ static void test_topo_fs_estimator(void)
                "topo_fs rejects zero count");
 }
 
-static void test_br_rsb_estimator(void)
+static void test_mem_l1i_estimator(void)
 {
-    static const uint64_t DEPTHS[12] = {4u, 8u, 12u, 16u, 20u, 24u, 32u, 48u, 56u, 64u, 80u, 96u};
-    static const double INTEL_20[12] = {0.8415, 0.7387, 0.7474, 0.7322, 0.7686, 1.3703,
-                                        2.3629, 3.7338, 3.9804, 4.1675, 4.4650, 4.6427};
-    static const double SM8650Q_32[12] = {0.7911, 0.7435, 0.7082, 0.7419, 0.7083, 0.7132,
-                                          0.7055, 0.9960, 0.9898, 0.9851, 1.0110, 1.0214};
-    static const double M1_48[12] = {0.9226, 0.9051, 1.0049, 1.0440, 0.9995, 0.9979,
-                                     1.6093, 0.9485, 5.9192, 5.2468, 4.2164, 4.3295};
-    static const double RISCV_16[12] = {5.8774, 5.2810, 5.5858, 6.4191, 7.1116, 7.4288,
-                                        8.4083, 9.7899, 8.9203, 9.2226, 9.1101, 9.5869};
-    static const double FLAT[12] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
-    size_t base_index = 0u;
-    size_t threshold_index = 0u;
-    bool found = false;
+    static const size_t BYTES[17] = {
+        1024u,  2048u,  4096u,  8192u,   12288u,  16384u,  20480u,  24576u,  32768u,
+        49152u, 65536u, 98304u, 131072u, 196608u, 262144u, 327680u, 393216u,
+    };
+    static const double X86_UOP_L1I[17] = {
+        1.00, 1.00, 1.00, 1.00, 1.80, 1.80, 1.80, 1.80, 1.80,
+        4.20, 4.20, 4.20, 4.20, 4.20, 4.20, 4.20, 4.20,
+    };
+    static const double SINGLE_L1I[17] = {
+        1.10, 1.10, 1.10, 1.10, 1.10, 1.10, 1.10, 1.10, 1.10,
+        3.80, 3.80, 3.80, 3.80, 3.80, 3.80, 3.80, 3.80,
+    };
+    static const double CORTEX_A7[17] = {
+        4.00, 4.00, 4.00, 4.00, 4.00,  4.00,  9.50,  9.50,  9.50,
+        9.50, 9.50, 9.50, 9.50, 28.00, 28.00, 28.00, 28.00,
+    };
+    static const double APPLE_M1[17] = {
+        0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90,
+        0.90, 0.90, 0.90, 0.90, 0.90, 2.60, 2.60, 2.60,
+    };
+    static const double I5_14600KF[17] = {
+        0.532, 0.528, 0.527, 0.528, 0.619, 0.632, 0.631, 0.633, 0.659,
+        0.778, 0.781, 0.782, 0.785, 0.785, 0.785, 0.785, 0.785,
+    };
+    static const double LUCKFOX_AUTO[17] = {
+        6.60,  6.60,  6.60,  6.60,  6.60,  6.60,  6.60,  6.60,  29.80,
+        29.80, 29.80, 82.10, 82.10, 82.10, 82.10, 82.10, 82.10,
+    };
+    static const double RYZEN_NOISY[17] = {
+        0.90, 0.93, 0.88, 0.91, 0.89, 0.92, 0.87, 0.90, 0.93,
+        0.88, 0.91, 0.90, 0.89, 0.92, 0.88, 0.90, 0.91,
+    };
+    static const double INTEL_REAL[17] = {
+        0.748, 0.750, 0.748, 0.863, 0.959, 0.960, 0.968, 1.001, 1.011,
+        1.158, 1.180, 1.182, 1.183, 1.182, 1.182, 1.182, 1.186,
+    };
+    static const double RYZEN_FLAT[17] = {
+        1.159, 1.157, 1.160, 1.158, 1.161, 1.159, 1.162, 1.160, 1.158,
+        1.285, 1.283, 1.284, 1.282, 1.244, 1.246, 1.243, 1.244,
+    };
+    static const double FLAT[17] = {
+        1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+        1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+    };
+    size_t uop = 0u;
+    size_t l1i = 0u;
+    double l1i_ns = 0.0;
 
-    found = br_rsb_detect_threshold(DEPTHS, INTEL_20, 12u, &base_index, &threshold_index);
-    check_true(found && threshold_index > 0u && DEPTHS[threshold_index - 1u] == 20u,
-               "br_rsb detects 20-frame RSB on Intel curve");
-
-    found = br_rsb_detect_threshold(DEPTHS, SM8650Q_32, 12u, &base_index, &threshold_index);
-    check_true(found && threshold_index > 0u && DEPTHS[threshold_index - 1u] == 32u,
-               "br_rsb detects 32-frame RSB on SM8650Q curve");
-
-    found = br_rsb_detect_threshold(DEPTHS, M1_48, 12u, &base_index, &threshold_index);
-    check_true(found && threshold_index > 0u && DEPTHS[threshold_index - 1u] == 48u,
-               "br_rsb detects 48-frame RSB on M1 curve despite spike at 32");
-
-    found = br_rsb_detect_threshold(DEPTHS, RISCV_16, 12u, &base_index, &threshold_index);
-    check_true(found && threshold_index > 0u && DEPTHS[threshold_index - 1u] == 16u,
-               "br_rsb detects 16-frame RSB on RISC-V C910 curve");
-
-    found = br_rsb_detect_threshold(DEPTHS, FLAT, 12u, &base_index, &threshold_index);
-    check_true(!found, "br_rsb reports no threshold on flat curve");
-
-    check_true(!br_rsb_detect_threshold(NULL, FLAT, 12u, &base_index, &threshold_index),
-               "br_rsb rejects NULL depths");
-    check_true(!br_rsb_detect_threshold(DEPTHS, NULL, 12u, &base_index, &threshold_index),
-               "br_rsb rejects NULL latencies");
-    check_true(!br_rsb_detect_threshold(DEPTHS, FLAT, 1u, &base_index, &threshold_index),
-               "br_rsb rejects count < 2");
+    check_true(mem_l1i_detect(BYTES, X86_UOP_L1I, 17u, &uop, &l1i, &l1i_ns) && uop == 8192u &&
+                   l1i == 32768u && l1i_ns > 1.5,
+               "mem_l1i detects 8 KiB uop-cache and 32 KiB L1i");
+    check_true(mem_l1i_detect(BYTES, SINGLE_L1I, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 32768u && l1i_ns > 1.0,
+               "mem_l1i detects single-step 32 KiB L1i");
+    check_true(mem_l1i_detect(BYTES, CORTEX_A7, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 16384u && l1i_ns > 3.5,
+               "mem_l1i separates 16 KiB L1i from 128 KiB L2");
+    check_true(mem_l1i_detect(BYTES, APPLE_M1, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 196608u && l1i_ns > 0.8,
+               "mem_l1i detects 192 KiB L1i");
+    check_true(mem_l1i_detect(BYTES, I5_14600KF, 17u, &uop, &l1i, &l1i_ns) && uop == 8192u &&
+                   (l1i == 24576u || l1i == 32768u),
+               "mem_l1i detects i5-14600KF uop-cache and L1i");
+    check_true(mem_l1i_detect(BYTES, INTEL_REAL, 17u, &uop, &l1i, &l1i_ns) && uop == 4096u &&
+                   l1i == 32768u,
+               "mem_l1i detects 4 KiB uop-cache exit and 32 KiB L1i on Intel real curve");
+    check_true(mem_l1i_detect(BYTES, LUCKFOX_AUTO, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 24576u,
+               "mem_l1i keeps Cortex-A7 L1i at 24 KiB despite the 64 KiB L2 step");
+    check_true(!mem_l1i_detect(BYTES, RYZEN_NOISY, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 0u,
+               "mem_l1i reports no threshold on a noisy flat curve");
+    check_true(!mem_l1i_detect(BYTES, RYZEN_FLAT, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 0u,
+               "mem_l1i reports no threshold on the Ryzen real curve");
+    check_true(!mem_l1i_detect(BYTES, FLAT, 17u, &uop, &l1i, &l1i_ns) && uop == 0u && l1i == 0u,
+               "mem_l1i reports no threshold on flat curve");
+    check_true(!mem_l1i_detect(NULL, FLAT, 17u, &uop, &l1i, &l1i_ns), "mem_l1i rejects NULL bytes");
+    check_true(!mem_l1i_detect(BYTES, NULL, 17u, &uop, &l1i, &l1i_ns),
+               "mem_l1i rejects NULL latencies");
+    check_true(!mem_l1i_detect(BYTES, FLAT, 3u, &uop, &l1i, &l1i_ns), "mem_l1i rejects count < 4");
 }
 
 static void test_sys_freq(void)
@@ -215,8 +257,8 @@ int main(void)
     test_mem_line_estimator();
     test_mem_assoc_estimator();
     test_topo_fs_estimator();
-    test_br_rsb_estimator();
     test_sys_freq();
+    test_mem_l1i_estimator();
     test_core_rob_estimator();
 
     printf("test_bench: %d checks, %d failures\n", g_checks, g_failures);

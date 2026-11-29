@@ -31,6 +31,7 @@ static const lb_auto_probe_t AUTO_PROBES[] = {
     {"sys", "timer", sys_timer_run},
     {"sys", "freq", sys_freq_run},
     {"mem", "size", mem_size_run},
+    {"mem", "l1i", mem_l1i_run},
     {"mem", "assoc", mem_assoc_run},
     {"mem", "prefetch", mem_prefetch_run},
     {"tlb", "size", tlb_size_run},
@@ -128,6 +129,16 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
         }
     } else {
         tty_kv(cfg, "L1d est.", "not detected");
+    }
+    if (p->l1i_bytes > 0u) {
+        (void)tty_format_bytes(p->l1i_bytes, l1, sizeof(l1));
+        if (p->l1i_ns > 0.0) {
+            tty_kv(cfg, "L1i est.", "~%s (%.2f ns)", l1, p->l1i_ns);
+        } else {
+            tty_kv(cfg, "L1i est.", "~%s", l1);
+        }
+    } else {
+        tty_kv(cfg, "L1i est.", "not detected");
     }
     if (p->l1d_ways > 0u) {
         tty_kv(cfg, "L1d ways", "%" PRIu32, p->l1d_ways);
@@ -291,6 +302,8 @@ static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_csv_row(cfg, "auto,passport,freq_ghz,%.3f,ghz", p->freq_ghz);
     tty_csv_row(cfg, "auto,passport,l1d,%" PRIu64 ",bytes", p->l1d_bytes);
     tty_csv_row(cfg, "auto,passport,l1d_ways,%" PRIu32 ",ways", p->l1d_ways);
+    tty_csv_row(cfg, "auto,passport,l1i,%" PRIu64 ",bytes", p->l1i_bytes);
+    tty_csv_row(cfg, "auto,passport,l1i_ns,%.3f,ns", p->l1i_ns);
     tty_csv_row(cfg, "auto,passport,l2,%" PRIu64 ",bytes", p->l2_bytes);
     tty_csv_row(cfg, "auto,passport,l3,%" PRIu64 ",bytes", p->l3_bytes);
     tty_csv_row(cfg, "auto,passport,l1d_ns,%.3f,ns", p->l1d_ns);

@@ -28,6 +28,7 @@ static const lb_subtest_t MEM_SUBTESTS[] = {
     {"line", "cache line size from stride latency", mem_line_run},
     {"assoc", "cache associativity from a set-conflict scan", mem_assoc_run},
     {"prefetch", "sequential, strided, and random prefetcher probes", mem_prefetch_run},
+    {"l1i", "L1 instruction and uop-cache capacity without indirect branches", mem_l1i_run},
 };
 
 static const lb_subtest_t TLB_SUBTESTS[] = {
