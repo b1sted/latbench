@@ -252,6 +252,20 @@ static void test_core_rob_estimator(void)
     check_true(!core_rob_detect(OPS, FLAT, 3u, &rob), "core_rob rejects count < 4");
 }
 
+static void test_os_sched_threshold(void)
+{
+    check_true(os_sched_threshold_ns(0u, 0u) == UINT64_C(2000),
+               "os_sched applies 2 us minimum floor");
+    check_true(os_sched_threshold_ns(42u, 20u) == UINT64_C(2000),
+               "os_sched keeps 2 us floor on fast timers");
+    check_true(os_sched_threshold_ns(333u, 40u) == UINT64_C(3330),
+               "os_sched scales threshold with 333 ns coarse timer step");
+    check_true(os_sched_threshold_ns(100u, 500u) == UINT64_C(5000),
+               "os_sched scales threshold with slow timer call overhead");
+    check_true(os_sched_threshold_ns(UINT64_MAX, 0u) == UINT64_MAX,
+               "os_sched clamps overflowing timer step");
+}
+
 int main(void)
 {
     test_mem_line_estimator();
@@ -260,6 +274,7 @@ int main(void)
     test_sys_freq();
     test_mem_l1i_estimator();
     test_core_rob_estimator();
+    test_os_sched_threshold();
 
     printf("test_bench: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

@@ -167,10 +167,12 @@ static void test_lookup_and_modes(void)
     const lb_module_t *mem = lb_cli_find_module("mem");
     const lb_module_t *sys = lb_cli_find_module("sys");
     const lb_module_t *core = lb_cli_find_module("core");
+    const lb_module_t *os = lb_cli_find_module("os");
 
     check_true(dram != NULL && bw != NULL && bw->run != NULL,
                "module and subtest lookup finds dram bw");
     check_true(lb_cli_find_subtest(sys, "freq") != NULL, "sys module exposes freq subtest");
+    check_true(lb_cli_find_subtest(os, "sched") != NULL, "os module exposes sched subtest");
     check_true(lb_cli_find_subtest(mem, "l1i") != NULL, "mem module exposes l1i subtest");
     check_true(lb_cli_find_subtest(core, "op") != NULL, "core module exposes op subtest");
     check_true(lb_cli_find_subtest(core, "rob") != NULL, "core module exposes rob subtest");
