@@ -1236,6 +1236,7 @@ cleanup:
     pal_mem_free(arena);
     return status;
 }
+
 /* ----------------------------------------------------------------- mem l1i */
 
 /*
@@ -1599,6 +1600,44 @@ static double mem_l1i_sample(mem_l1i_fn_t fn, uint64_t ops_per_iter, uint32_t ba
     return lb_bench_ns_per_op(begin, end, total_ops) * (double)MEM_L1I_OPS_PER_LINE;
 }
 
+static bool mem_l1i_classify_steps(const stats_steps_t *steps, size_t *uop_bytes_out,
+                                   size_t *l1i_bytes_out, double *l1i_ns_out)
+{
+    size_t uop_bytes = 0u;
+    size_t l1i_bytes = 0u;
+    double l1i_ns = 0.0;
+
+    if (steps == NULL || steps->count == 0u) {
+        return false;
+    }
+
+    /*
+     * A uop-cache exit is a moderate 1.12x..1.65x rise. A much sharper jump at
+     * a small working set is the real L1i overflow of a core without a uop
+     * cache, so it must become the L1i estimate instead of the uop cache.
+     */
+    if (steps->count >= 2u && steps->items[0].x <= MEM_L1I_UOP_MAX_BYTES &&
+        steps->items[0].ratio <= MEM_L1I_UOP_MAX_RATIO && steps->items[1].x <= MEM_L1I_MAX_BYTES) {
+        uop_bytes = steps->items[0].x;
+        l1i_bytes = steps->items[1].x;
+        l1i_ns = steps->items[1].lower_ns;
+    } else {
+        l1i_bytes = steps->items[0].x;
+        l1i_ns = steps->items[0].lower_ns;
+    }
+
+    if (uop_bytes_out != NULL) {
+        *uop_bytes_out = uop_bytes;
+    }
+    if (l1i_bytes_out != NULL) {
+        *l1i_bytes_out = l1i_bytes;
+    }
+    if (l1i_ns_out != NULL) {
+        *l1i_ns_out = l1i_ns;
+    }
+    return true;
+}
+
 static double mem_l1i_median3(const double *values)
 {
     const double a = values[0];
@@ -1752,6 +1791,32 @@ static lb_status_t mem_l1i_find_steps(const size_t *bytes, const double *p10_ns,
     return LB_STATUS_OK;
 }
 
+bool mem_l1i_detect(const size_t *bytes, const double *ns_per_line, size_t count,
+                    size_t *uop_bytes_out, size_t *l1i_bytes_out, double *l1i_ns_out)
+{
+    stats_steps_t steps = {0};
+    lb_status_t status = LB_STATUS_INVALID_ARG;
+
+    if (uop_bytes_out != NULL) {
+        *uop_bytes_out = 0u;
+    }
+    if (l1i_bytes_out != NULL) {
+        *l1i_bytes_out = 0u;
+    }
+    if (l1i_ns_out != NULL) {
+        *l1i_ns_out = 0.0;
+    }
+    if (bytes == NULL || ns_per_line == NULL || count < 4u) {
+        return false;
+    }
+
+    status = mem_l1i_find_steps(bytes, ns_per_line, count, &steps);
+    if (status != LB_STATUS_OK) {
+        return false;
+    }
+    return mem_l1i_classify_steps(&steps, uop_bytes_out, l1i_bytes_out, l1i_ns_out);
+}
+
 lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
 {
     stats_series_t *series = NULL;
@@ -1828,20 +1893,15 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
         }
     }
 
-    /*
-     * First step only: a single L1i-to-L2 transition. Multi-step plateaus such
-     * as an Intel uop-cache exit are handled by the estimator.
-     */
-    if (steps.count > 1u) {
-        uop_bytes = 0u;
-        l1i_bytes = steps.items[0].x;
-        l1i_ns = steps.items[0].lower_ns;
-    }
-    if (uop_bytes > 0u) {
-        level_names[0] = "uop-cache";
-        level_names[1] = "L1i";
-        level_names[2] = "L2";
-        level_count = 3u;
+    if (mem_l1i_classify_steps(&steps, &uop_bytes, &l1i_bytes, &l1i_ns)) {
+        lb_passport_mutable()->l1i_bytes = (uint64_t)l1i_bytes;
+        lb_passport_mutable()->l1i_ns = l1i_ns;
+        if (uop_bytes > 0u) {
+            level_names[0] = "uop-cache";
+            level_names[1] = "L1i";
+            level_names[2] = "L2";
+            level_count = 3u;
+        }
     }
 
     status = tty_plot_series_ex(cfg, series, &steps, level_names, level_count, 0u, false);

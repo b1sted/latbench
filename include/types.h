@@ -70,6 +70,8 @@ typedef struct lb_passport_t {
 
     uint64_t l1d_bytes;
     double l1d_ns;
+    uint64_t l1i_bytes;
+    double l1i_ns;
     uint32_t l1d_ways;
     uint64_t l2_bytes;
     double l2_ns;

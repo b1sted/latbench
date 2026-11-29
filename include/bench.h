@@ -108,6 +108,8 @@ lb_status_t os_swap_run(const lb_cfg_t *cfg);
  */
 size_t mem_line_estimate_p10(const double *p10_ns, const size_t *steps, size_t count);
 size_t mem_assoc_knee(const double *row, size_t limit, double *ratio_out);
+bool mem_l1i_detect(const size_t *bytes, const double *ns_per_line, size_t count,
+                    size_t *uop_bytes_out, size_t *l1i_bytes_out, double *l1i_ns_out);
 
 /*
  * RSB depth thresholds. BR_RSB_SMALL_DEPTH bounds the shallow depths used to
