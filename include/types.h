@@ -109,6 +109,9 @@ typedef struct lb_passport_t {
     double os_shootdown_multi_us;
     double os_fork_us;
     double os_sleep_1us_p50_us;
+    uint64_t os_sched_preemptions;
+    double os_sched_p999_us;
+    double os_sched_max_us;
 } lb_passport_t;
 
 /* One measured latency sample. */

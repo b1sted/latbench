@@ -102,6 +102,7 @@ lb_status_t os_fork_run(const lb_cfg_t *cfg);
 lb_status_t os_sig_run(const lb_cfg_t *cfg);
 lb_status_t os_sleep_run(const lb_cfg_t *cfg);
 lb_status_t os_swap_run(const lb_cfg_t *cfg);
+lb_status_t os_sched_run(const lb_cfg_t *cfg);
 
 /*
  * Pure estimator helpers exported for unit testing. They return zero or false
@@ -130,5 +131,6 @@ bool br_rsb_detect_threshold(const uint64_t *depths, const double *ns_per_call, 
                              size_t *base_index_out, size_t *threshold_index_out);
 uint32_t topo_fs_estimate_line_offsets(const size_t *offsets, const double *samples, size_t count);
 bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count, size_t *rob_out);
+uint64_t os_sched_threshold_ns(uint64_t timer_step_ns, uint64_t iter_ns);
 
 #endif /* LB_BENCH_H */

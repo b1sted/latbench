@@ -188,6 +188,18 @@ static int test_auto_csv(void)
             fprintf(stderr, "FAIL: auto CSV has no ram nanosecond row\n");
             failures++;
         }
+        if (strstr(output, "auto,passport,sched_preemptions,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no sched_preemptions row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,sched_p999,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no sched_p999 row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,sched_max,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no sched_max row\n");
+            failures++;
+        }
     }
 
     (void)remove(TEST_CAPTURE_CSV);
@@ -233,6 +245,10 @@ static int test_auto_tty(void)
         if (strstr(output, "Logical CPUs") == NULL || strstr(output, "Clock est.") == NULL ||
             strstr(output, "L1i est.") == NULL || strstr(output, "RAM lat") == NULL) {
             fprintf(stderr, "FAIL: auto TTY output lacks expected Passport fields\n");
+            failures++;
+        }
+        if (strstr(output, "Sched jitter") == NULL) {
+            fprintf(stderr, "FAIL: auto TTY output lacks Sched jitter field\n");
             failures++;
         }
         if (strstr(output, "auto: sys info") != NULL) {

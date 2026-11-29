@@ -58,6 +58,7 @@ static const lb_auto_probe_t AUTO_PROBES[] = {
     {"os", "fork", os_fork_run},
     {"os", "sig", os_sig_run},
     {"os", "sleep", os_sleep_run},
+    {"os", "sched", os_sched_run},
 };
 
 static const char *auto_text(const char *text, const char *fallback)
@@ -290,6 +291,12 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     } else {
         tty_kv(cfg, "Sleep 1us", "not detected");
     }
+    if (p->os_sched_max_us > 0.0) {
+        tty_kv(cfg, "Sched jitter", "p99.9 %.2f / max %.2f us (%" PRIu64 " preempts)",
+               p->os_sched_p999_us, p->os_sched_max_us, p->os_sched_preemptions);
+    } else {
+        tty_kv(cfg, "Sched jitter", "not detected");
+    }
 }
 
 static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
@@ -338,6 +345,9 @@ static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_csv_row(cfg, "auto,passport,shootdown_multi,%.3f,us", p->os_shootdown_multi_us);
     tty_csv_row(cfg, "auto,passport,fork,%.3f,us", p->os_fork_us);
     tty_csv_row(cfg, "auto,passport,sleep_1us_p50,%.3f,us", p->os_sleep_1us_p50_us);
+    tty_csv_row(cfg, "auto,passport,sched_preemptions,%" PRIu64 ",count", p->os_sched_preemptions);
+    tty_csv_row(cfg, "auto,passport,sched_p999,%.3f,us", p->os_sched_p999_us);
+    tty_csv_row(cfg, "auto,passport,sched_max,%.3f,us", p->os_sched_max_us);
 }
 
 lb_status_t lb_auto_run(const lb_cfg_t *cfg)
