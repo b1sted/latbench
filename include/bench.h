@@ -111,13 +111,17 @@ size_t mem_assoc_knee(const double *row, size_t limit, double *ratio_out);
 
 /*
  * RSB depth thresholds. BR_RSB_SMALL_DEPTH bounds the shallow depths used to
- * estimate the call-entry baseline; BR_RSB_JUMP_PCT and BR_RSB_SUSTAIN_PCT are
- * the per-call latency jumps (percent over the baseline) that mark an RSB
- * overflow and that must persist at the next depth.
+ * estimate the call-entry baseline; BR_RSB_RIGHT_RATIO_MIN (vs. the left
+ * plateau), BR_RSB_FIRST_RIGHT_RATIO_MIN (vs. the first depth past the split),
+ * and BR_RSB_STEP_RATIO_MIN (when the slopes do not increase) gate a
+ * candidate split, and BR_RSB_HINGE_SSE_RATIO_MAX caps the residual sum of
+ * squares of the two-segment fit relative to the single-line fit.
  */
 #define BR_RSB_SMALL_DEPTH 32u
-#define BR_RSB_JUMP_PCT 30.0
-#define BR_RSB_SUSTAIN_PCT 25.0
+#define BR_RSB_RIGHT_RATIO_MIN 1.25
+#define BR_RSB_FIRST_RIGHT_RATIO_MIN 1.10
+#define BR_RSB_STEP_RATIO_MIN 1.50
+#define BR_RSB_HINGE_SSE_RATIO_MAX 0.50
 
 bool br_rsb_detect_threshold(const uint64_t *depths, const double *ns_per_call, size_t count,
                              size_t *base_index_out, size_t *threshold_index_out);

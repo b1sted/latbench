@@ -36,7 +36,7 @@
 #define BR_RSB_ITERATIONS UINT64_C(200000)
 #define BR_RSB_WARMUP UINT64_C(20000)
 #define BR_RSB_REPEATS 3u
-#define BR_RSB_DEPTH_COUNT 12u
+#define BR_RSB_DEPTH_COUNT 14u
 
 /* branch btb: indirect calls through a table of unique trampolines. */
 #define BR_BTB_MAX 4096u
@@ -66,7 +66,7 @@ static const size_t BR_HIST_PERIODS[BR_HIST_PERIOD_COUNT] = {
 };
 
 static const uint64_t BR_RSB_DEPTHS[BR_RSB_DEPTH_COUNT] = {
-    4u, 8u, 12u, 16u, 20u, 24u, 32u, 48u, 56u, 64u, 80u, 96u,
+    2u, 4u, 6u, 8u, 12u, 16u, 20u, 24u, 32u, 48u, 56u, 64u, 80u, 96u,
 };
 
 static const size_t BR_BTB_COUNTS[BR_BTB_COUNT_COUNT] = {
@@ -451,7 +451,7 @@ lb_status_t br_rsb_run(const lb_cfg_t *cfg)
     if (threshold_found) {
         lb_passport_mutable()->rsb_frames = BR_RSB_DEPTHS[threshold_index - 1u];
         tty_blank(cfg);
-        tty_header(cfg, "  RSB threshold: ~%" PRIu64 " frames (next depth +30%%)",
+        tty_header(cfg, "  RSB threshold: ~%" PRIu64 " frames (piecewise hinge fit)",
                    BR_RSB_DEPTHS[threshold_index - 1u]);
         tty_csv_row(cfg, "branch,rsb,threshold,%" PRIu64 ",frames",
                     BR_RSB_DEPTHS[threshold_index - 1u]);
