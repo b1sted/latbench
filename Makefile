@@ -55,7 +55,8 @@ CORE_SRCS := src/core/main.c src/core/cli.c src/core/stats.c src/core/tty.c \
 # Add new src/bench/*.c files here as their modules are implemented.
 BENCH_SRCS := src/bench/bench_common.c src/bench/bench_sys.c src/bench/bench_mem.c \
 	src/bench/bench_tlb.c src/bench/bench_core.c src/bench/bench_branch.c \
-	src/bench/bench_dram.c src/bench/bench_topo.c src/bench/bench_os.c
+	src/bench/bench_rsb.c src/bench/bench_dram.c src/bench/bench_topo.c \
+	src/bench/bench_os.c
 
 SRCS := $(CORE_SRCS) $(BENCH_SRCS)
 SRCS += $(PLATFORM_SRCS)
@@ -82,6 +83,7 @@ PLATFORM_LEAKS_OBJS := $(PLATFORM_SRCS:%.c=$(LEAKS_OBJDIR)/%.o)
 
 TEST_SRCS := tests/core/test_stats.c tests/core/test_tty.c tests/core/test_util.c \
 	tests/core/test_auto.c tests/core/test_cli.c tests/core/test_bench.c \
+	tests/core/test_rsb.c \
 	$(wildcard tests/platform/test_*.c)
 TEST_RELEASE_OBJS := $(patsubst tests/%.c,$(TEST_OBJDIR)/rel/tests/%.o,$(TEST_SRCS))
 TEST_LEAKS_OBJS := $(patsubst tests/%.c,$(LEAKS_OBJDIR)/tests/%.o,$(TEST_SRCS))

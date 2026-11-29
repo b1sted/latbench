@@ -108,6 +108,17 @@ lb_status_t os_swap_run(const lb_cfg_t *cfg);
  */
 size_t mem_line_estimate_p10(const double *p10_ns, const size_t *steps, size_t count);
 size_t mem_assoc_knee(const double *row, size_t limit, double *ratio_out);
+
+/*
+ * RSB depth thresholds. BR_RSB_SMALL_DEPTH bounds the shallow depths used to
+ * estimate the call-entry baseline; BR_RSB_JUMP_PCT and BR_RSB_SUSTAIN_PCT are
+ * the per-call latency jumps (percent over the baseline) that mark an RSB
+ * overflow and that must persist at the next depth.
+ */
+#define BR_RSB_SMALL_DEPTH 32u
+#define BR_RSB_JUMP_PCT 30.0
+#define BR_RSB_SUSTAIN_PCT 25.0
+
 bool br_rsb_detect_threshold(const uint64_t *depths, const double *ns_per_call, size_t count,
                              size_t *base_index_out, size_t *threshold_index_out);
 uint32_t topo_fs_estimate_line_offsets(const size_t *offsets, const double *samples, size_t count);
