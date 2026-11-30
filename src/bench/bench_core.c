@@ -439,6 +439,12 @@ lb_status_t core_ilp_run(const lb_cfg_t *cfg)
     core_ilp_table(cfg, "FPU", CORE_ILP_FP_FNS, &passport->fpu_ilp_chains,
                    &passport->fpu_ilp_speedup);
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"core\",\"subtest\":\"ilp\",\"alu_chains\":%" PRIu32
+                    ",\"alu_speedup\":%.2f,\"fpu_chains\":%" PRIu32 ",\"fpu_speedup\":%.2f}\n",
+                    passport->alu_ilp_chains, tty_json_finite(passport->alu_ilp_speedup),
+                    passport->fpu_ilp_chains, tty_json_finite(passport->fpu_ilp_speedup));
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
     return LB_STATUS_OK;
@@ -625,6 +631,14 @@ lb_status_t core_mlp_run(const lb_cfg_t *cfg)
 
         tty_header(cfg, "  %7zu %12.2f %14.1f", chains, ns_per_access, mega_accesses);
         tty_csv_row(cfg, "core,mlp,%zu,%.3f,%.2f", chains, ns_per_access, mega_accesses);
+        if (chain_index == 0u) {
+            tty_json_printf(cfg, "{\"module\":\"core\",\"subtest\":\"mlp\",\"series\":[");
+        }
+        tty_json_printf(cfg, "%s{\"chains\":%zu,\"m_accesses_per_s\":%.2f}",
+                        (chain_index == 0u) ? "" : ",", chains, tty_json_finite(mega_accesses));
+    }
+    if (chain_count > 0u) {
+        tty_json_printf(cfg, "],\"peak_m_accesses_per_s\":%.2f}\n", tty_json_finite(peak));
     }
 
     if (chain_count > 0u && peak > 0.0) {
@@ -765,6 +779,7 @@ lb_status_t core_align_run(const lb_cfg_t *cfg)
     tty_blank(cfg);
     tty_header(cfg, "  %-12s %8s %12s", "Offset", "Bytes", "ns/read");
     tty_csv_row(cfg, "core,align,offset,ns_per_read");
+    tty_json_printf(cfg, "{\"module\":\"core\",\"subtest\":\"align\",\"variants\":[");
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
@@ -783,7 +798,12 @@ lb_status_t core_align_run(const lb_cfg_t *cfg)
         tty_header(cfg, "  %-12s %8zu %12.4f", CORE_ALIGN_NAMES[case_index], offsets[case_index],
                    ns_per_read);
         tty_csv_row(cfg, "core,align,%zu,%.4f", offsets[case_index], ns_per_read);
+        tty_json_printf(cfg, "%s{\"name\":", (case_index == 0u) ? "" : ",");
+        tty_json_string(cfg, CORE_ALIGN_NAMES[case_index]);
+        tty_json_printf(cfg, ",\"offset\":%zu,\"ns_per_read\":%.4f}", offsets[case_index],
+                        tty_json_finite(ns_per_read));
     }
+    tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
@@ -1041,6 +1061,7 @@ lb_status_t core_stlf_run(const lb_cfg_t *cfg)
     tty_blank(cfg);
     tty_header(cfg, "  %-12s %12s %12s", "Variant", "ns/op", "delta ns");
     tty_csv_row(cfg, "core,stlf,variant,ns_per_op,delta_ns");
+    tty_json_printf(cfg, "{\"module\":\"core\",\"subtest\":\"stlf\",\"variants\":[");
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
@@ -1071,7 +1092,12 @@ lb_status_t core_stlf_run(const lb_cfg_t *cfg)
         tty_header(cfg, "  %-12s %12.4f %+12.4f", CORE_STLF_NAMES[case_index], ns_per_op, delta_ns);
         tty_csv_row(cfg, "core,stlf,%s,%.4f,%.4f", CORE_STLF_NAMES[case_index], ns_per_op,
                     delta_ns);
+        tty_json_printf(cfg, "%s{\"variant\":", (case_index == 0u) ? "" : ",");
+        tty_json_string(cfg, CORE_STLF_NAMES[case_index]);
+        tty_json_printf(cfg, ",\"ns_per_op\":%.4f,\"delta_ns\":%.4f}", tty_json_finite(ns_per_op),
+                        tty_json_finite(delta_ns));
     }
+    tty_json_printf(cfg, "],\"worst_stall_ns\":%.4f}\n", tty_json_finite(worst_stall_ns));
 
     if (worst_stall_ns > CORE_STLF_STALL_MIN_NS) {
         lb_passport_mutable()->stlf_stall_ns = worst_stall_ns;
@@ -1326,6 +1352,13 @@ lb_status_t core_op_run(const lb_cfg_t *cfg)
         tty_csv_row(cfg, "core,op,fsqrt_f64,unsupported,0.00");
     }
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"core\",\"subtest\":\"op\",\"freq_ghz\":%.3f,"
+                    "\"load_l1_ns\":%.4f,\"imul_u32_ns\":%.4f,\"idiv_u32_ns\":%.4f,"
+                    "\"fdiv_f64_ns\":%.4f,\"fsqrt_f64_ns\":%.4f}\n",
+                    tty_json_finite(freq_ghz), tty_json_finite(load_ns), tty_json_finite(imul_ns),
+                    tty_json_finite(idiv_ns), tty_json_finite(fdiv_ns), tty_json_finite(fsqrt_ns));
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
     status = LB_STATUS_OK;
@@ -1571,6 +1604,17 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
                    ops_grid[CORE_ROB_POINTS - 1u]);
         tty_csv_row(cfg, "core,rob,threshold,0,entries");
     }
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"core\",\"subtest\":\"rob\",\"threshold_entries\":%zu,"
+                    "\"points\":[",
+                    detected ? rob_est : 0u);
+    for (point = 0u; point < CORE_ROB_POINTS; point++) {
+        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
+        tty_json_printf(cfg, "%s{\"fillers\":%zu,\"ns_per_pair\":%.2f}", (point == 0u) ? "" : ",",
+                        fillers, tty_json_finite(lat[point]));
+    }
+    tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);

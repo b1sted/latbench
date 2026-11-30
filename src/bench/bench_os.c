@@ -114,6 +114,12 @@ lb_status_t os_syscall_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "os,syscall,kernel_write,%.2f", syscall_ns);
     tty_csv_row(cfg, "os,syscall,delta,%.2f", delta_ns);
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"os\",\"subtest\":\"syscall\",\"vdso_timer_ns\":%.2f,"
+                    "\"kernel_write_ns\":%.2f,\"delta_ns\":%.2f}\n",
+                    tty_json_finite(timer_ns), tty_json_finite(syscall_ns),
+                    tty_json_finite(delta_ns));
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, false);
     return LB_STATUS_OK;
@@ -184,6 +190,12 @@ lb_status_t os_ctx_run(const lb_cfg_t *cfg)
         }
     }
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"os\",\"subtest\":\"ctx\",\"thread_us\":%.3f,"
+                    "\"proc_us\":%.3f}\n",
+                    tty_json_finite(lb_passport_get()->os_ctx_thread_us),
+                    tty_json_finite(lb_passport_get()->os_ctx_proc_us));
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, false);
     return LB_STATUS_OK;
@@ -223,6 +235,9 @@ lb_status_t os_wakeup_run(const lb_cfg_t *cfg)
     tty_kv(cfg, "Wakeups", "%" PRIu64, result.wakeups);
     tty_kv(cfg, "Latency", "%.3f us/wakeup", us_per_wakeup);
     tty_csv_row(cfg, "os,wakeup,us_per_wakeup,%.3f,us", us_per_wakeup);
+
+    tty_json_printf(cfg, "{\"module\":\"os\",\"subtest\":\"wakeup\",\"us_per_wakeup\":%.3f}\n",
+                    tty_json_finite(us_per_wakeup));
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, false);
@@ -284,6 +299,13 @@ lb_status_t os_shootdown_run(const lb_cfg_t *cfg)
         tty_warn("os shootdown: multi-thread probe produced no samples");
     }
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"os\",\"subtest\":\"shootdown\",\"single_us\":%.3f,"
+                    "\"multi_us\":%.3f,\"multi_skipped\":%s}\n",
+                    tty_json_finite(single_us),
+                    tty_json_finite(lb_passport_get()->os_shootdown_multi_us),
+                    result.multi_skipped ? "true" : "false");
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, false);
     return LB_STATUS_OK;
@@ -323,6 +345,9 @@ lb_status_t os_fork_run(const lb_cfg_t *cfg)
     tty_kv(cfg, "Forks", "%" PRIu64, result.forks);
     tty_kv(cfg, "Latency", "%.3f us/fork", us_per_fork);
     tty_csv_row(cfg, "os,fork,us_per_fork,%.3f,us", us_per_fork);
+
+    tty_json_printf(cfg, "{\"module\":\"os\",\"subtest\":\"fork\",\"us_per_fork\":%.3f}\n",
+                    tty_json_finite(us_per_fork));
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, false);
@@ -365,6 +390,9 @@ lb_status_t os_sig_run(const lb_cfg_t *cfg)
     tty_kv(cfg, "Latency", "%.2f ns/signal (%.3f us)", ns_per_signal, us_per_signal);
     tty_csv_row(cfg, "os,sig,ns_per_signal,%.2f,ns", ns_per_signal);
 
+    tty_json_printf(cfg, "{\"module\":\"os\",\"subtest\":\"sig\",\"ns_per_signal\":%.2f}\n",
+                    tty_json_finite(ns_per_signal));
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, false);
     return LB_STATUS_OK;
@@ -405,6 +433,12 @@ static lb_status_t os_sleep_run_target(const lb_cfg_t *cfg, uint32_t target_us, 
                p10_ns / OS_NS_PER_US, p50_ns / OS_NS_PER_US, p90_ns / OS_NS_PER_US, overshoot_us);
     tty_csv_row(cfg, "os,sleep,%" PRIu32 ",%.3f,%.3f,%.3f,%.3f", target_us, p10_ns / OS_NS_PER_US,
                 p50_ns / OS_NS_PER_US, p90_ns / OS_NS_PER_US, overshoot_us);
+    tty_json_printf(cfg,
+                    "{\"target_us\":%" PRIu32 ",\"p10_us\":%.3f,\"p50_us\":%.3f,"
+                    "\"p90_us\":%.3f,\"overshoot_us\":%.3f}",
+                    target_us, tty_json_finite(p10_ns / OS_NS_PER_US),
+                    tty_json_finite(p50_ns / OS_NS_PER_US), tty_json_finite(p90_ns / OS_NS_PER_US),
+                    tty_json_finite(overshoot_us));
     return LB_STATUS_OK;
 }
 
@@ -427,15 +461,18 @@ lb_status_t os_sleep_run(const lb_cfg_t *cfg)
     tty_blank(cfg);
     tty_header(cfg, "  %10s %12s %12s %12s %12s", "Target", "p10", "p50", "p90", "overshoot");
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
+    tty_json_printf(cfg, "{\"module\":\"os\",\"subtest\":\"sleep\",\"targets\":[");
 
     status = os_sleep_run_target(cfg, OS_SLEEP_TARGET_SHORT_US, samples);
     if (status != LB_STATUS_OK) {
         return status;
     }
+    tty_json_printf(cfg, ",");
     status = os_sleep_run_target(cfg, OS_SLEEP_TARGET_LONG_US, samples);
     if (status != LB_STATUS_OK) {
         return status;
     }
+    tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, false);
@@ -477,6 +514,7 @@ lb_status_t os_swap_run(const lb_cfg_t *cfg)
         tty_header(cfg, "os swap: skipped (no active swap or MADV_PAGEOUT unsupported)");
         tty_csv_row(cfg, "os,swap,metric,value,unit");
         tty_csv_row(cfg, "os,swap,status,skipped,text");
+        tty_json_printf(cfg, "{\"module\":\"os\",\"subtest\":\"swap\",\"status\":\"skipped\"}\n");
         status = LB_STATUS_OK;
         goto cleanup;
     }
@@ -521,6 +559,14 @@ lb_status_t os_swap_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "os,swap,p99_us,%.3f,us", p99_us);
     tty_csv_row(cfg, "os,swap,major_faults,%" PRIu64 ",count", result.major_faults);
     tty_csv_row(cfg, "os,swap,minor_faults,%" PRIu64 ",count", result.minor_faults);
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"os\",\"subtest\":\"swap\",\"pages\":%zu,\"p10_us\":%.3f,"
+                    "\"p50_us\":%.3f,\"p90_us\":%.3f,\"p99_us\":%.3f,\"major_faults\":%" PRIu64
+                    ",\"minor_faults\":%" PRIu64 "}\n",
+                    count, tty_json_finite(p10_us), tty_json_finite(p50_us),
+                    tty_json_finite(p90_us), tty_json_finite(p99_us), result.major_faults,
+                    result.minor_faults);
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, false);
@@ -753,6 +799,14 @@ lb_status_t os_sched_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "os,sched,p99_us,%.3f,us", p99_us);
     tty_csv_row(cfg, "os,sched,p999_us,%.3f,us", p999_us);
     tty_csv_row(cfg, "os,sched,max_us,%.3f,us", max_us);
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"os\",\"subtest\":\"sched\",\"threshold_ns\":%" PRIu64
+                    ",\"preemptions\":%" PRIu64 ",\"stolen_pct\":%.4f,\"quantum_p50_ms\":%.3f,"
+                    "\"p50_us\":%.3f,\"p99_us\":%.3f,\"p999_us\":%.3f,\"max_us\":%.3f}\n",
+                    threshold_ns, preemptions, tty_json_finite(stolen_pct),
+                    tty_json_finite(quantum_p50_ms), tty_json_finite(p50_us),
+                    tty_json_finite(p99_us), tty_json_finite(p999_us), tty_json_finite(max_us));
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, false);

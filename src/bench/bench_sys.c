@@ -153,6 +153,15 @@ lb_status_t sys_info_run(const lb_cfg_t *cfg)
                 cfg->qos_set ? (cfg->qos_perf ? "perf" : "bg") : "none");
     tty_csv_row(cfg, "sys,info,qos_status,%s,status", cfg->qos_set ? "requested" : "not-requested");
 
+    tty_json_printf(cfg, "{\"module\":\"sys\",\"subtest\":\"info\",\"arch\":");
+    tty_json_string(cfg, pal_arch_name());
+    tty_json_printf(cfg,
+                    ",\"page_size\":%zu,\"total_ram\":%" PRIu64 ",\"cpu_count\":%" PRIu32
+                    ",\"max_mem\":%" PRIu64 ",\"thp_policy\":\"%s\",\"batch_ms\":%" PRIu32
+                    ",\"cool_ms\":%" PRIu32 "}\n",
+                    page_size, ram_bytes, cpu_count, max_mem_bytes, cfg->no_thp ? "no-thp" : "thp",
+                    cfg->batch_ms, cfg->cool_ms);
+
     return LB_STATUS_OK;
 }
 
@@ -271,6 +280,12 @@ lb_status_t sys_timer_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "sys,timer,batch_total,%" PRIu64 ",ns", total_ns);
     tty_csv_row(cfg, "sys,timer,clock_step_le_overhead,%s,bool", clock_limited ? "true" : "false");
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"sys\",\"subtest\":\"timer\",\"timer_resolution_ns\":%" PRIu64
+                    ",\"now_ns_overhead_ns\":%s,\"batch_total_ns\":%" PRIu64
+                    ",\"clock_step_le_overhead\":%s}\n",
+                    resolution_ns, overhead, total_ns, clock_limited ? "true" : "false");
+
     return LB_STATUS_OK;
 }
 
@@ -329,6 +344,12 @@ lb_status_t sys_throttle_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "sys,throttle,minimum,%.1f,percent", min_pct);
     tty_csv_row(cfg, "sys,throttle,drop,%.1f,percent", 100.0 - min_pct);
     tty_csv_row(cfg, "sys,throttle,final,%.1f,percent", final_pct);
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"sys\",\"subtest\":\"throttle\",\"minimum_pct\":%.1f,"
+                    "\"drop_pct\":%.1f,\"final_pct\":%.1f}\n",
+                    tty_json_finite(min_pct), tty_json_finite(100.0 - min_pct),
+                    tty_json_finite(final_pct));
 
     return LB_STATUS_OK;
 }
@@ -482,6 +503,11 @@ lb_status_t sys_freq_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "sys,freq,freq_ghz,%.3f,ghz", p10_ghz);
     tty_csv_row(cfg, "sys,freq,freq_p50_ghz,%.3f,ghz", p50_ghz);
     tty_csv_row(cfg, "sys,freq,ns_per_cycle,%.4f,ns", p10_ns);
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"sys\",\"subtest\":\"freq\",\"freq_ghz\":%.3f,"
+                    "\"freq_p50_ghz\":%.3f,\"ns_per_cycle\":%.4f}\n",
+                    tty_json_finite(p10_ghz), tty_json_finite(p50_ghz), tty_json_finite(p10_ns));
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
