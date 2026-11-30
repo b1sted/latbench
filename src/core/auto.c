@@ -16,6 +16,10 @@
 #include "tty.h"
 #include "types.h"
 
+#ifndef LB_VERSION
+#define LB_VERSION "0.3.0"
+#endif
+
 typedef struct lb_auto_probe_t {
     const char *module;
     const char *name;
@@ -360,6 +364,69 @@ static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_csv_row(cfg, "auto,passport,sched_max,%.3f,us", p->os_sched_max_us);
 }
 
+static void auto_publish_json(const lb_cfg_t *cfg, const lb_passport_t *p)
+{
+    tty_json_printf(cfg, "{\"version\":");
+    tty_json_string(cfg, LB_VERSION);
+    tty_json_printf(cfg, ",\"mode\":\"auto\",\"passport\":{");
+
+    tty_json_printf(cfg, "\"cpu_os\":{\"arch\":");
+    tty_json_string(cfg, auto_text(p->arch, "unknown"));
+    tty_json_printf(cfg,
+                    ",\"page_size_bytes\":%zu,\"ram_bytes\":%" PRIu64 ",\"cpu_count\":%" PRIu32
+                    ",\"freq_ghz\":%.3f},",
+                    p->page_size, p->ram_bytes, p->cpu_count, tty_json_finite(p->freq_ghz));
+
+    tty_json_printf(
+        cfg,
+        "\"cache_tlb\":{\"l1d_bytes\":%" PRIu64 ",\"l1d_ns\":%.3f,\"l1i_bytes\":%" PRIu64
+        ",\"l1i_ns\":%.3f,\"l1d_ways\":%" PRIu32 ",\"l2_bytes\":%" PRIu64
+        ",\"l2_ns\":%.3f,\"l3_bytes\":%" PRIu64 ",\"l3_ns\":%.3f,\"coherence_line_bytes\":%" PRIu32
+        ",\"l1dtlb_entries\":%" PRIu32 "},",
+        p->l1d_bytes, tty_json_finite(p->l1d_ns), p->l1i_bytes, tty_json_finite(p->l1i_ns),
+        p->l1d_ways, p->l2_bytes, tty_json_finite(p->l2_ns), p->l3_bytes, tty_json_finite(p->l3_ns),
+        p->coherence_line_bytes, p->l1dtlb_entries);
+
+    tty_json_printf(cfg,
+                    "\"core_branch\":{\"alu_ilp_chains\":%" PRIu32
+                    ",\"alu_ilp_speedup\":%.3f,\"fpu_ilp_chains\":%" PRIu32
+                    ",\"fpu_ilp_speedup\":%.3f,\"l1_load_ns\":%.3f,\"rob_entries\":%" PRIu32
+                    ",\"stlf_stall_ns\":%.3f,\"stlf_variant\":",
+                    p->alu_ilp_chains, tty_json_finite(p->alu_ilp_speedup), p->fpu_ilp_chains,
+                    tty_json_finite(p->fpu_ilp_speedup), tty_json_finite(p->l1_load_ns),
+                    p->rob_entries, tty_json_finite(p->stlf_stall_ns));
+    tty_json_string(cfg, auto_text(p->stlf_variant, "none"));
+    tty_json_printf(
+        cfg, ",\"rsb_frames\":%" PRIu64 ",\"btb_targets\":%" PRIu64 ",\"mispredict_ns\":%.3f},",
+        p->rsb_frames, p->btb_targets, tty_json_finite(p->mispredict_ns));
+
+    tty_json_printf(cfg,
+                    "\"dram_topo\":{\"dram_read_gibs\":%.3f,\"dram_write_gibs\":%.3f,"
+                    "\"ram_ns\":%.3f,\"row_delta_ns\":%.3f,\"row_delta_pct\":%.3f,"
+                    "\"pingpong_min_ns\":%" PRIu64 ",\"pingpong_med_ns\":%" PRIu64
+                    ",\"pingpong_max_ns\":%" PRIu64 ",\"numa_nodes\":%" PRIu32
+                    ",\"numa_local_ns\":%.3f,\"numa_remote_ns\":%.3f},",
+                    tty_json_finite(p->dram_read_gibs), tty_json_finite(p->dram_write_gibs),
+                    tty_json_finite(p->ram_ns), tty_json_finite(p->row_delta_ns),
+                    tty_json_finite(p->row_delta_pct), p->pp_min_ns, p->pp_med_ns, p->pp_max_ns,
+                    p->numa_nodes, tty_json_finite(p->numa_local_ns),
+                    tty_json_finite(p->numa_remote_ns));
+
+    tty_json_printf(cfg,
+                    "\"os\":{\"syscall_ns\":%.3f,\"ctx_thread_us\":%.3f,\"ctx_proc_us\":%.3f,"
+                    "\"wakeup_us\":%.3f,\"shootdown_single_us\":%.3f,\"shootdown_multi_us\":%.3f,"
+                    "\"fork_us\":%.3f,\"sleep_1us_p50_us\":%.3f,\"sched_preemptions\":%" PRIu64
+                    ",\"sched_p999_us\":%.3f,\"sched_max_us\":%.3f}",
+                    tty_json_finite(p->os_syscall_ns), tty_json_finite(p->os_ctx_thread_us),
+                    tty_json_finite(p->os_ctx_proc_us), tty_json_finite(p->os_wakeup_us),
+                    tty_json_finite(p->os_shootdown_single_us),
+                    tty_json_finite(p->os_shootdown_multi_us), tty_json_finite(p->os_fork_us),
+                    tty_json_finite(p->os_sleep_1us_p50_us), p->os_sched_preemptions,
+                    tty_json_finite(p->os_sched_p999_us), tty_json_finite(p->os_sched_max_us));
+
+    tty_json_printf(cfg, "}}\n");
+}
+
 lb_status_t lb_auto_run(const lb_cfg_t *cfg)
 {
     lb_cfg_t run = {0};
@@ -429,14 +496,19 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
 
     if (cfg->csv) {
         /*
-         * Probe CSV rows are suppressed while auto_mode is set. Render the
-         * final passport through a copy that clears it so the only records on
-         * stdout are the unified module,subtest,metric,value,unit table.
+         * Probe CSV/JSON rows are suppressed while auto_mode is set. Render
+         * the final passport through a copy that clears it so stdout holds
+         * only the unified passport output.
          */
         render = *cfg;
         render.csv = cfg->csv;
         render.auto_mode = false;
         auto_publish_csv(&render, passport);
+    } else if (cfg->json) {
+        render = *cfg;
+        render.json = cfg->json;
+        render.auto_mode = false;
+        auto_publish_json(&render, passport);
     } else if (!cfg->quiet) {
         render = *cfg;
         render.csv = false;
