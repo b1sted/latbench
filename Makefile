@@ -166,9 +166,16 @@ test: $(BIN) $(TEST_BINS)
 
 leaks: $(LEAKS_BIN) $(LEAKS_TEST_BINS)
 	@set -e; \
+	asan_opts="detect_leaks=1"; \
+	probe_err=$$(ASAN_OPTIONS=detect_leaks=1 ./$(LEAKS_BIN) -V 2>&1 >/dev/null || true); \
+	case "$$probe_err" in \
+	*"detect_leaks is not supported"*) \
+		echo "leaks: LeakSanitizer unsupported on this host, running ASan+UBSan only"; \
+		asan_opts="" ;; \
+	esac; \
 	for test_bin in $(LEAKS_TEST_BINS); do \
 		echo "RUN $$test_bin"; \
-		ASAN_OPTIONS=detect_leaks=1 \
+		ASAN_OPTIONS="$$asan_opts" \
 		UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 		./$$test_bin; \
 	done
