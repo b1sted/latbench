@@ -31,6 +31,7 @@
 
 #include "pal/compiler.h"
 #include "pal/pal.h"
+#include "pal/pal_numa.h"
 #include "pal/pal_os.h"
 #include "pal_internal.h"
 
@@ -1002,6 +1003,51 @@ lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t cap
     }
     if (max_pages == 0u || samples_ns == NULL || out_count == NULL || out == NULL ||
         capacity < max_pages) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    return LB_STATUS_UNSUPPORTED;
+}
+
+lb_status_t pal_numa_topology(pal_numa_topo_t *out)
+{
+    if (out == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    *out = (pal_numa_topo_t){0};
+    return LB_STATUS_UNSUPPORTED;
+}
+
+lb_status_t pal_numa_alloc_on_node(size_t size, int32_t node_id, uint32_t flags, pal_mem_t **out)
+{
+    if (out != NULL) {
+        *out = NULL;
+    }
+    if (out == NULL || size == 0u || node_id < 0) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    (void)flags;
+    return LB_STATUS_UNSUPPORTED;
+}
+
+lb_status_t pal_numa_set_membind(int32_t node_id)
+{
+    if (node_id < 0) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    return LB_STATUS_UNSUPPORTED;
+}
+
+lb_status_t pal_numa_reset_membind(void)
+{
+    return LB_STATUS_UNSUPPORTED;
+}
+
+lb_status_t pal_numa_current_node(int32_t *node_out)
+{
+    if (node_out != NULL) {
+        *node_out = -1;
+    }
+    if (node_out == NULL) {
         return LB_STATUS_INVALID_ARG;
     }
     return LB_STATUS_UNSUPPORTED;
