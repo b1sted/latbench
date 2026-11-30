@@ -73,6 +73,7 @@ static void test_valid_flags(void)
         "10",       "--thp",     "--threads", "4",          "--csv", "--no-color",
     };
     const char *const numa_args[] = {"latbench", "numa", "bw", "--threads", "4"};
+    const char *const json_args[] = {"latbench", "auto", "--json"};
     const char *const ctx_args[] = {"latbench", "os", "ctx", "--mode", "proc"};
     const char *const help_args[] = {"latbench", "--help", "--no-color"};
     const char *const ver_args[] = {"latbench", "-V"};
@@ -92,6 +93,11 @@ static void test_valid_flags(void)
                    LB_STATUS_OK,
                "numa bw --threads succeeds");
     check_true(cfg.threads == 4u, "numa bw records --threads value");
+
+    check_true(parse_list(json_args, (int)(sizeof(json_args) / sizeof(json_args[0])), &cfg, &res) ==
+                   LB_STATUS_OK,
+               "auto --json succeeds");
+    check_true(cfg.json && !cfg.csv, "--json sets json flag without csv");
 
     check_true(parse_list(ctx_args, (int)(sizeof(ctx_args) / sizeof(ctx_args[0])), &cfg, &res) ==
                    LB_STATUS_OK,
@@ -124,6 +130,7 @@ static void test_invalid_flags(void)
     const char *const bad_threads_zero[] = {"latbench", "dram", "bw", "--threads", "0"};
     const char *const bad_threads_scope[] = {"latbench", "mem", "size", "--threads", "2"};
     const char *const bad_threads_numa[] = {"latbench", "numa", "dist", "--threads", "2"};
+    const char *const bad_csv_json[] = {"latbench", "auto", "--csv", "--json"};
     const char *const bad_extra_pos[] = {"latbench", "sys", "info", "extra"};
     char dummy_arg[] = "latbench";
     char *dummy_argv[1] = {NULL};
@@ -150,6 +157,8 @@ static void test_invalid_flags(void)
                "--threads outside dram bw is rejected");
     check_true(parse_list(bad_threads_numa, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "--threads on numa dist is rejected");
+    check_true(parse_list(bad_csv_json, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--csv and --json together are rejected");
     check_true(parse_list(bad_extra_pos, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "third positional argument is rejected");
 
