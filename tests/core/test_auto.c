@@ -200,6 +200,18 @@ static int test_auto_csv(void)
             fprintf(stderr, "FAIL: auto CSV has no sched_max row\n");
             failures++;
         }
+        if (strstr(output, "auto,passport,numa_nodes,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no numa_nodes row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,numa_local_ns,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no numa_local_ns row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,numa_remote_ns,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no numa_remote_ns row\n");
+            failures++;
+        }
     }
 
     (void)remove(TEST_CAPTURE_CSV);
@@ -249,6 +261,10 @@ static int test_auto_tty(void)
         }
         if (strstr(output, "Sched jitter") == NULL) {
             fprintf(stderr, "FAIL: auto TTY output lacks Sched jitter field\n");
+            failures++;
+        }
+        if (strstr(output, "NUMA local/remote") == NULL) {
+            fprintf(stderr, "FAIL: auto TTY output lacks NUMA local/remote field\n");
             failures++;
         }
         if (strstr(output, "auto: sys info") != NULL) {

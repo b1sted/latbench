@@ -716,7 +716,8 @@ lb_status_t tty_plot_series(const lb_cfg_t *cfg, const stats_series_t *series,
     return tty_plot_series_ex(cfg, series, steps, level_names, level_name_count, page_size, true);
 }
 
-static uint64_t tty_matrix_min_offdiagonal(const uint64_t *latency_ns, size_t count)
+static uint64_t tty_matrix_min_value(const uint64_t *latency_ns, size_t count,
+                                     bool include_diagonal)
 {
     uint64_t min_ns = 0u;
     size_t i;
@@ -726,7 +727,7 @@ static uint64_t tty_matrix_min_offdiagonal(const uint64_t *latency_ns, size_t co
         for (j = 0u; j < count; j++) {
             const uint64_t value = latency_ns[i * count + j];
 
-            if (i == j || value == 0u) {
+            if ((!include_diagonal && i == j) || value == 0u) {
                 continue;
             }
             if (min_ns == 0u || value < min_ns) {
@@ -743,11 +744,11 @@ static uint64_t tty_matrix_min_offdiagonal(const uint64_t *latency_ns, size_t co
  * floor an entire riscv64 or embedded matrix would render as the "slow" colour.
  */
 static void tty_matrix_thresholds(const uint64_t *latency_ns, size_t count, uint64_t *fast_out,
-                                  uint64_t *slow_out)
+                                  uint64_t *slow_out, bool include_diagonal)
 {
     uint64_t fast_ns = TTY_MATRIX_FAST_NS;
     uint64_t slow_ns = TTY_MATRIX_SLOW_NS;
-    const uint64_t min_ns = tty_matrix_min_offdiagonal(latency_ns, count);
+    const uint64_t min_ns = tty_matrix_min_value(latency_ns, count, include_diagonal);
 
     if (min_ns > 0u) {
         const uint64_t scaled_fast =
@@ -807,8 +808,9 @@ static void tty_matrix_format_latency(uint64_t ns, char *out, size_t capacity)
     }
 }
 
-lb_status_t tty_print_matrix_cpus(const lb_cfg_t *cfg, const char *title, const int32_t *cpu_ids,
-                                  const uint64_t *latency_ns, size_t count)
+static lb_status_t tty_print_matrix_impl(const lb_cfg_t *cfg, const char *title,
+                                         const int32_t *cpu_ids, const uint64_t *latency_ns,
+                                         size_t count, bool show_diagonal)
 {
     FILE *stream = NULL;
     bool color = false;
@@ -831,7 +833,7 @@ lb_status_t tty_print_matrix_cpus(const lb_cfg_t *cfg, const char *title, const 
         return LB_STATUS_OK;
     }
 
-    tty_matrix_thresholds(latency_ns, count, &fast_ns, &slow_ns);
+    tty_matrix_thresholds(latency_ns, count, &fast_ns, &slow_ns, show_diagonal);
     tty_section(cfg, (title != NULL) ? title : "CPU latency matrix");
 
     if (cfg != NULL && cfg->csv) {
@@ -845,7 +847,7 @@ lb_status_t tty_print_matrix_cpus(const lb_cfg_t *cfg, const char *title, const 
             for (j = 0u; j < count; j++) {
                 const int32_t col_cpu = (cpu_ids != NULL) ? cpu_ids[j] : (int32_t)j;
 
-                if (i != j) {
+                if (show_diagonal || i != j) {
                     tty_csv_row(cfg, "%" PRId32 ",%" PRId32 ",%" PRIu64, row_cpu, col_cpu,
                                 latency_ns[i * count + j]);
                 }
@@ -879,7 +881,7 @@ lb_status_t tty_print_matrix_cpus(const lb_cfg_t *cfg, const char *title, const 
             char cell[32] = {0};
             const char *cell_color = NULL;
 
-            if (i == j) {
+            if (!show_diagonal && i == j) {
                 (void)snprintf(cell, sizeof(cell), "-");
             } else {
                 tty_matrix_format_latency(latency_ns[i * count + j], cell, sizeof(cell));
@@ -906,6 +908,18 @@ lb_status_t tty_print_matrix_cpus(const lb_cfg_t *cfg, const char *title, const 
                       fast_ns, slow_ns, slow_ns);
     }
     return LB_STATUS_OK;
+}
+
+lb_status_t tty_print_matrix_cpus(const lb_cfg_t *cfg, const char *title, const int32_t *cpu_ids,
+                                  const uint64_t *latency_ns, size_t count)
+{
+    return tty_print_matrix_impl(cfg, title, cpu_ids, latency_ns, count, false);
+}
+
+lb_status_t tty_print_matrix_full(const lb_cfg_t *cfg, const char *title, const int32_t *ids,
+                                  const uint64_t *latency_ns, size_t count)
+{
+    return tty_print_matrix_impl(cfg, title, ids, latency_ns, count, true);
 }
 
 lb_status_t tty_print_matrix(const lb_cfg_t *cfg, const char *title, const uint64_t *latency_ns,

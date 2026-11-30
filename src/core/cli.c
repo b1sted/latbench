@@ -75,6 +75,11 @@ static const lb_subtest_t OS_SUBTESTS[] = {
     {"sched", "scheduler preemption jitter and quantum noise", os_sched_run},
 };
 
+static const lb_subtest_t NUMA_SUBTESTS[] = {
+    {"dist", "local versus cross-node NUMA memory latency matrix", numa_dist_run},
+    {"bw", "local versus cross-node NUMA read and write bandwidth", numa_bw_run},
+};
+
 static const lb_module_t BENCH_MODULES[] = {
     {"sys", "system calibration and clock diagnostics", SYS_SUBTESTS, LB_ARRAY_SIZE(SYS_SUBTESTS)},
     {"mem", "cache size, line, associativity, and prefetcher probes", MEM_SUBTESTS,
@@ -90,6 +95,8 @@ static const lb_module_t BENCH_MODULES[] = {
      LB_ARRAY_SIZE(TOPO_SUBTESTS)},
     {"os", "syscall, context switch, shootdown, fork, signal, and sleep probes", OS_SUBTESTS,
      LB_ARRAY_SIZE(OS_SUBTESTS)},
+    {"numa", "NUMA node latency and cross-node bandwidth", NUMA_SUBTESTS,
+     LB_ARRAY_SIZE(NUMA_SUBTESTS)},
 };
 
 const lb_module_t *lb_bench_modules(size_t *count)
@@ -359,9 +366,15 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
     out->subtest_name = positionals[1];
 
     if (threads_set && !out->show_help) {
-        if (positionals[0] == NULL || positionals[1] == NULL ||
-            strcmp(positionals[0], "dram") != 0 || strcmp(positionals[1], "bw") != 0) {
-            tty_err("--threads is only valid for 'dram bw'");
+        const bool is_dram_bw =
+            (positionals[0] != NULL && positionals[1] != NULL &&
+             strcmp(positionals[0], "dram") == 0 && strcmp(positionals[1], "bw") == 0);
+        const bool is_numa_bw =
+            (positionals[0] != NULL && positionals[1] != NULL &&
+             strcmp(positionals[0], "numa") == 0 && strcmp(positionals[1], "bw") == 0);
+
+        if (!is_dram_bw && !is_numa_bw) {
+            tty_err("--threads is only valid for 'dram bw' and 'numa bw'");
             return LB_STATUS_INVALID_ARG;
         }
     }

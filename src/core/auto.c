@@ -51,6 +51,7 @@ static const lb_auto_probe_t AUTO_PROBES[] = {
     {"topo", "atomic", topo_atomic_run},
     {"topo", "falseshare", topo_falseshare_run},
     {"topo", "pingpong", topo_pingpong_run},
+    {"numa", "dist", numa_dist_run},
     {"os", "syscall", os_syscall_run},
     {"os", "ctx", os_ctx_run},
     {"os", "wakeup", os_wakeup_run},
@@ -254,6 +255,12 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     } else {
         tty_kv(cfg, "Core-to-core min/med/max", "skipped (single CPU)");
     }
+    if (p->numa_nodes >= 2u && p->numa_remote_ns > 0.0) {
+        tty_kv(cfg, "NUMA local/remote", "%.1f / %.1f ns (%" PRIu32 " nodes)", p->numa_local_ns,
+               p->numa_remote_ns, p->numa_nodes);
+    } else {
+        tty_kv(cfg, "NUMA local/remote", "skipped (single node)");
+    }
 
     tty_header(cfg, "  OS");
     if (p->os_syscall_ns > 0.0) {
@@ -337,6 +344,9 @@ static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_csv_row(cfg, "auto,passport,pingpong_min,%" PRIu64 ",ns", p->pp_min_ns);
     tty_csv_row(cfg, "auto,passport,pingpong_med,%" PRIu64 ",ns", p->pp_med_ns);
     tty_csv_row(cfg, "auto,passport,pingpong_max,%" PRIu64 ",ns", p->pp_max_ns);
+    tty_csv_row(cfg, "auto,passport,numa_nodes,%" PRIu32 ",count", p->numa_nodes);
+    tty_csv_row(cfg, "auto,passport,numa_local_ns,%.3f,ns", p->numa_local_ns);
+    tty_csv_row(cfg, "auto,passport,numa_remote_ns,%.3f,ns", p->numa_remote_ns);
     tty_csv_row(cfg, "auto,passport,syscall,%.3f,ns", p->os_syscall_ns);
     tty_csv_row(cfg, "auto,passport,ctx_thread,%.3f,us", p->os_ctx_thread_us);
     tty_csv_row(cfg, "auto,passport,ctx_proc,%.3f,us", p->os_ctx_proc_us);

@@ -72,6 +72,7 @@ static void test_valid_flags(void)
         "perf",     "--max-mem", "128",       "--batch-ms", "50",    "--cool-ms",
         "10",       "--thp",     "--threads", "4",          "--csv", "--no-color",
     };
+    const char *const numa_args[] = {"latbench", "numa", "bw", "--threads", "4"};
     const char *const ctx_args[] = {"latbench", "os", "ctx", "--mode", "proc"};
     const char *const help_args[] = {"latbench", "--help", "--no-color"};
     const char *const ver_args[] = {"latbench", "-V"};
@@ -86,6 +87,11 @@ static void test_valid_flags(void)
                "numeric options are parsed");
     check_true(!cfg.no_thp && cfg.thp_set, "--thp overrides default no-thp");
     check_true(cfg.threads == 4u && cfg.csv && cfg.no_color, "--threads, --csv, --no-color parsed");
+
+    check_true(parse_list(numa_args, (int)(sizeof(numa_args) / sizeof(numa_args[0])), &cfg, &res) ==
+                   LB_STATUS_OK,
+               "numa bw --threads succeeds");
+    check_true(cfg.threads == 4u, "numa bw records --threads value");
 
     check_true(parse_list(ctx_args, (int)(sizeof(ctx_args) / sizeof(ctx_args[0])), &cfg, &res) ==
                    LB_STATUS_OK,
@@ -117,6 +123,7 @@ static void test_invalid_flags(void)
     const char *const bad_missing[] = {"latbench", "--cpu"};
     const char *const bad_threads_zero[] = {"latbench", "dram", "bw", "--threads", "0"};
     const char *const bad_threads_scope[] = {"latbench", "mem", "size", "--threads", "2"};
+    const char *const bad_threads_numa[] = {"latbench", "numa", "dist", "--threads", "2"};
     const char *const bad_extra_pos[] = {"latbench", "sys", "info", "extra"};
     char dummy_arg[] = "latbench";
     char *dummy_argv[1] = {NULL};
@@ -141,6 +148,8 @@ static void test_invalid_flags(void)
                "--threads 0 is rejected");
     check_true(parse_list(bad_threads_scope, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "--threads outside dram bw is rejected");
+    check_true(parse_list(bad_threads_numa, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--threads on numa dist is rejected");
     check_true(parse_list(bad_extra_pos, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "third positional argument is rejected");
 
@@ -168,6 +177,7 @@ static void test_lookup_and_modes(void)
     const lb_module_t *sys = lb_cli_find_module("sys");
     const lb_module_t *core = lb_cli_find_module("core");
     const lb_module_t *os = lb_cli_find_module("os");
+    const lb_module_t *numa = lb_cli_find_module("numa");
 
     check_true(dram != NULL && bw != NULL && bw->run != NULL,
                "module and subtest lookup finds dram bw");
@@ -176,6 +186,9 @@ static void test_lookup_and_modes(void)
     check_true(lb_cli_find_subtest(mem, "l1i") != NULL, "mem module exposes l1i subtest");
     check_true(lb_cli_find_subtest(core, "op") != NULL, "core module exposes op subtest");
     check_true(lb_cli_find_subtest(core, "rob") != NULL, "core module exposes rob subtest");
+    check_true(numa != NULL && lb_cli_find_subtest(numa, "dist") != NULL &&
+                   lb_cli_find_subtest(numa, "bw") != NULL,
+               "numa module exposes dist and bw subtests");
     check_true(lb_cli_find_module("nonexistent") == NULL, "unknown module returns NULL");
     check_true(lb_cli_find_module(NULL) == NULL, "NULL module returns NULL");
     check_true(lb_cli_find_subtest(dram, "nope") == NULL, "unknown subtest returns NULL");

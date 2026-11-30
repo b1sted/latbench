@@ -56,7 +56,7 @@ CORE_SRCS := src/core/main.c src/core/cli.c src/core/stats.c src/core/tty.c \
 BENCH_SRCS := src/bench/bench_common.c src/bench/bench_sys.c src/bench/bench_mem.c \
 	src/bench/bench_tlb.c src/bench/bench_core.c src/bench/bench_branch.c \
 	src/bench/bench_rsb.c src/bench/bench_dram.c src/bench/bench_topo.c \
-	src/bench/bench_os.c
+	src/bench/bench_os.c src/bench/bench_numa.c
 
 SRCS := $(CORE_SRCS) $(BENCH_SRCS)
 SRCS += $(PLATFORM_SRCS)
@@ -166,9 +166,16 @@ test: $(BIN) $(TEST_BINS)
 
 leaks: $(LEAKS_BIN) $(LEAKS_TEST_BINS)
 	@set -e; \
+	asan_opts="detect_leaks=1"; \
+	probe_err=$$(ASAN_OPTIONS=detect_leaks=1 ./$(LEAKS_BIN) -V 2>&1 >/dev/null || true); \
+	case "$$probe_err" in \
+	*"detect_leaks is not supported"*) \
+		echo "leaks: LeakSanitizer unsupported on this host, running ASan+UBSan only"; \
+		asan_opts="" ;; \
+	esac; \
 	for test_bin in $(LEAKS_TEST_BINS); do \
 		echo "RUN $$test_bin"; \
-		ASAN_OPTIONS=detect_leaks=1 \
+		ASAN_OPTIONS="$$asan_opts" \
 		UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 		./$$test_bin; \
 	done
