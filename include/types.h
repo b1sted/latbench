@@ -112,6 +112,9 @@ typedef struct lb_passport_t {
     uint64_t os_sched_preemptions;
     double os_sched_p999_us;
     double os_sched_max_us;
+    uint32_t numa_nodes;
+    double numa_local_ns;
+    double numa_remote_ns;
 } lb_passport_t;
 
 /* One measured latency sample. */
