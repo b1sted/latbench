@@ -115,6 +115,15 @@ lb_status_t tty_print_matrix(const lb_cfg_t *cfg, const char *title, const uint6
 lb_status_t tty_print_matrix_cpus(const lb_cfg_t *cfg, const char *title, const int32_t *cpu_ids,
                                   const uint64_t *latency_ns, size_t count);
 
+/*
+ * Render an N x N matrix using caller-supplied row/column headings (such as
+ * NUMA node IDs) while displaying and emitting diagonal (local) entries
+ * alongside off-diagonal (remote) entries. Heatmap thresholds scale from the
+ * smallest nonzero cell in the matrix.
+ */
+lb_status_t tty_print_matrix_full(const lb_cfg_t *cfg, const char *title, const int32_t *ids,
+                                  const uint64_t *latency_ns, size_t count);
+
 /* Render a byte count as a binary unit, for example "27.08 GiB". */
 const char *tty_format_bytes(uint64_t bytes, char *out, size_t capacity);
 

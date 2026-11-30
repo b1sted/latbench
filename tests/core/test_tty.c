@@ -487,6 +487,52 @@ static void test_matrix_cpus_csv(void)
     }
 }
 
+static const uint64_t TEST_MATRIX_NUMA[4] = {
+    55u,
+    125u,
+    121u,
+    58u,
+};
+
+static void test_matrix_full(void)
+{
+    const int32_t nodes[2] = {0, 2};
+    lb_cfg_t cfg = {0};
+    char output[TEST_CAPTURE_SIZE] = {0};
+
+    cfg.no_color = true;
+    cfg.csv = false;
+    tty_set_no_color(true);
+
+    check_true(capture_start(TEST_CAPTURE_OUT), "full matrix TTY capture starts");
+    if (g_stdout_captured) {
+        check_true(tty_print_matrix_full(&cfg, "NUMA matrix", nodes, TEST_MATRIX_NUMA, 2u) ==
+                       LB_STATUS_OK,
+                   "full matrix TTY print succeeds");
+        (void)capture_read(TEST_CAPTURE_OUT, output, sizeof(output));
+
+        check_true(strstr(output, "55") != NULL, "full matrix TTY prints diagonal cell");
+        check_true(strstr(output, "125") != NULL, "full matrix TTY prints off-diagonal cell");
+        check_true(strstr(output, " - ") == NULL, "full matrix TTY does not replace diagonal");
+    }
+
+    cfg.csv = true;
+    tty_reset_csv_headers();
+    check_true(capture_start(TEST_CAPTURE_CSV), "full matrix CSV capture starts");
+    if (g_stdout_captured) {
+        check_true(tty_print_matrix_full(&cfg, "NUMA matrix", nodes, TEST_MATRIX_NUMA, 2u) ==
+                       LB_STATUS_OK,
+                   "full matrix CSV print succeeds");
+        (void)capture_read(TEST_CAPTURE_CSV, output, sizeof(output));
+
+        check_true(strstr(output, "0,0,55") != NULL, "full matrix CSV includes node 0 local cell");
+        check_true(strstr(output, "2,2,58") != NULL, "full matrix CSV includes node 2 local cell");
+        check_true(strstr(output, "0,2,125") != NULL, "full matrix CSV includes remote cell");
+        check_true(count_lines(output) == 5u, "full matrix CSV has a header and four cells");
+        check_true(test_csv_has_columns(output, 3u), "full matrix CSV rows have three columns");
+    }
+}
+
 static void test_format_helpers(void)
 {
     char buf[64] = {0};
@@ -532,6 +578,7 @@ int main(void)
     test_matrix_csv();
     test_matrix_cpus_table();
     test_matrix_cpus_csv();
+    test_matrix_full();
     test_format_helpers();
 
     if (g_stdout_captured) {
