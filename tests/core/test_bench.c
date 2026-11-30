@@ -266,6 +266,31 @@ static void test_os_sched_threshold(void)
                "os_sched clamps overflowing timer step");
 }
 
+static void test_numa_dist_summarize(void)
+{
+    static const uint64_t MAT_2[4] = {50u, 120u, 118u, 52u};
+    static const uint64_t MAT_4[16] = {
+        50u, 120u, 140u, 145u, 118u, 54u, 142u, 138u, 144u, 136u, 56u, 122u, 148u, 139u, 124u, 58u,
+    };
+    static const uint64_t MAT_1[1] = {50u};
+    double local_med = 0.0;
+    double remote_med = 0.0;
+
+    check_true(numa_dist_summarize(MAT_2, 2u, &local_med, &remote_med) && local_med == 50.0 &&
+                   remote_med == 118.0,
+               "numa_dist_summarize extracts 2-node local and remote medians");
+    check_true(numa_dist_summarize(MAT_4, 4u, &local_med, &remote_med) && local_med == 54.0 &&
+                   remote_med == 138.0,
+               "numa_dist_summarize extracts 4-node local and remote medians");
+    check_true(!numa_dist_summarize(MAT_1, 1u, &local_med, &remote_med) && local_med == 0.0 &&
+                   remote_med == 0.0,
+               "numa_dist_summarize rejects single-node matrix");
+    check_true(!numa_dist_summarize(NULL, 2u, &local_med, &remote_med),
+               "numa_dist_summarize rejects NULL matrix");
+    check_true(!numa_dist_summarize(MAT_2, 32u, &local_med, &remote_med),
+               "numa_dist_summarize rejects oversized node count");
+}
+
 int main(void)
 {
     test_mem_line_estimator();
@@ -275,6 +300,7 @@ int main(void)
     test_mem_l1i_estimator();
     test_core_rob_estimator();
     test_os_sched_threshold();
+    test_numa_dist_summarize();
 
     printf("test_bench: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;
