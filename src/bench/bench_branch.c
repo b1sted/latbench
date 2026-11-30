@@ -312,6 +312,11 @@ lb_status_t br_hist_run(const lb_cfg_t *cfg)
         tty_csv_row(cfg, "branch,hist,mispredict_penalty,0.0000,ns");
     }
 
+    tty_json_printf(cfg, "{\"module\":\"branch\",\"subtest\":\"hist\",\"history_estimate\":%zu,",
+                    history_found ? BR_HIST_PERIODS[history_index] : (size_t)BR_HIST_ARRAY_BYTES);
+    tty_json_printf(cfg, "\"mispredict_penalty_ns\":%.4f}\n",
+                    (peak_delta > 0.0) ? tty_json_finite(peak_delta * 2.0) : 0.0);
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
     return LB_STATUS_OK;
@@ -463,6 +468,18 @@ lb_status_t br_rsb_run(const lb_cfg_t *cfg)
         tty_csv_row(cfg, "branch,rsb,threshold,%" PRIu64 ",frames",
                     BR_RSB_DEPTHS[BR_RSB_DEPTH_COUNT - 1u]);
     }
+
+    tty_json_printf(cfg, "{\"module\":\"branch\",\"subtest\":\"rsb\",\"threshold_frames\":%" PRIu64,
+                    lb_passport_get()->rsb_frames);
+    tty_json_printf(cfg, ",\"depths\":[");
+    for (index = 0u; index < BR_RSB_DEPTH_COUNT; index++) {
+        const double delta_pct =
+            (base_ns > 0.0) ? (((ns_per_call[index] - base_ns) / base_ns) * 100.0) : 0.0;
+        tty_json_printf(cfg, "%s{\"depth\":%" PRIu64 ",\"ns_per_call\":%.4f,\"delta_pct\":%.2f}",
+                        (index == 0u) ? "" : ",", BR_RSB_DEPTHS[index],
+                        tty_json_finite(ns_per_call[index]), tty_json_finite(delta_pct));
+    }
+    tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
@@ -927,6 +944,13 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
         tty_csv_row(cfg, "branch,btb,callsite_capacity,%zu,sites",
                     BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u]);
     }
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"branch\",\"subtest\":\"btb\",\"btb_capacity_targets\":%" PRIu64
+                    ",\"callsite_capacity_sites\":%zu}\n",
+                    lb_passport_get()->btb_targets,
+                    site_threshold_found ? BR_BTB_SITE_COUNTS[site_threshold_index - 1u]
+                                         : BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u]);
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);

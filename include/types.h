@@ -43,6 +43,7 @@ typedef struct lb_cfg_t {
     bool thp_set;     /* true when --thp or --no-thp was given explicitly */
     uint32_t threads; /* 0 = auto, >= 1 = explicit */
     bool csv;
+    bool json;
     bool no_color;
     bool write;                   /* --write: modify words during the memory-size walk */
     bool throttle_long;           /* --long: extend sys throttle from 5 s to 10 s */

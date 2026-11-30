@@ -368,6 +368,12 @@ lb_status_t tlb_fault_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "tlb,fault,first_touch,%.2f,ns/page", first_per_page);
     tty_csv_row(cfg, "tlb,fault,second_pass,%.2f,ns/page", second_per_page);
     tty_csv_row(cfg, "tlb,fault,first_over_second,%.2f,x", ratio);
+    tty_json_printf(cfg,
+                    "{\"module\":\"tlb\",\"subtest\":\"fault\",\"pages\":%zu,"
+                    "\"first_touch_ns_per_page\":%.2f,\"second_pass_ns_per_page\":%.2f,"
+                    "\"first_over_second\":%.2f}\n",
+                    pages, tty_json_finite(first_per_page), tty_json_finite(second_per_page),
+                    tty_json_finite(ratio));
     status = LB_STATUS_OK;
 
 cleanup:

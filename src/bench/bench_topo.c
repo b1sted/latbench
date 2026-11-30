@@ -202,6 +202,11 @@ lb_status_t topo_atomic_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "topo,atomic,fetch_add_u64,%.2f", fetch_ns);
     tty_csv_row(cfg, "topo,atomic,fence_seq,%.2f", fence_ns);
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"topo\",\"subtest\":\"atomic\",\"fetch_add_u64_ns\":%.2f,"
+                    "\"fence_seq_ns\":%.2f}\n",
+                    tty_json_finite(fetch_ns), tty_json_finite(fence_ns));
+
     if (!(fetch_ns > 0.0) || !(fence_ns > 0.0)) {
         tty_warn("topo atomic could not time one of the probes");
     }
@@ -585,6 +590,8 @@ lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
     if (cpu_count < 2u) {
         tty_header(cfg, "topo falseshare: skipped (need at least 2 CPUs, found %" PRIu32 ")",
                    cpu_count);
+        tty_json_printf(
+            cfg, "{\"module\":\"topo\",\"subtest\":\"falseshare\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
     }
 
@@ -685,6 +692,18 @@ lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
     } else {
         tty_kv(cfg, "Coherence line", "~%" PRIu32 " B (latency drop threshold)", line_bytes);
     }
+
+    tty_json_printf(
+        cfg,
+        "{\"module\":\"topo\",\"subtest\":\"falseshare\",\"coherence_line_bytes\":%" PRIu32
+        ",\"offsets\":[",
+        line_bytes);
+    for (offset_index = 0u; offset_index < (size_t)TOPO_FS_OFFSET_COUNT; offset_index++) {
+        tty_json_printf(cfg, "%s{\"offset_bytes\":%zu,\"ns_per_op\":%.2f}",
+                        (offset_index == 0u) ? "" : ",", TOPO_FS_OFFSETS[offset_index],
+                        tty_json_finite(samples[offset_index]));
+    }
+    tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
     {
@@ -1007,6 +1026,8 @@ static lb_status_t topo_pp_matrix(const lb_cfg_t *cfg, bool cas_mode)
     if (status != LB_STATUS_OK || count < 2u) {
         tty_header(cfg, "topo pingpong: skipped (need at least 2 available CPUs, found %zu)",
                    count);
+        tty_json_printf(cfg,
+                        "{\"module\":\"topo\",\"subtest\":\"pingpong\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
     }
     if (count > max_count) {
@@ -1089,6 +1110,9 @@ static lb_status_t topo_pp_mac_pairs(const lb_cfg_t *cfg, bool cas_mode)
     tty_header(cfg, "  %-6s %16s", "Pair", "one-way ns");
     tty_csv_row(cfg, "topo,pingpong,pair,one_way_ns");
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"topo\",\"subtest\":\"pingpong\",\"mode\":\"%s\",\"pairs\":[",
+                    cas_mode ? "cas" : "flag");
     for (i = 0u; i < 3u; i++) {
         uint64_t one_way_ns = 0u;
         const lb_status_t status = topo_pp_run_pair_best(0u, 0u, TOPO_PP_QOS_A[i], TOPO_PP_QOS_B[i],
@@ -1099,9 +1123,12 @@ static lb_status_t topo_pp_mac_pairs(const lb_cfg_t *cfg, bool cas_mode)
         }
         tty_header(cfg, "  %-6s %16" PRIu64, TOPO_PP_NAMES[i], one_way_ns);
         tty_csv_row(cfg, "topo,pingpong,%s,%" PRIu64, TOPO_PP_NAMES[i], one_way_ns);
+        tty_json_printf(cfg, "%s{\"pair\":\"%s\",\"one_way_ns\":%" PRIu64 "}", (i == 0u) ? "" : ",",
+                        TOPO_PP_NAMES[i], one_way_ns);
         values[value_count] = one_way_ns;
         value_count++;
     }
+    tty_json_printf(cfg, "]}\n");
 
     topo_pp_publish(values, value_count);
     return LB_STATUS_OK;
@@ -1122,6 +1149,8 @@ lb_status_t topo_pingpong_run(const lb_cfg_t *cfg)
     if (pal_cpu_count() < 2u) {
         tty_header(cfg, "topo pingpong: skipped (need at least 2 CPUs, found %" PRIu32 ")",
                    pal_cpu_count());
+        tty_json_printf(cfg,
+                        "{\"module\":\"topo\",\"subtest\":\"pingpong\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
     }
     return topo_pp_mac_pairs(cfg, cas_mode);

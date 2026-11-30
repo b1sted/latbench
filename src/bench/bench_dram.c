@@ -586,6 +586,15 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
         tty_csv_row(cfg, "dram,bw,mt_copy,%.2f", mt_copy_gibs);
     }
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"bw\",\"read_gibs\":%.2f,"
+                    "\"write_gibs\":%.2f,\"copy_gibs\":%.2f,\"mt_threads\":%" PRIu32
+                    ",\"mt_read_gibs\":%.2f,\"mt_write_gibs\":%.2f,\"mt_copy_gibs\":%.2f}\n",
+                    tty_json_finite(read_gibs), tty_json_finite(write_gibs),
+                    tty_json_finite(copy_gibs), mt_enabled ? mt_threads : 1u,
+                    tty_json_finite(mt_read_gibs), tty_json_finite(mt_write_gibs),
+                    tty_json_finite(mt_copy_gibs));
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
     status = LB_STATUS_OK;
@@ -758,6 +767,12 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "dram,row,same-row,%.2f", same_ns);
     tty_csv_row(cfg, "dram,row,cross-row,%.2f", cross_ns);
     tty_csv_row(cfg, "dram,row,difference,%.2f", delta_ns);
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"row\",\"same_row_ns\":%.2f,"
+                    "\"cross_row_ns\":%.2f,\"difference_ns\":%.2f,\"difference_pct\":%.2f}\n",
+                    tty_json_finite(same_ns), tty_json_finite(cross_ns), tty_json_finite(delta_ns),
+                    tty_json_finite(delta_pct));
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
@@ -934,6 +949,12 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     }
 
     lb_passport_mutable()->ram_ns = thp_ok ? thp_ns : no_thp_ns;
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"lat\",\"thp_supported\":%s,"
+                    "\"thp_ns\":%.2f,\"no_thp_ns\":%.2f,\"walk_delta_ns\":%.2f}\n",
+                    thp_ok ? "true" : "false", tty_json_finite(thp_ns), tty_json_finite(no_thp_ns),
+                    tty_json_finite(delta_ns));
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);

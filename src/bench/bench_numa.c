@@ -157,6 +157,10 @@ static lb_status_t numa_dist_skip(const lb_cfg_t *cfg, const char *reason, uint3
     lb_passport_mutable()->numa_nodes = active_nodes;
     tty_header(cfg, "numa dist: skipped (%s)", reason);
     tty_csv_row(cfg, "numa,dist,status,skipped");
+    tty_json_printf(cfg, "{\"module\":\"numa\",\"subtest\":\"dist\",\"status\":\"skipped\","
+                         "\"reason\":");
+    tty_json_string(cfg, reason);
+    tty_json_printf(cfg, "}\n");
     return LB_STATUS_OK;
 }
 
@@ -508,6 +512,7 @@ lb_status_t numa_bw_run(const lb_cfg_t *cfg)
     if (!pal_pin_supported()) {
         tty_header(cfg, "numa bw: skipped (CPU affinity is unsupported)");
         tty_csv_row(cfg, "numa,bw,status,skipped");
+        tty_json_printf(cfg, "{\"module\":\"numa\",\"subtest\":\"bw\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
     }
 
@@ -515,6 +520,7 @@ lb_status_t numa_bw_run(const lb_cfg_t *cfg)
     if (status == LB_STATUS_UNSUPPORTED) {
         tty_header(cfg, "numa bw: skipped (NUMA is unsupported on this host)");
         tty_csv_row(cfg, "numa,bw,status,skipped");
+        tty_json_printf(cfg, "{\"module\":\"numa\",\"subtest\":\"bw\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
     }
     if (status != LB_STATUS_OK) {
@@ -526,6 +532,7 @@ lb_status_t numa_bw_run(const lb_cfg_t *cfg)
         tty_header(cfg, "numa bw: skipped (need at least 2 active NUMA nodes, found %zu)",
                    active_count);
         tty_csv_row(cfg, "numa,bw,status,skipped");
+        tty_json_printf(cfg, "{\"module\":\"numa\",\"subtest\":\"bw\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
     }
 
@@ -559,6 +566,8 @@ lb_status_t numa_bw_run(const lb_cfg_t *cfg)
         if (status == LB_STATUS_UNSUPPORTED) {
             tty_header(cfg, "numa bw: skipped (NUMA memory binding is unsupported or denied)");
             tty_csv_row(cfg, "numa,bw,status,skipped");
+            tty_json_printf(cfg,
+                            "{\"module\":\"numa\",\"subtest\":\"bw\",\"status\":\"skipped\"}\n");
             status = LB_STATUS_OK;
             goto cleanup;
         }
@@ -587,6 +596,7 @@ lb_status_t numa_bw_run(const lb_cfg_t *cfg)
     tty_blank(cfg);
     tty_header(cfg, "  %-24s %8s %12s %12s", "Path", "Threads", "Read GiB/s", "Write GiB/s");
     tty_csv_row(cfg, "numa,bw,cpu_node,mem_node,threads,read_gibs,write_gibs");
+    tty_json_printf(cfg, "{\"module\":\"numa\",\"subtest\":\"bw\",\"paths\":[");
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
@@ -634,8 +644,14 @@ lb_status_t numa_bw_run(const lb_cfg_t *cfg)
                        best_write);
             tty_csv_row(cfg, "numa,bw,%" PRId32 ",%" PRId32 ",%" PRIu32 ",%.2f,%.2f",
                         active[i]->node_id, active[j]->node_id, t_count, best_read, best_write);
+            tty_json_printf(cfg,
+                            "%s{\"cpu_node\":%" PRId32 ",\"mem_node\":%" PRId32
+                            ",\"threads\":%" PRIu32 ",\"read_gibs\":%.2f,\"write_gibs\":%.2f}",
+                            (i == 0u && j == 0u) ? "" : ",", active[i]->node_id, active[j]->node_id,
+                            t_count, tty_json_finite(best_read), tty_json_finite(best_write));
         }
     }
+    tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);

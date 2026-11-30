@@ -252,6 +252,10 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
             cfg->csv = true;
             continue;
         }
+        if (strcmp(arg, "--json") == 0) {
+            cfg->json = true;
+            continue;
+        }
         if (strcmp(arg, "--no-thp") == 0) {
             cfg->no_thp = true;
             cfg->thp_set = true;
@@ -364,6 +368,11 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
 
     out->module_name = positionals[0];
     out->subtest_name = positionals[1];
+
+    if (cfg->csv && cfg->json) {
+        tty_err("--csv and --json cannot be used together");
+        return LB_STATUS_INVALID_ARG;
+    }
 
     if (threads_set && !out->show_help) {
         const bool is_dram_bw =

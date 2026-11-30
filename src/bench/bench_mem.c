@@ -1070,6 +1070,9 @@ lb_status_t mem_assoc_run(const lb_cfg_t *cfg)
 
     mem_publish_assoc(latencies, limits, stride_count);
     mem_assoc_table(cfg, latencies, limits, stride_count);
+    tty_json_printf(cfg, "{\"module\":\"mem\",\"subtest\":\"assoc\",\"l1d_ways\":%" PRIu32 "}\n",
+                    lb_passport_get()->l1d_ways);
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
     status = LB_STATUS_OK;
@@ -1227,6 +1230,14 @@ lb_status_t mem_prefetch_run(const lb_cfg_t *cfg)
     for (case_index = 0u; case_index < MEM_PREFETCH_CASES; case_index++) {
         tty_header(cfg, "  %-22s %12.3f", patterns[case_index].name, results[case_index]);
     }
+    tty_json_printf(cfg, "{\"module\":\"mem\",\"subtest\":\"prefetch\",\"patterns\":[");
+    for (case_index = 0u; case_index < MEM_PREFETCH_CASES; case_index++) {
+        tty_json_printf(cfg, "%s{\"name\":", (case_index == 0u) ? "" : ",");
+        tty_json_string(cfg, patterns[case_index].name);
+        tty_json_printf(cfg, ",\"ns_per_access\":%.3f}", tty_json_finite(results[case_index]));
+    }
+    tty_json_printf(cfg, "]}\n");
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
     status = LB_STATUS_OK;

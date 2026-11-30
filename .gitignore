@@ -13,8 +13,11 @@
 # Standalone test capture files written to the working directory.
 /test_tty_capture.out
 /test_tty_capture.csv
+/test_tty_capture.json
+/test_tty_capture.err
 /test_auto_capture.csv
 /test_auto_capture.out
+/test_auto_capture.json
 /test_cli_capture.err
 
 # Generated benchmark reports stay local and are never committed.
