@@ -27,6 +27,7 @@
 #define LB_SELFTEST_CHASE_MULT UINT64_C(4)
 #define LB_SELFTEST_CHASE_ROUNDS 5u
 #define LB_SELFTEST_RATIO_MIN 1.6
+#define LB_SELFTEST_MAX_ROUNDS 8u
 
 /* Branch sanity: an unpredictable 50/50 pattern must pay a mispredict penalty. */
 #define LB_SELFTEST_BRANCH_PATTERN_BYTES 65536u
@@ -67,6 +68,35 @@ static volatile uint64_t g_lb_selftest_sink = 0u;
 
 /* Branch-pattern storage shared by the constant and 50/50 sanity walks. */
 static uint8_t g_lb_selftest_branch_pattern[LB_SELFTEST_BRANCH_PATTERN_BYTES] = {0};
+
+static double lb_selftest_median(const double *values, size_t count)
+{
+    double sorted[LB_SELFTEST_MAX_ROUNDS] = {0.0};
+    size_t i = 0u;
+
+    if (values == NULL || count == 0u || count > LB_SELFTEST_MAX_ROUNDS) {
+        return 0.0;
+    }
+
+    for (i = 0u; i < count; i++) {
+        sorted[i] = values[i];
+    }
+    for (i = 1u; i < count; i++) {
+        const double key = sorted[i];
+        size_t j = i;
+
+        while (j > 0u && sorted[j - 1u] > key) {
+            sorted[j] = sorted[j - 1u];
+            j--;
+        }
+        sorted[j] = key;
+    }
+
+    if ((count % 2u) == 0u) {
+        return 0.5 * (sorted[(count / 2u) - 1u] + sorted[count / 2u]);
+    }
+    return sorted[count / 2u];
+}
 
 static bool lb_selftest_sattolo_check(const lb_cfg_t *cfg)
 {
@@ -171,9 +201,11 @@ static bool lb_selftest_chase_check(const lb_cfg_t *cfg)
     static lb_selftest_node_t nodes[LB_SELFTEST_CHAIN_NODES];
     const uint64_t base_hops = LB_SELFTEST_CHASE_BASE;
     const uint64_t long_hops = base_hops * LB_SELFTEST_CHASE_MULT;
+    double ratios[LB_SELFTEST_CHASE_ROUNDS] = {0.0};
     uint64_t best_one = UINT64_MAX;
     uint64_t best_two = UINT64_MAX;
     double ratio = 0.0;
+    size_t valid_rounds = 0u;
     size_t round = 0u;
 
     if (!lb_selftest_build_chain(nodes, LB_SELFTEST_CHAIN_NODES)) {
@@ -187,30 +219,37 @@ static bool lb_selftest_chase_check(const lb_cfg_t *cfg)
     for (round = 0u; round < LB_SELFTEST_CHASE_ROUNDS; round++) {
         uint64_t begin = pal_now_ns();
         uint64_t end = 0u;
-        uint64_t elapsed = 0u;
+        uint64_t elapsed_one = 0u;
+        uint64_t elapsed_two = 0u;
 
         (void)lb_selftest_chase(&nodes[0], base_hops);
         end = pal_now_ns();
-        elapsed = (end > begin) ? (end - begin) : 0u;
-        if (elapsed < best_one) {
-            best_one = elapsed;
+        elapsed_one = (end > begin) ? (end - begin) : 0u;
+        if (elapsed_one > 0u && elapsed_one < best_one) {
+            best_one = elapsed_one;
         }
 
         begin = pal_now_ns();
         (void)lb_selftest_chase(&nodes[0], long_hops);
         end = pal_now_ns();
-        elapsed = (end > begin) ? (end - begin) : 0u;
-        if (elapsed < best_two) {
-            best_two = elapsed;
+        elapsed_two = (end > begin) ? (end - begin) : 0u;
+        if (elapsed_two > 0u && elapsed_two < best_two) {
+            best_two = elapsed_two;
+        }
+
+        if (elapsed_one > 0u && elapsed_two > 0u) {
+            ratios[valid_rounds] = (double)elapsed_two / (double)elapsed_one;
+            valid_rounds++;
         }
     }
 
-    if (best_one == 0u || best_two == 0u) {
+    if (best_one == 0u || best_two == 0u || best_one == UINT64_MAX || best_two == UINT64_MAX ||
+        valid_rounds == 0u) {
         tty_err("selftest: pointer chase was optimized away");
         return false;
     }
 
-    ratio = (double)best_two / (double)best_one;
+    ratio = lb_selftest_median(ratios, valid_rounds);
     tty_header(cfg, "  Pointer chase: %.3f ms @ %" PRIu64 ", %.3f ms @ %" PRIu64 ", ratio %.2fx",
                (double)best_one / 1.0e6, base_hops, (double)best_two / 1.0e6, long_hops, ratio);
 
@@ -411,40 +450,49 @@ static bool lb_selftest_freq_check(const lb_cfg_t *cfg)
 {
     const uint64_t ops = LB_SELFTEST_FREQ_ITERS * LB_SELFTEST_FREQ_OPS_PER_ITER;
     const uint64_t long_iters = LB_SELFTEST_FREQ_ITERS * LB_SELFTEST_FREQ_MULT;
+    double ratios[LB_SELFTEST_FREQ_ROUNDS] = {0.0};
     uint64_t best_one = UINT64_MAX;
     uint64_t best_two = UINT64_MAX;
     double ratio = 0.0;
     double ghz = 0.0;
+    size_t valid_rounds = 0u;
     size_t round = 0u;
 
     (void)sys_freq_chain(long_iters);
     for (round = 0u; round < LB_SELFTEST_FREQ_ROUNDS; round++) {
         uint64_t begin = pal_now_ns();
         uint64_t end = 0u;
-        uint64_t elapsed = 0u;
+        uint64_t elapsed_one = 0u;
+        uint64_t elapsed_two = 0u;
 
         g_lb_selftest_sink = (uint64_t)sys_freq_chain(LB_SELFTEST_FREQ_ITERS);
         end = pal_now_ns();
-        elapsed = (end > begin) ? (end - begin) : 0u;
-        if (elapsed > 0u && elapsed < best_one) {
-            best_one = elapsed;
+        elapsed_one = (end > begin) ? (end - begin) : 0u;
+        if (elapsed_one > 0u && elapsed_one < best_one) {
+            best_one = elapsed_one;
         }
 
         begin = pal_now_ns();
         g_lb_selftest_sink = (uint64_t)sys_freq_chain(long_iters);
         end = pal_now_ns();
-        elapsed = (end > begin) ? (end - begin) : 0u;
-        if (elapsed > 0u && elapsed < best_two) {
-            best_two = elapsed;
+        elapsed_two = (end > begin) ? (end - begin) : 0u;
+        if (elapsed_two > 0u && elapsed_two < best_two) {
+            best_two = elapsed_two;
+        }
+
+        if (elapsed_one > 0u && elapsed_two > 0u) {
+            ratios[valid_rounds] = (double)elapsed_two / (double)elapsed_one;
+            valid_rounds++;
         }
     }
 
-    if (best_one == 0u || best_two == 0u || best_one == UINT64_MAX || best_two == UINT64_MAX) {
+    if (best_one == 0u || best_two == 0u || best_one == UINT64_MAX || best_two == UINT64_MAX ||
+        valid_rounds == 0u) {
         tty_err("selftest: sys freq chain was optimized away");
         return false;
     }
 
-    ratio = (double)best_two / (double)best_one;
+    ratio = lb_selftest_median(ratios, valid_rounds);
     ghz = (double)ops / (double)best_one;
     tty_header(cfg,
                "  Sys freq: %.3f ms @ %" PRIu64 ", %.3f ms @ %" PRIu64 ", ratio %.2fx (%.2f GHz)",
