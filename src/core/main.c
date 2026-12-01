@@ -26,7 +26,7 @@
 #define LB_SELFTEST_CHASE_BASE UINT64_C(2097152)
 #define LB_SELFTEST_CHASE_MULT UINT64_C(4)
 #define LB_SELFTEST_CHASE_ROUNDS 5u
-#define LB_SELFTEST_RATIO_MIN 1.6
+#define LB_SELFTEST_RATIO_MIN 2.0
 #define LB_SELFTEST_MAX_ROUNDS 8u
 
 /* Branch sanity: an unpredictable 50/50 pattern must pay a mispredict penalty. */
@@ -53,7 +53,7 @@
 #define LB_SELFTEST_FREQ_OPS_PER_ITER UINT64_C(64)
 #define LB_SELFTEST_FREQ_MULT UINT64_C(4)
 #define LB_SELFTEST_FREQ_ROUNDS 5u
-#define LB_SELFTEST_FREQ_RATIO_MIN 1.5
+#define LB_SELFTEST_FREQ_RATIO_MIN 2.0
 #define LB_SELFTEST_FREQ_MAX_GHZ 25.0
 
 /* Two leading spaces plus a 22-column label: descriptions start at column 25. */
