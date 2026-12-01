@@ -404,6 +404,37 @@ CSV), and standalone `mem line`, `dram lat`, `dram bw`, `topo pingpong`, and
 `os swap` probes, then uploads the host environment, passport CSV, and text
 logs as build artifacts.
 
+### Dispatching RISC-V workflows
+
+The `RISC-V 64 Smoke Test` (`riscv64-smoke.yml`) is the fast check: a strict
+build, unit tests, a small CLI contract, and one `auto` run in text, CSV, and
+JSON form. The `RISC-V 64 Full Verification & Benchmarks` workflow
+(`riscv64-full.yml`) runs the complete build/test matrix, ASan/UBSan, every
+probe with text, CSV, and JSON output, the `taskset` edge matrices, and uploads
+the reports. Its `run_clang`, `run_leaks`, and `run_all_probes` boolean inputs
+default to `true`.
+
+GitHub only registers a `workflow_dispatch` workflow from the default branch
+(`main`), so commit the workflow files there before the first dispatch. The
+console can then run the version from any branch with `--ref`:
+
+```bash
+gh workflow run riscv64-smoke.yml --ref v0.3
+gh workflow run riscv64-full.yml --ref v0.3 \
+  -f run_clang=true \
+  -f run_leaks=true \
+  -f run_all_probes=true
+```
+
+Omitting `--ref` runs the `main` version. Inspect the queue and collect the
+artifacts with:
+
+```bash
+gh run list --workflow=riscv64-full.yml --limit 5
+gh run watch <run-id> --exit-status
+gh run download <run-id>
+```
+
 ## License
 
 Distributed under the **GNU General Public License v3.0** (GPL-3.0).
