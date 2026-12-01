@@ -1,0 +1,83 @@
+name: RISC-V 64 Smoke Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: riscv64-smoke-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  riscv64-smoke:
+    runs-on: ubuntu-24.04-riscv
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Ensure toolchain
+        run: |
+          set -eu
+          if ! command -v cc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential
+          fi
+
+      - name: Style, dev build, and unit tests
+        run: |
+          set -eu
+          make clean
+          make style-check
+          make dev
+          make
+          make test
+
+      - name: Quick CLI and auto smoke (TTY, JSON, CSV)
+        run: |
+          set -eu
+          BIN="./build/bin/latbench"
+          mkdir -p results/riscv64-smoke
+
+          "$BIN" -V
+          "$BIN" --help --no-color >/dev/null
+
+          for bad in "--csv --json" "auto --mode cas" "numa dist --threads 2"; do
+            rc=0
+            # shellcheck disable=SC2086
+            out="$($BIN $bad 2>results/riscv64-smoke/err.txt)" || rc=$?
+            [ "$rc" -eq 2 ]
+            [ -z "$out" ]
+            [ -s results/riscv64-smoke/err.txt ]
+          done
+
+          "$BIN" sys info --no-color | tee results/riscv64-smoke/sys-info.txt
+          "$BIN" sys timer --no-color | tee results/riscv64-smoke/sys-timer.txt
+          "$BIN" auto --batch-ms 1 --max-mem 4 --no-color 2>&1 | tee results/riscv64-smoke/auto.txt
+          "$BIN" auto --batch-ms 1 --max-mem 4 --csv > results/riscv64-smoke/auto.csv 2> results/riscv64-smoke/csv.err
+          "$BIN" auto --batch-ms 1 --max-mem 4 --json > results/riscv64-smoke/auto.json 2> results/riscv64-smoke/json.err
+
+          grep -q '^module,subtest,metric,value,unit$' results/riscv64-smoke/auto.csv
+          grep -q '^auto,passport,freq_ghz,' results/riscv64-smoke/auto.csv
+
+          if command -v python3 >/dev/null 2>&1; then
+            python3 -m json.tool results/riscv64-smoke/auto.json >/dev/null
+          else
+            grep -q '^{.*"mode":"auto","passport":{.*}}$' results/riscv64-smoke/auto.json
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          set -eu
+          if [ -f results/riscv64-smoke/auto.txt ]; then
+            {
+              echo "### RISC-V 64 Smoke Auto"
+              echo '```text'
+              cat results/riscv64-smoke/auto.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
