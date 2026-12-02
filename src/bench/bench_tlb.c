@@ -22,11 +22,12 @@
 /*
  * Rotate the node offset inside every page by this many bytes. Two purposes:
  *  - every page holds exactly one node, so a chase of N nodes spans N pages;
- *  - consecutive pages change the L1d set index even when the cache line is
- *    128 bytes wide (Apple Silicon), avoiding data-cache set conflicts instead
- *    of measuring the TLB.
+ *  - consecutive pages change the L1d set index while avoiding set-index
+ *    aliasing on both 64 B VIPT caches (4 KiB pages) and 128 B Apple Silicon
+ *    caches (16 KiB pages).
  */
-#define TLB_NODE_OFFSET_STEP 128u
+#define TLB_NODE_OFFSET_STEP_4K 64u
+#define TLB_NODE_OFFSET_STEP_16K 128u
 
 /* tlb size: hardware-aligned page-count sweep from four pages to the ceiling. */
 #define TLB_SIZE_START_PAGES 4u
@@ -60,15 +61,20 @@ static const char *const TLB_SIZE_LEVELS[] = {"L1 dTLB", "L2 TLB"};
 
 /*
  * Address of node index: page index bytes apart, with a rotating offset inside
- * the page. The offset advances by TLB_NODE_OFFSET_STEP per page and wraps, so
- * adjacent nodes stay in different pages and in different L1d sets.
+ * the page. Adding (index / slots) decouples page-color bits [13:12] from the
+ * intra-page offset on 64 KiB 4-way VIPT L1d caches (4 KiB pages).
  */
 static uint8_t *tlb_node_addr(uint8_t *base, size_t index, size_t page_size)
 {
+    const size_t step =
+        (page_size >= 16384u) ? (size_t)TLB_NODE_OFFSET_STEP_16K : (size_t)TLB_NODE_OFFSET_STEP_4K;
     size_t offset = 0u;
 
-    if (page_size > TLB_NODE_OFFSET_STEP) {
-        offset = (index * TLB_NODE_OFFSET_STEP) % page_size;
+    if (page_size > step) {
+        const size_t slots = page_size / step;
+        const size_t slot = (index + (index / slots)) % slots;
+
+        offset = slot * step;
     }
     if (offset + sizeof(lb_chase_node_t) > page_size) {
         offset = 0u;
@@ -144,7 +150,7 @@ lb_status_t tlb_size_run(const lb_cfg_t *cfg)
     }
     arena_bytes = max_pages * page_size;
 
-    arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
+    arena = pal_mem_alloc(arena_bytes, PAL_MEM_NO_THP);
     if (arena == NULL) {
         tty_err("cannot allocate a %zu-byte tlb size arena", arena_bytes);
         goto cleanup;
@@ -252,13 +258,15 @@ cleanup:
 static PAL_NOINLINE void tlb_fault_touch(volatile uint8_t *base, size_t page_size, size_t pages,
                                          uint8_t value)
 {
+    const size_t step =
+        (page_size >= 16384u) ? (size_t)TLB_NODE_OFFSET_STEP_16K : (size_t)TLB_NODE_OFFSET_STEP_4K;
     size_t i = 0u;
 
     for (i = 0u; i < pages; i++) {
         size_t offset = 0u;
 
-        if (page_size > TLB_NODE_OFFSET_STEP) {
-            offset = (i * TLB_NODE_OFFSET_STEP) % page_size;
+        if (page_size > step) {
+            offset = (i * step) % page_size;
         }
         base[(i * page_size) + offset] = (uint8_t)(value + (uint8_t)(i & 0xffu));
     }
