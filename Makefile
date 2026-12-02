@@ -70,9 +70,11 @@ TEST_BINDIR := $(BIN_DIR)/tests
 RELEASE_OBJDIR := $(OBJ_DIR)/rel
 DEV_OBJDIR := $(OBJ_DIR)/dev
 LEAKS_OBJDIR := $(OBJ_DIR)/asan
+STACK_OBJDIR := $(OBJ_DIR)/stack
 RELEASE_OBJS := $(SRCS:%.c=$(RELEASE_OBJDIR)/%.o)
 DEV_OBJS := $(SRCS:%.c=$(DEV_OBJDIR)/%.o)
 LEAKS_OBJS := $(SRCS:%.c=$(LEAKS_OBJDIR)/%.o)
+STACK_OBJS := $(SRCS:%.c=$(STACK_OBJDIR)/%.o)
 
 BIN := $(BIN_DIR)/latbench
 DEV_BIN := $(BIN_DIR)/latbench-dev
@@ -105,7 +107,8 @@ ifeq ($(STATIC),1)
 	endif
 endif
 
-.PHONY: all dev leaks test lint format format-check style-check clean
+.PHONY: all dev leaks test lint format format-check style-check clean \
+	budget stack-usage
 
 all: $(BIN)
 
@@ -134,6 +137,18 @@ $(DEV_OBJDIR)/%.o: %.c
 $(LEAKS_OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(LEAKS_CFLAGS) $(CFLAGS) $(CPPFLAGS) -Iinclude -MMD -MP -c $< -o $@
+
+# Stack-usage reports are emitted next to the objects as GCC/Clang .su files.
+# tools/perf/budget.sh parses them; this target intentionally does not link.
+$(STACK_OBJDIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(RELEASE_CFLAGS) -fstack-usage $(CFLAGS) $(CPPFLAGS) -Iinclude -MMD -MP -c $< -o $@
+
+stack-usage: $(STACK_OBJS)
+	@echo "stack-usage: reports written under $(STACK_OBJDIR)"
+
+budget:
+	@bash tools/perf/budget.sh
 
 $(TEST_OBJDIR)/rel/tests/%.o: tests/%.c
 	@mkdir -p $(dir $@)
@@ -224,4 +239,5 @@ clean:
 	rm -f latbench latbench-dev latbench-asan
 
 -include $(RELEASE_OBJS:.o=.d) $(DEV_OBJS:.o=.d) $(LEAKS_OBJS:.o=.d) \
+	$(STACK_OBJS:.o=.d) \
 	$(TEST_RELEASE_OBJS:.o=.d) $(TEST_LEAKS_OBJS:.o=.d)
