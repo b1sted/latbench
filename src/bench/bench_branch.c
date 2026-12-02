@@ -455,6 +455,7 @@ lb_status_t br_rsb_run(const lb_cfg_t *cfg)
 
     if (threshold_found) {
         lb_passport_mutable()->rsb_frames = BR_RSB_DEPTHS[threshold_index - 1u];
+        lb_passport_mutable()->rsb_beyond = false;
         tty_blank(cfg);
         tty_header(cfg, "  RSB threshold: ~%" PRIu64 " frames (piecewise hinge fit)",
                    BR_RSB_DEPTHS[threshold_index - 1u]);
@@ -462,6 +463,7 @@ lb_status_t br_rsb_run(const lb_cfg_t *cfg)
                     BR_RSB_DEPTHS[threshold_index - 1u]);
     } else {
         lb_passport_mutable()->rsb_frames = BR_RSB_DEPTHS[BR_RSB_DEPTH_COUNT - 1u];
+        lb_passport_mutable()->rsb_beyond = true;
         tty_blank(cfg);
         tty_header(cfg, "  RSB threshold: beyond %" PRIu64 " frames",
                    BR_RSB_DEPTHS[BR_RSB_DEPTH_COUNT - 1u]);
@@ -876,12 +878,14 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
 
     if (threshold_found) {
         lb_passport_mutable()->btb_targets = BR_BTB_COUNTS[threshold_index - 1u];
+        lb_passport_mutable()->btb_beyond = false;
         tty_blank(cfg);
         tty_header(cfg, "  BTB / L1i capacity: ~%zu targets (next count +%.0f%%)",
                    BR_BTB_COUNTS[threshold_index - 1u], BR_BTB_JUMP_PCT);
         tty_csv_row(cfg, "branch,btb,capacity,%zu,targets", BR_BTB_COUNTS[threshold_index - 1u]);
     } else {
         lb_passport_mutable()->btb_targets = BR_BTB_COUNTS[BR_BTB_COUNT_COUNT - 1u];
+        lb_passport_mutable()->btb_beyond = true;
         tty_blank(cfg);
         tty_header(cfg, "  BTB / L1i capacity: beyond %zu targets",
                    BR_BTB_COUNTS[BR_BTB_COUNT_COUNT - 1u]);
