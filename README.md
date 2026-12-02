@@ -406,6 +406,7 @@ the git-ignored `results/` directory:
 | --- | --- |
 | `tools/verify/linux.sh` | Full Linux build/test matrix, CLI contract, every probe, CPU clusters, and NUMA checks. |
 | `tools/verify/fake-numa.sh` | Synthetic 2- and 4-node NUMA topologies under QEMU, including seccomp and single-node pinning edges. |
+| `tools/verify/riscv64.sh` | Smoke, live-calibration, and full-verification profiles used by the manual RISC-V workflows. |
 | `tools/luckfox/build.sh` | Static ARMv7/uClibc cross-build bundle for the Luckfox Pico Plus. |
 | `tools/luckfox/run-remote.sh` | Upload the bundle and run the complete suite on the board over SSH. |
 
@@ -427,6 +428,9 @@ JSON form. The `RISC-V 64 Full Verification & Benchmarks` workflow
 probe with text, CSV, and JSON output, the `taskset` edge matrices, and uploads
 the reports. Its `run_clang`, `run_leaks`, and `run_all_probes` boolean inputs
 default to `true`.
+
+All three workflows delegate their checks to `tools/verify/riscv64.sh`, so the
+same `smoke`, `live`, and `full` profiles can be run locally on a RISC-V host.
 
 GitHub only registers a `workflow_dispatch` workflow from the default branch
 (`main`), so commit the workflow files there before the first dispatch. The
