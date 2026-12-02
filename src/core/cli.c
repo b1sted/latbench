@@ -20,6 +20,7 @@ static const lb_subtest_t SYS_SUBTESTS[] = {
     {"info", "platform limits and runtime settings", sys_info_run},
     {"timer", "clock resolution and pal_now_ns() overhead", sys_timer_run},
     {"throttle", "5-10 s sustained-load turbo and throttle decay", sys_throttle_run},
+    {"freq", "effective core clock frequency from a 1-cycle add chain", sys_freq_run},
 };
 
 static const lb_subtest_t MEM_SUBTESTS[] = {
@@ -27,6 +28,7 @@ static const lb_subtest_t MEM_SUBTESTS[] = {
     {"line", "cache line size from stride latency", mem_line_run},
     {"assoc", "cache associativity from a set-conflict scan", mem_assoc_run},
     {"prefetch", "sequential, strided, and random prefetcher probes", mem_prefetch_run},
+    {"l1i", "L1 instruction and uop-cache capacity without indirect branches", mem_l1i_run},
 };
 
 static const lb_subtest_t TLB_SUBTESTS[] = {
@@ -39,6 +41,8 @@ static const lb_subtest_t CORE_SUBTESTS[] = {
     {"mlp", "parallel pointer-chase throughput and memory-level parallelism", core_mlp_run},
     {"align", "unaligned read latency inside and across a cache line", core_align_run},
     {"stlf", "store-to-load forwarding latency and 4K aliasing", core_stlf_run},
+    {"op", "pure dependent latency of load-to-use, imul, idiv, fdiv, fsqrt", core_op_run},
+    {"rob", "reorder buffer capacity from two independent DRAM misses", core_rob_run},
 };
 
 static const lb_subtest_t BRANCH_SUBTESTS[] = {
@@ -68,6 +72,12 @@ static const lb_subtest_t OS_SUBTESTS[] = {
     {"sig", "self-delivered SIGUSR1 signal round trip", os_sig_run},
     {"sleep", "nanosleep overshoot at 1 us and 100 us targets", os_sleep_run},
     {"swap", "pageout via MADV_PAGEOUT and random swap-in fault latency", os_swap_run},
+    {"sched", "scheduler preemption jitter and quantum noise", os_sched_run},
+};
+
+static const lb_subtest_t NUMA_SUBTESTS[] = {
+    {"dist", "local versus cross-node NUMA memory latency matrix", numa_dist_run},
+    {"bw", "local versus cross-node NUMA read and write bandwidth", numa_bw_run},
 };
 
 static const lb_module_t BENCH_MODULES[] = {
@@ -85,6 +95,8 @@ static const lb_module_t BENCH_MODULES[] = {
      LB_ARRAY_SIZE(TOPO_SUBTESTS)},
     {"os", "syscall, context switch, shootdown, fork, signal, and sleep probes", OS_SUBTESTS,
      LB_ARRAY_SIZE(OS_SUBTESTS)},
+    {"numa", "NUMA node latency and cross-node bandwidth", NUMA_SUBTESTS,
+     LB_ARRAY_SIZE(NUMA_SUBTESTS)},
 };
 
 const lb_module_t *lb_bench_modules(size_t *count)
@@ -240,6 +252,10 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
             cfg->csv = true;
             continue;
         }
+        if (strcmp(arg, "--json") == 0) {
+            cfg->json = true;
+            continue;
+        }
         if (strcmp(arg, "--no-thp") == 0) {
             cfg->no_thp = true;
             cfg->thp_set = true;
@@ -353,10 +369,21 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
     out->module_name = positionals[0];
     out->subtest_name = positionals[1];
 
+    if (cfg->csv && cfg->json) {
+        tty_err("--csv and --json cannot be used together");
+        return LB_STATUS_INVALID_ARG;
+    }
+
     if (threads_set && !out->show_help) {
-        if (positionals[0] == NULL || positionals[1] == NULL ||
-            strcmp(positionals[0], "dram") != 0 || strcmp(positionals[1], "bw") != 0) {
-            tty_err("--threads is only valid for 'dram bw'");
+        const bool is_dram_bw =
+            (positionals[0] != NULL && positionals[1] != NULL &&
+             strcmp(positionals[0], "dram") == 0 && strcmp(positionals[1], "bw") == 0);
+        const bool is_numa_bw =
+            (positionals[0] != NULL && positionals[1] != NULL &&
+             strcmp(positionals[0], "numa") == 0 && strcmp(positionals[1], "bw") == 0);
+
+        if (!is_dram_bw && !is_numa_bw) {
+            tty_err("--threads is only valid for 'dram bw' and 'numa bw'");
             return LB_STATUS_INVALID_ARG;
         }
     }

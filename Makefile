@@ -19,7 +19,7 @@ SPDX_LICENSE ?= GPL-3.0
 
 UNAME_S := $(shell uname -s)
 
-VERSION ?= 0.2.1
+VERSION ?= 0.3.0
 CPPFLAGS ?=
 override CPPFLAGS += -DLB_VERSION=\"$(VERSION)\"
 LDFLAGS ?=
@@ -55,7 +55,8 @@ CORE_SRCS := src/core/main.c src/core/cli.c src/core/stats.c src/core/tty.c \
 # Add new src/bench/*.c files here as their modules are implemented.
 BENCH_SRCS := src/bench/bench_common.c src/bench/bench_sys.c src/bench/bench_mem.c \
 	src/bench/bench_tlb.c src/bench/bench_core.c src/bench/bench_branch.c \
-	src/bench/bench_dram.c src/bench/bench_topo.c src/bench/bench_os.c
+	src/bench/bench_rsb.c src/bench/bench_dram.c src/bench/bench_topo.c \
+	src/bench/bench_os.c src/bench/bench_numa.c
 
 SRCS := $(CORE_SRCS) $(BENCH_SRCS)
 SRCS += $(PLATFORM_SRCS)
@@ -82,6 +83,7 @@ PLATFORM_LEAKS_OBJS := $(PLATFORM_SRCS:%.c=$(LEAKS_OBJDIR)/%.o)
 
 TEST_SRCS := tests/core/test_stats.c tests/core/test_tty.c tests/core/test_util.c \
 	tests/core/test_auto.c tests/core/test_cli.c tests/core/test_bench.c \
+	tests/core/test_rsb.c \
 	$(wildcard tests/platform/test_*.c)
 TEST_RELEASE_OBJS := $(patsubst tests/%.c,$(TEST_OBJDIR)/rel/tests/%.o,$(TEST_SRCS))
 TEST_LEAKS_OBJS := $(patsubst tests/%.c,$(LEAKS_OBJDIR)/tests/%.o,$(TEST_SRCS))
@@ -164,9 +166,16 @@ test: $(BIN) $(TEST_BINS)
 
 leaks: $(LEAKS_BIN) $(LEAKS_TEST_BINS)
 	@set -e; \
+	asan_opts="detect_leaks=1"; \
+	probe_err=$$(ASAN_OPTIONS=detect_leaks=1 ./$(LEAKS_BIN) -V 2>&1 >/dev/null || true); \
+	case "$$probe_err" in \
+	*"detect_leaks is not supported"*) \
+		echo "leaks: LeakSanitizer unsupported on this host, running ASan+UBSan only"; \
+		asan_opts="" ;; \
+	esac; \
 	for test_bin in $(LEAKS_TEST_BINS); do \
 		echo "RUN $$test_bin"; \
-		ASAN_OPTIONS=detect_leaks=1 \
+		ASAN_OPTIONS="$$asan_opts" \
 		UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 		./$$test_bin; \
 	done

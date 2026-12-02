@@ -7,17 +7,15 @@
 #include <string.h>
 
 #include "bench.h"
+#include "types.h"
+#include "../test_common.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stderr, &g_checks, &g_failures, condition, name);
 }
 
 static void test_mem_line_estimator(void)
@@ -28,6 +26,7 @@ static void test_mem_line_estimator(void)
     static const double LINE_32B[6] = {10.0, 10.0, 20.0, 20.5, 20.2, 20.1};
     static const double FLAT[6] = {10.0, 10.1, 10.0, 10.2, 10.1, 10.0};
     static const double SPIKE[6] = {10.0, 10.0, 10.0, 15.0, 10.0, 10.0};
+    static const double MT6897_8B_BURST[6] = {110.6, 170.7, 171.7, 175.4, 178.0, 179.7};
 
     check_true(mem_line_estimate_p10(RISCV_64B, STEPS, 6u) == 64u,
                "mem_line detects 64 B cache line");
@@ -38,6 +37,8 @@ static void test_mem_line_estimator(void)
     check_true(mem_line_estimate_p10(FLAT, STEPS, 6u) == 0u, "mem_line rejects flat latency curve");
     check_true(mem_line_estimate_p10(SPIKE, STEPS, 6u) == 0u,
                "mem_line rejects single unsustained spike");
+    check_true(mem_line_estimate_p10(MT6897_8B_BURST, STEPS, 6u) == 0u,
+               "mem_line ignores 8B->16B burst jump when 16B->32B is flat");
     check_true(mem_line_estimate_p10(NULL, STEPS, 6u) == 0u, "mem_line rejects NULL latencies");
     check_true(mem_line_estimate_p10(RISCV_64B, NULL, 6u) == 0u, "mem_line rejects NULL steps");
     check_true(mem_line_estimate_p10(RISCV_64B, STEPS, 0u) == 0u, "mem_line rejects zero count");
@@ -107,47 +108,196 @@ static void test_topo_fs_estimator(void)
                "topo_fs rejects zero count");
 }
 
-static void test_br_rsb_estimator(void)
+static void test_mem_l1i_estimator(void)
 {
-    static const uint64_t DEPTHS[12] = {4u, 8u, 12u, 16u, 20u, 24u, 32u, 48u, 56u, 64u, 80u, 96u};
-    static const double INTEL_20[12] = {0.8415, 0.7387, 0.7474, 0.7322, 0.7686, 1.3703,
-                                        2.3629, 3.7338, 3.9804, 4.1675, 4.4650, 4.6427};
-    static const double SM8650Q_32[12] = {0.7911, 0.7435, 0.7082, 0.7419, 0.7083, 0.7132,
-                                          0.7055, 0.9960, 0.9898, 0.9851, 1.0110, 1.0214};
-    static const double M1_48[12] = {0.9226, 0.9051, 1.0049, 1.0440, 0.9995, 0.9979,
-                                     1.6093, 0.9485, 5.9192, 5.2468, 4.2164, 4.3295};
-    static const double RISCV_16[12] = {5.8774, 5.2810, 5.5858, 6.4191, 7.1116, 7.4288,
-                                        8.4083, 9.7899, 8.9203, 9.2226, 9.1101, 9.5869};
-    static const double FLAT[12] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
-    size_t base_index = 0u;
-    size_t threshold_index = 0u;
-    bool found = false;
+    static const size_t BYTES[17] = {
+        1024u,  2048u,  4096u,  8192u,   12288u,  16384u,  20480u,  24576u,  32768u,
+        49152u, 65536u, 98304u, 131072u, 196608u, 262144u, 327680u, 393216u,
+    };
+    static const double X86_UOP_L1I[17] = {
+        1.00, 1.00, 1.00, 1.00, 1.80, 1.80, 1.80, 1.80, 1.80,
+        4.20, 4.20, 4.20, 4.20, 4.20, 4.20, 4.20, 4.20,
+    };
+    static const double SINGLE_L1I[17] = {
+        1.10, 1.10, 1.10, 1.10, 1.10, 1.10, 1.10, 1.10, 1.10,
+        3.80, 3.80, 3.80, 3.80, 3.80, 3.80, 3.80, 3.80,
+    };
+    static const double CORTEX_A7[17] = {
+        4.00, 4.00, 4.00, 4.00, 4.00,  4.00,  9.50,  9.50,  9.50,
+        9.50, 9.50, 9.50, 9.50, 28.00, 28.00, 28.00, 28.00,
+    };
+    static const double APPLE_M1[17] = {
+        0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90,
+        0.90, 0.90, 0.90, 0.90, 0.90, 2.60, 2.60, 2.60,
+    };
+    static const double I5_14600KF[17] = {
+        0.532, 0.528, 0.527, 0.528, 0.619, 0.632, 0.631, 0.633, 0.659,
+        0.778, 0.781, 0.782, 0.785, 0.785, 0.785, 0.785, 0.785,
+    };
+    static const double LUCKFOX_AUTO[17] = {
+        6.60,  6.60,  6.60,  6.60,  6.60,  6.60,  6.60,  6.60,  29.80,
+        29.80, 29.80, 82.10, 82.10, 82.10, 82.10, 82.10, 82.10,
+    };
+    static const double RYZEN_NOISY[17] = {
+        0.90, 0.93, 0.88, 0.91, 0.89, 0.92, 0.87, 0.90, 0.93,
+        0.88, 0.91, 0.90, 0.89, 0.92, 0.88, 0.90, 0.91,
+    };
+    static const double INTEL_REAL[17] = {
+        0.748, 0.750, 0.748, 0.863, 0.959, 0.960, 0.968, 1.001, 1.011,
+        1.158, 1.180, 1.182, 1.183, 1.182, 1.182, 1.182, 1.186,
+    };
+    static const double RYZEN_FLAT[17] = {
+        1.159, 1.157, 1.160, 1.158, 1.161, 1.159, 1.162, 1.160, 1.158,
+        1.285, 1.283, 1.284, 1.282, 1.244, 1.246, 1.243, 1.244,
+    };
+    static const double FLAT[17] = {
+        1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+        1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+    };
+    size_t uop = 0u;
+    size_t l1i = 0u;
+    double l1i_ns = 0.0;
 
-    found = br_rsb_detect_threshold(DEPTHS, INTEL_20, 12u, &base_index, &threshold_index);
-    check_true(found && threshold_index > 0u && DEPTHS[threshold_index - 1u] == 20u,
-               "br_rsb detects 20-frame RSB on Intel curve");
+    check_true(mem_l1i_detect(BYTES, X86_UOP_L1I, 17u, &uop, &l1i, &l1i_ns) && uop == 8192u &&
+                   l1i == 32768u && l1i_ns > 1.5,
+               "mem_l1i detects 8 KiB uop-cache and 32 KiB L1i");
+    check_true(mem_l1i_detect(BYTES, SINGLE_L1I, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 32768u && l1i_ns > 1.0,
+               "mem_l1i detects single-step 32 KiB L1i");
+    check_true(mem_l1i_detect(BYTES, CORTEX_A7, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 16384u && l1i_ns > 3.5,
+               "mem_l1i separates 16 KiB L1i from 128 KiB L2");
+    check_true(mem_l1i_detect(BYTES, APPLE_M1, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 196608u && l1i_ns > 0.8,
+               "mem_l1i detects 192 KiB L1i");
+    check_true(mem_l1i_detect(BYTES, I5_14600KF, 17u, &uop, &l1i, &l1i_ns) && uop == 8192u &&
+                   (l1i == 24576u || l1i == 32768u),
+               "mem_l1i detects i5-14600KF uop-cache and L1i");
+    check_true(mem_l1i_detect(BYTES, INTEL_REAL, 17u, &uop, &l1i, &l1i_ns) && uop == 4096u &&
+                   l1i == 32768u,
+               "mem_l1i detects 4 KiB uop-cache exit and 32 KiB L1i on Intel real curve");
+    check_true(mem_l1i_detect(BYTES, LUCKFOX_AUTO, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 24576u,
+               "mem_l1i keeps Cortex-A7 L1i at 24 KiB despite the 64 KiB L2 step");
+    check_true(!mem_l1i_detect(BYTES, RYZEN_NOISY, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 0u,
+               "mem_l1i reports no threshold on a noisy flat curve");
+    check_true(!mem_l1i_detect(BYTES, RYZEN_FLAT, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 0u,
+               "mem_l1i reports no threshold on the Ryzen real curve");
+    check_true(!mem_l1i_detect(BYTES, FLAT, 17u, &uop, &l1i, &l1i_ns) && uop == 0u && l1i == 0u,
+               "mem_l1i reports no threshold on flat curve");
+    check_true(!mem_l1i_detect(NULL, FLAT, 17u, &uop, &l1i, &l1i_ns), "mem_l1i rejects NULL bytes");
+    check_true(!mem_l1i_detect(BYTES, NULL, 17u, &uop, &l1i, &l1i_ns),
+               "mem_l1i rejects NULL latencies");
+    check_true(!mem_l1i_detect(BYTES, FLAT, 3u, &uop, &l1i, &l1i_ns), "mem_l1i rejects count < 4");
+}
 
-    found = br_rsb_detect_threshold(DEPTHS, SM8650Q_32, 12u, &base_index, &threshold_index);
-    check_true(found && threshold_index > 0u && DEPTHS[threshold_index - 1u] == 32u,
-               "br_rsb detects 32-frame RSB on SM8650Q curve");
+static void test_sys_freq(void)
+{
+    lb_cfg_t cfg = {0};
 
-    found = br_rsb_detect_threshold(DEPTHS, M1_48, 12u, &base_index, &threshold_index);
-    check_true(found && threshold_index > 0u && DEPTHS[threshold_index - 1u] == 48u,
-               "br_rsb detects 48-frame RSB on M1 curve despite spike at 32");
+    cfg.fast = true;
+    cfg.batch_ms = 1u;
+    check_true(sys_freq_measure_ghz(&cfg) > 0.0, "sys_freq_measure_ghz returns positive GHz");
+}
 
-    found = br_rsb_detect_threshold(DEPTHS, RISCV_16, 12u, &base_index, &threshold_index);
-    check_true(found && threshold_index > 0u && DEPTHS[threshold_index - 1u] == 16u,
-               "br_rsb detects 16-frame RSB on RISC-V C910 curve");
+static void test_core_rob_estimator(void)
+{
+    static const size_t OPS[16] = {
+        12u, 44u, 76u, 108u, 140u, 172u, 204u, 236u, 268u, 332u, 396u, 460u, 524u, 588u, 652u, 780u,
+    };
+    static const double SKYLAKE[16] = {
+        65.0,  65.0,  65.0,  66.0,  67.0,  68.0,  72.0,  118.0,
+        124.0, 128.0, 130.0, 132.0, 134.0, 135.0, 136.0, 138.0,
+    };
+    static const double RAPTOR[16] = {
+        64.0, 64.0, 64.0, 65.0, 66.0,  67.0,  69.0,  71.0,
+        74.0, 78.0, 82.0, 86.0, 126.0, 130.0, 133.0, 138.0,
+    };
+    static const double ZEN4[16] = {
+        125.82, 177.93, 180.81, 180.70, 171.32, 174.57, 182.93, 179.89,
+        188.23, 329.24, 342.63, 342.31, 347.04, 342.16, 350.93, 363.12,
+    };
+    static const double IN_ORDER[16] = {
+        430.0, 456.0, 481.0, 507.0, 532.0, 558.0, 584.0, 609.0,
+        635.0, 686.0, 737.0, 788.0, 840.0, 891.0, 942.0, 1044.0,
+    };
+    static const double FLAT[16] = {
+        65.0, 65.1, 65.0, 64.9, 65.2, 65.0, 65.1, 65.0,
+        65.2, 65.1, 65.0, 65.2, 65.1, 65.0, 65.1, 65.2,
+    };
+    static const double LINEAR_CACHE[16] = {
+        9.84,  9.16,  10.85, 13.83, 17.08, 20.38, 23.57, 26.58,
+        29.89, 36.23, 42.67, 48.33, 55.05, 61.15, 66.98, 79.60,
+    };
+    static const double IN_ORDER_STEP[16] = {
+        264.50, 370.59, 486.82, 500.71, 510.70,  547.05,  580.30,  625.43,
+        665.42, 753.10, 825.48, 882.23, 1560.21, 1600.60, 1655.06, 1817.03,
+    };
+    static const double X4_OSCILLATION[16] = {
+        68.68,  66.35, 66.39, 98.00,  102.00, 70.96,  120.31, 79.91,
+        126.06, 81.14, 85.09, 142.14, 118.55, 130.34, 143.60, 204.77,
+    };
+    size_t rob = 0u;
 
-    found = br_rsb_detect_threshold(DEPTHS, FLAT, 12u, &base_index, &threshold_index);
-    check_true(!found, "br_rsb reports no threshold on flat curve");
+    check_true(core_rob_detect(OPS, SKYLAKE, 16u, &rob) && rob == 236u,
+               "core_rob detects Skylake-scale ROB transition");
+    check_true(core_rob_detect(OPS, RAPTOR, 16u, &rob) && rob == 524u,
+               "core_rob detects Raptor-scale ROB transition");
+    check_true(core_rob_detect(OPS, ZEN4, 16u, &rob) && rob == 332u,
+               "core_rob detects Zen 4 320-filler ROB transition");
+    check_true(!core_rob_detect(OPS, IN_ORDER, 16u, &rob),
+               "core_rob rejects linear in-order filler ramp");
+    check_true(!core_rob_detect(OPS, LINEAR_CACHE, 16u, &rob),
+               "core_rob rejects linear cache-resident filler ramp");
+    check_true(!core_rob_detect(OPS, IN_ORDER_STEP, 16u, &rob),
+               "core_rob rejects noisy in-order curve");
+    check_true(core_rob_detect(OPS, X4_OSCILLATION, 16u, &rob) && rob == 460u,
+               "core_rob ignores transient prefetcher spikes before real ROB cliff");
+    check_true(!core_rob_detect(OPS, FLAT, 16u, &rob), "core_rob rejects flat curve");
+    check_true(!core_rob_detect(NULL, FLAT, 16u, &rob), "core_rob rejects NULL ops");
+    check_true(!core_rob_detect(OPS, NULL, 16u, &rob), "core_rob rejects NULL latencies");
+    check_true(!core_rob_detect(OPS, FLAT, 3u, &rob), "core_rob rejects count < 4");
+}
 
-    check_true(!br_rsb_detect_threshold(NULL, FLAT, 12u, &base_index, &threshold_index),
-               "br_rsb rejects NULL depths");
-    check_true(!br_rsb_detect_threshold(DEPTHS, NULL, 12u, &base_index, &threshold_index),
-               "br_rsb rejects NULL latencies");
-    check_true(!br_rsb_detect_threshold(DEPTHS, FLAT, 1u, &base_index, &threshold_index),
-               "br_rsb rejects count < 2");
+static void test_os_sched_threshold(void)
+{
+    check_true(os_sched_threshold_ns(0u, 0u) == UINT64_C(2000),
+               "os_sched applies 2 us minimum floor");
+    check_true(os_sched_threshold_ns(42u, 20u) == UINT64_C(2000),
+               "os_sched keeps 2 us floor on fast timers");
+    check_true(os_sched_threshold_ns(333u, 40u) == UINT64_C(3330),
+               "os_sched scales threshold with 333 ns coarse timer step");
+    check_true(os_sched_threshold_ns(100u, 500u) == UINT64_C(5000),
+               "os_sched scales threshold with slow timer call overhead");
+    check_true(os_sched_threshold_ns(UINT64_MAX, 0u) == UINT64_MAX,
+               "os_sched clamps overflowing timer step");
+}
+
+static void test_numa_dist_summarize(void)
+{
+    static const uint64_t MAT_2[4] = {50u, 120u, 118u, 52u};
+    static const uint64_t MAT_4[16] = {
+        50u, 120u, 140u, 145u, 118u, 54u, 142u, 138u, 144u, 136u, 56u, 122u, 148u, 139u, 124u, 58u,
+    };
+    static const uint64_t MAT_1[1] = {50u};
+    double local_med = 0.0;
+    double remote_med = 0.0;
+
+    check_true(numa_dist_summarize(MAT_2, 2u, &local_med, &remote_med) && local_med == 50.0 &&
+                   remote_med == 118.0,
+               "numa_dist_summarize extracts 2-node local and remote medians");
+    check_true(numa_dist_summarize(MAT_4, 4u, &local_med, &remote_med) && local_med == 54.0 &&
+                   remote_med == 138.0,
+               "numa_dist_summarize extracts 4-node local and remote medians");
+    check_true(!numa_dist_summarize(MAT_1, 1u, &local_med, &remote_med) && local_med == 0.0 &&
+                   remote_med == 0.0,
+               "numa_dist_summarize rejects single-node matrix");
+    check_true(!numa_dist_summarize(NULL, 2u, &local_med, &remote_med),
+               "numa_dist_summarize rejects NULL matrix");
+    check_true(!numa_dist_summarize(MAT_2, 32u, &local_med, &remote_med),
+               "numa_dist_summarize rejects oversized node count");
 }
 
 int main(void)
@@ -155,7 +305,11 @@ int main(void)
     test_mem_line_estimator();
     test_mem_assoc_estimator();
     test_topo_fs_estimator();
-    test_br_rsb_estimator();
+    test_sys_freq();
+    test_mem_l1i_estimator();
+    test_core_rob_estimator();
+    test_os_sched_threshold();
+    test_numa_dist_summarize();
 
     printf("test_bench: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

@@ -39,7 +39,7 @@
 #define DRAM_ROW_BYTES 4096u
 #define DRAM_ROW_NODES_PER_ROW 16u
 #define DRAM_ROW_NODE_BYTES (DRAM_ROW_BYTES / DRAM_ROW_NODES_PER_ROW)
-#define DRAM_ROW_NODE_PAD (DRAM_ROW_NODE_BYTES - sizeof(void *))
+#define DRAM_ROW_NODE_PAD (DRAM_ROW_NODE_BYTES - sizeof(lb_chase_node_t))
 #define DRAM_ROW_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define DRAM_ROW_MIN_ROWS 2u
 #define DRAM_ROW_ACCESSES UINT64_C(1048576)
@@ -54,7 +54,7 @@
 
 /* dram lat: randomized pointer chase above L3, with and without huge pages. */
 #define DRAM_LAT_NODE_BYTES 64u
-#define DRAM_LAT_NODE_PAD (DRAM_LAT_NODE_BYTES - sizeof(void *))
+#define DRAM_LAT_NODE_PAD (DRAM_LAT_NODE_BYTES - sizeof(lb_chase_node_t))
 #define DRAM_LAT_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define DRAM_LAT_FAST_MAX_BYTES (UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024))
 #define DRAM_LAT_MIN_NODES 1024u
@@ -67,13 +67,13 @@
 #define DRAM_LAT_THP_MIN_BYTES ((size_t)2u * 1024u * 1024u)
 
 typedef struct dram_lat_node_t {
-    struct dram_lat_node_t *next;
+    lb_chase_node_t head;
     /* Structural padding: fixes the node stride at one cache line. */
     uint8_t pad[DRAM_LAT_NODE_PAD]; /* cppcheck-suppress unusedStructMember */
 } dram_lat_node_t;
 
 typedef struct dram_node_t {
-    struct dram_node_t *next;
+    lb_chase_node_t head;
     /* Structural padding: fixes the node stride at 256 bytes. */
     uint8_t pad[DRAM_ROW_NODE_PAD]; /* cppcheck-suppress unusedStructMember */
 } dram_node_t;
@@ -82,7 +82,6 @@ typedef struct dram_node_t {
 typedef struct dram_bw_shared_t {
     uint32_t ready;
     uint32_t go;
-    uint32_t done;
 } dram_bw_shared_t;
 
 /* One worker's slice of the arena for read, write, or copy. */
@@ -92,6 +91,7 @@ typedef struct dram_bw_ctx_t {
     size_t words;
     uint64_t seed;
     uint32_t pattern;
+    uint64_t end_ns;
     dram_bw_shared_t *shared;
 } dram_bw_ctx_t;
 
@@ -261,7 +261,7 @@ static void dram_bw_worker(void *arg)
     }
 
     dram_bw_worker_pass(ctx);
-    (void)pal_atomic_fetch_add_u32(&shared->done, 1u);
+    ctx->end_ns = pal_now_ns();
 }
 
 static void dram_bw_setup_ctxs(dram_bw_ctx_t *ctxs, uint32_t mt_threads, uint32_t pattern,
@@ -277,6 +277,7 @@ static void dram_bw_setup_ctxs(dram_bw_ctx_t *ctxs, uint32_t mt_threads, uint32_
         ctxs[t].words = slice_words;
         ctxs[t].seed = seed;
         ctxs[t].pattern = pattern;
+        ctxs[t].end_ns = 0u;
         ctxs[t].shared = NULL;
 
         if (pattern == DRAM_BW_PATTERN_READ) {
@@ -292,9 +293,8 @@ static void dram_bw_setup_ctxs(dram_bw_ctx_t *ctxs, uint32_t mt_threads, uint32_
 
 /*
  * Run one multi-threaded bandwidth sample. Workers warm their slice and then
- * block on the start gate, so the timed window contains only the memory
- * traffic. The end timestamp is taken before join() to keep thread teardown
- * out of the reported bandwidth.
+ * block on the start gate. Joining immediately lets the main thread sleep in
+ * the kernel instead of competing for a core under tight cpusets (taskset).
  */
 static lb_status_t dram_bw_mt_measure(dram_bw_ctx_t *ctxs, pal_thread_t **threads,
                                       uint32_t mt_threads, size_t slice_words, const int32_t *cpus,
@@ -335,10 +335,15 @@ static lb_status_t dram_bw_mt_measure(dram_bw_ctx_t *ctxs, pal_thread_t **thread
 
     begin = pal_now_ns();
     pal_atomic_store_u32(&shared.go, 1u);
-    while (pal_atomic_load_u32(&shared.done) < mt_threads) {
-        /* Wait for every worker to finish its slice. */
+    for (t = 0u; t < spawned; t++) {
+        if (pal_thread_join(threads[t]) != LB_STATUS_OK) {
+            status = LB_STATUS_ERROR;
+        }
+        threads[t] = NULL;
+        if (ctxs[t].end_ns > end) {
+            end = ctxs[t].end_ns;
+        }
     }
-    end = pal_now_ns();
     if (end <= begin) {
         end = begin + 1u;
     }
@@ -350,8 +355,10 @@ release:
         pal_atomic_store_u32(&shared.go, 1u);
     }
     for (t = 0u; t < spawned; t++) {
-        (void)pal_thread_join(threads[t]);
-        threads[t] = NULL;
+        if (threads[t] != NULL) {
+            (void)pal_thread_join(threads[t]);
+            threads[t] = NULL;
+        }
     }
     return status;
 }
@@ -398,7 +405,7 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     uint64_t *data = NULL;
     uint64_t *copy_src = NULL;
     uint64_t *copy_dst = NULL;
-    const size_t page_size = pal_page_size();
+    size_t page_size = 0u;
     size_t arena_bytes = 0u;
     size_t copy_bytes = 0u;
     size_t words = 0u;
@@ -433,8 +440,7 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
         return LB_STATUS_INVALID_ARG;
     }
     repeats = cfg->fast ? DRAM_BW_FAST_REPEATS : DRAM_BW_REPEATS;
-    if (page_size == 0u) {
-        tty_err("cannot determine the system page size");
+    if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
 
@@ -587,6 +593,15 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
         tty_csv_row(cfg, "dram,bw,mt_copy,%.2f", mt_copy_gibs);
     }
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"bw\",\"read_gibs\":%.2f,"
+                    "\"write_gibs\":%.2f,\"copy_gibs\":%.2f,\"mt_threads\":%" PRIu32
+                    ",\"mt_read_gibs\":%.2f,\"mt_write_gibs\":%.2f,\"mt_copy_gibs\":%.2f}\n",
+                    tty_json_finite(read_gibs), tty_json_finite(write_gibs),
+                    tty_json_finite(copy_gibs), mt_enabled ? mt_threads : 1u,
+                    tty_json_finite(mt_read_gibs), tty_json_finite(mt_write_gibs),
+                    tty_json_finite(mt_copy_gibs));
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
     status = LB_STATUS_OK;
@@ -621,49 +636,8 @@ static void dram_row_link_sequence(dram_node_t *nodes, const size_t *order, size
     for (i = 0u; i < node_count; i++) {
         const size_t next = (i + 1u < node_count) ? (i + 1u) : 0u;
 
-        nodes[order[i]].next = &nodes[order[next]];
+        nodes[order[i]].head.next = &nodes[order[next]].head;
     }
-}
-
-static void dram_row_link_map(dram_node_t *nodes, const size_t *indices, size_t node_count)
-{
-    size_t i = 0u;
-
-    for (i = 0u; i < node_count; i++) {
-        nodes[i].next = &nodes[indices[i]];
-    }
-}
-
-static PAL_NOINLINE uint64_t dram_row_chase(const dram_node_t *start, uint64_t accesses)
-{
-    const dram_node_t *p = start;
-    uint64_t done = 0u;
-
-    while ((done + UINT64_C(8)) <= accesses) {
-        LB_UNROLL_8(p = p->next);
-        done += UINT64_C(8);
-    }
-    while (done < accesses) {
-        p = p->next;
-        done++;
-    }
-
-    PAL_BARRIER();
-    g_dram_sink = (uint64_t)(uintptr_t)p;
-    return g_dram_sink;
-}
-
-static double dram_row_sample(const dram_node_t *start, uint64_t accesses)
-{
-    const uint64_t begin = pal_now_ns();
-    const uint64_t sink = dram_row_chase(start, accesses);
-    uint64_t end = pal_now_ns();
-
-    g_dram_sink = sink;
-    if (end <= begin || accesses == 0u) {
-        return 0.0;
-    }
-    return (double)(end - begin) / (double)accesses;
 }
 
 lb_status_t dram_row_run(const lb_cfg_t *cfg)
@@ -673,7 +647,7 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     size_t *order = NULL;
     size_t *row_order = NULL;
     size_t inner[DRAM_ROW_NODES_PER_ROW] = {0u};
-    const size_t page_size = pal_page_size();
+    size_t page_size = 0u;
     size_t arena_bytes = 0u;
     size_t row_count = 0u;
     size_t node_count = 0u;
@@ -694,8 +668,7 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     }
     accesses = cfg->fast ? DRAM_ROW_FAST_ACCESSES : DRAM_ROW_ACCESSES;
     repeats = cfg->fast ? DRAM_ROW_FAST_REPEATS : DRAM_ROW_REPEATS;
-    if (page_size == 0u) {
-        tty_err("cannot determine the system page size");
+    if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
     if (page_size < (size_t)DRAM_ROW_BYTES) {
@@ -767,22 +740,22 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     dram_row_order_same(order, row_order, inner, row_count);
     dram_row_link_sequence(nodes, order, node_count);
 
-    (void)dram_row_chase(&nodes[order[0]], DRAM_ROW_WARMUP / 4u);
+    (void)lb_bench_chase_hops(&nodes[order[0]].head, DRAM_ROW_WARMUP / 4u);
     for (repeat = 0u; repeat < repeats; repeat++) {
-        same_samples[repeat] = dram_row_sample(&nodes[order[0]], accesses);
+        same_samples[repeat] = lb_bench_chase_sample(&nodes[order[0]].head, accesses);
     }
     lb_bench_cool(cfg);
 
     /* cross-row: one global Sattolo cycle over the same nodes. */
-    status = util_sattolo_indices(order, node_count, UINT64_C(0x3c6ef372fe94f82b));
+    status = lb_bench_link_strided(nodes, node_count, sizeof(*nodes), order,
+                                   UINT64_C(0x3c6ef372fe94f82b));
     if (status != LB_STATUS_OK) {
         goto cleanup;
     }
-    dram_row_link_map(nodes, order, node_count);
 
-    (void)dram_row_chase(&nodes[0], DRAM_ROW_WARMUP / 4u);
+    (void)lb_bench_chase_hops(&nodes[0].head, DRAM_ROW_WARMUP / 4u);
     for (repeat = 0u; repeat < repeats; repeat++) {
-        cross_samples[repeat] = dram_row_sample(&nodes[0], accesses);
+        cross_samples[repeat] = lb_bench_chase_sample(&nodes[0].head, accesses);
     }
     lb_bench_cool(cfg);
 
@@ -802,6 +775,12 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "dram,row,cross-row,%.2f", cross_ns);
     tty_csv_row(cfg, "dram,row,difference,%.2f", delta_ns);
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"row\",\"same_row_ns\":%.2f,"
+                    "\"cross_row_ns\":%.2f,\"difference_ns\":%.2f,\"difference_pct\":%.2f}\n",
+                    tty_json_finite(same_ns), tty_json_finite(cross_ns), tty_json_finite(delta_ns),
+                    tty_json_finite(delta_pct));
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
     status = LB_STATUS_OK;
@@ -815,44 +794,11 @@ cleanup:
 
 /* --------------------------------------------------------------- dram lat */
 
-static PAL_NOINLINE uint64_t dram_lat_chase(const dram_lat_node_t *start, uint64_t accesses)
-{
-    const dram_lat_node_t *p = start;
-    uint64_t done = 0u;
-
-    while ((done + UINT64_C(8)) <= accesses) {
-        LB_UNROLL_8(p = p->next);
-        done += UINT64_C(8);
-    }
-    while (done < accesses) {
-        p = p->next;
-        done++;
-    }
-
-    PAL_BARRIER();
-    g_dram_sink = (uint64_t)(uintptr_t)p;
-    return g_dram_sink;
-}
-
-static double dram_lat_sample(const dram_lat_node_t *start, uint64_t accesses)
-{
-    const uint64_t begin = pal_now_ns();
-    const uint64_t sink = dram_lat_chase(start, accesses);
-    uint64_t end = pal_now_ns();
-
-    g_dram_sink = sink;
-    if (end <= begin || accesses == 0u) {
-        return 0.0;
-    }
-    return (double)(end - begin) / (double)accesses;
-}
-
 static lb_status_t dram_lat_measure(const pal_mem_t *arena, size_t *order, size_t node_count,
                                     uint64_t accesses, uint64_t warmup, size_t repeats,
                                     uint64_t seed, double *samples)
 {
     dram_lat_node_t *nodes = pal_mem_data(arena);
-    size_t i = 0u;
     size_t repeat = 0u;
     size_t cursor = 0u;
     size_t warmup_step = 0u;
@@ -862,12 +808,9 @@ static lb_status_t dram_lat_measure(const pal_mem_t *arena, size_t *order, size_
         return LB_STATUS_INVALID_ARG;
     }
 
-    status = util_sattolo_indices(order, node_count, seed);
+    status = lb_bench_link_strided(nodes, node_count, sizeof(*nodes), order, seed);
     if (status != LB_STATUS_OK) {
         return status;
-    }
-    for (i = 0u; i < node_count; i++) {
-        nodes[i].next = &nodes[order[i]];
     }
 
     /*
@@ -878,10 +821,10 @@ static lb_status_t dram_lat_measure(const pal_mem_t *arena, size_t *order, size_
     if (warmup_step == 0u) {
         warmup_step = 1u;
     }
-    (void)dram_lat_chase(&nodes[cursor], warmup);
+    (void)lb_bench_chase_hops(&nodes[cursor].head, warmup);
     for (repeat = 0u; repeat < repeats; repeat++) {
         cursor = (cursor + warmup_step) % node_count;
-        samples[repeat] = dram_lat_sample(&nodes[cursor], accesses);
+        samples[repeat] = lb_bench_chase_sample(&nodes[cursor].head, accesses);
     }
     return LB_STATUS_OK;
 }
@@ -892,7 +835,7 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     size_t *order = NULL;
     double thp_samples[DRAM_LAT_REPEATS] = {0.0};
     double no_thp_samples[DRAM_LAT_REPEATS] = {0.0};
-    const size_t page_size = pal_page_size();
+    size_t page_size = 0u;
     size_t arena_bytes = 0u;
     size_t node_count = 0u;
     uint64_t accesses = 0u;
@@ -914,8 +857,7 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     accesses = cfg->fast ? DRAM_LAT_FAST_ACCESSES : DRAM_LAT_ACCESSES;
     warmup = cfg->fast ? DRAM_LAT_FAST_WARMUP : DRAM_LAT_WARMUP;
     repeats = cfg->fast ? DRAM_LAT_FAST_REPEATS : DRAM_LAT_REPEATS;
-    if (page_size == 0u) {
-        tty_err("cannot determine the system page size");
+    if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
 
@@ -1014,6 +956,12 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     }
 
     lb_passport_mutable()->ram_ns = thp_ok ? thp_ns : no_thp_ns;
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"lat\",\"thp_supported\":%s,"
+                    "\"thp_ns\":%.2f,\"no_thp_ns\":%.2f,\"walk_delta_ns\":%.2f}\n",
+                    thp_ok ? "true" : "false", tty_json_finite(thp_ns), tty_json_finite(no_thp_ns),
+                    tty_json_finite(delta_ns));
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);

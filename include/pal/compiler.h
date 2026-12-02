@@ -146,6 +146,36 @@ typedef uint8_t pal_unaligned_u8_t;
 #endif
 
 /*
+ * Hardware double-precision square root without libm or math-errno branches.
+ * Returns false on targets without inline hardware fsqrt support.
+ */
+static inline bool pal_fsqrt_supported(void)
+{
+#if defined(__x86_64__) || (defined(__i386__) && defined(__SSE2__)) || defined(__aarch64__) ||     \
+    (defined(__riscv) && defined(__riscv_flen) && (__riscv_flen >= 64))
+    return true;
+#else
+    return false;
+#endif
+}
+
+static inline double pal_fsqrt_f64(double x)
+{
+#if defined(__x86_64__) || (defined(__i386__) && defined(__SSE2__))
+    __asm__ volatile("sqrtsd %0, %0" : "+x"(x));
+    return x;
+#elif defined(__aarch64__)
+    __asm__ volatile("fsqrt %d0, %d0" : "+w"(x));
+    return x;
+#elif defined(__riscv) && defined(__riscv_flen) && (__riscv_flen >= 64)
+    __asm__ volatile("fsqrt.d %0, %0" : "+f"(x));
+    return x;
+#else
+    return x;
+#endif
+}
+
+/*
  * Sequential-consistency atomics. GCC 4.7+ and Clang provide __atomic_*; the
  * __sync_* fallback keeps very old GCC toolchains working.
  */

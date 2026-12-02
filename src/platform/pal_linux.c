@@ -13,6 +13,7 @@
 /* NOLINTEND(bugprone-reserved-identifier, readability-identifier-naming) */
 
 #include <errno.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,10 +23,12 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "pal/compiler.h"
 #include "pal/pal.h"
+#include "pal/pal_numa.h"
 #include "pal/pal_os.h"
 #include "pal_internal.h"
 
@@ -45,6 +48,18 @@
 #endif
 #ifndef MADV_PAGEOUT
 #define MADV_PAGEOUT 21
+#endif
+#ifndef MPOL_DEFAULT
+#define MPOL_DEFAULT 0
+#endif
+#ifndef MPOL_BIND
+#define MPOL_BIND 2
+#endif
+#ifndef MPOL_MF_STRICT
+#define MPOL_MF_STRICT 1u
+#endif
+#ifndef MPOL_MF_MOVE
+#define MPOL_MF_MOVE 2u
 #endif
 
 static bool pal_linux_apply_thp(void *base, size_t size, uint32_t flags)
@@ -226,6 +241,11 @@ bool pal_ilp_scaling_expected(void)
 #endif
 }
 
+/*
+ * Avoid <string.h> strstr() here: recent glibc headers expand it via C11
+ * _Generic for const-preservation, which triggers -Wc11-extensions in
+ * clang-tidy under strict -std=c99.
+ */
 static bool pal_linux_contains(const char *haystack, const char *needle)
 {
     size_t i = 0u;
@@ -637,4 +657,304 @@ cleanup:
         (void)munmap(base, base_size);
     }
     return status;
+}
+
+/* -------------------------------------------------------------- NUMA probes */
+
+#define PAL_NUMA_SCAN_CPUS 1024u
+#define PAL_NUMA_MASK_MAX_NODES 128u
+
+static bool pal_linux_parse_id_list(const char *path, bool *present, size_t limit)
+{
+    FILE *file = fopen(path, "r");
+    char buf[512] = {0};
+
+    if (file == NULL) {
+        return false;
+    }
+    while (fgets(buf, (int)sizeof(buf), file) != NULL) {
+        const char *cursor = buf;
+
+        while (*cursor != '\0') {
+            char *end = NULL;
+            /* NOLINTNEXTLINE(google-runtime-int): strtoul requires unsigned long. */
+            unsigned long start = 0ul;
+            /* NOLINTNEXTLINE(google-runtime-int): strtoul requires unsigned long. */
+            unsigned long finish = 0ul;
+
+            while (*cursor != '\0' && (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' ||
+                                       *cursor == '\r' || *cursor == ',')) {
+                cursor++;
+            }
+            if (*cursor == '\0') {
+                break;
+            }
+            errno = 0;
+            start = strtoul(cursor, &end, 10);
+            if (end == cursor || errno == ERANGE) {
+                break;
+            }
+            finish = start;
+            cursor = end;
+            if (*cursor == '-') {
+                cursor++;
+                errno = 0;
+                finish = strtoul(cursor, &end, 10);
+                if (end == cursor || errno == ERANGE) {
+                    break;
+                }
+                cursor = end;
+            }
+            if (finish < start) {
+                continue;
+            }
+            /* NOLINTNEXTLINE(google-runtime-int): bounds come from strtoul. */
+            for (unsigned long id = start; id <= finish; id++) {
+                if (id < (unsigned long)limit) {
+                    present[(size_t)id] = true;
+                }
+                if (id == ULONG_MAX) {
+                    break;
+                }
+            }
+        }
+    }
+    (void)fclose(file);
+    return true;
+}
+
+#if !defined(__ANDROID__) &&                                                                       \
+    (defined(__NR_mbind) || defined(__NR_set_mempolicy) || defined(__NR_getcpu))
+static lb_status_t pal_linux_numa_errno(int err)
+{
+    if (err == ENOSYS || err == EPERM || err == EACCES || err == EINVAL) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+    return LB_STATUS_ERROR;
+}
+#endif
+
+#if !defined(__ANDROID__) && (defined(__NR_mbind) || defined(__NR_set_mempolicy))
+static bool pal_linux_numa_mask(int32_t node_id,
+                                /* NOLINTNEXTLINE(google-runtime-int): Linux kernel ABI. */
+                                unsigned long *mask, size_t words,
+                                /* NOLINTNEXTLINE(google-runtime-int): Linux kernel ABI. */
+                                unsigned long *maxnode)
+{
+    const size_t bits_per_word = sizeof(mask[0]) * (size_t)CHAR_BIT;
+    const size_t word_index = (size_t)node_id / bits_per_word;
+    const size_t bit_index = (size_t)node_id % bits_per_word;
+
+    if (node_id < 0 || word_index >= words) {
+        return false;
+    }
+    {
+        size_t i = 0u;
+
+        for (i = 0u; i < words; i++) {
+            mask[i] = 0ul;
+        }
+    }
+    mask[word_index] = 1ul << bit_index;
+    /* NOLINTNEXTLINE(google-runtime-int): Linux kernel ABI. */
+    *maxnode = (unsigned long)(words * bits_per_word);
+    return true;
+}
+#endif
+
+lb_status_t pal_numa_topology(pal_numa_topo_t *out)
+{
+    bool node_present[PAL_NUMA_MAX_NODES] = {false};
+    int32_t allowed[PAL_NUMA_SCAN_CPUS] = {0};
+    size_t allowed_count = 0u;
+    size_t node_idx = 0u;
+
+    if (out == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    *out = (pal_numa_topo_t){0};
+
+    if (pal_cpu_list(allowed, (size_t)PAL_NUMA_SCAN_CPUS, &allowed_count) != LB_STATUS_OK ||
+        allowed_count == 0u) {
+        return LB_STATUS_ERROR;
+    }
+
+    if (!pal_linux_parse_id_list("/sys/devices/system/node/online", node_present,
+                                 (size_t)PAL_NUMA_MAX_NODES)) {
+        size_t copy = allowed_count;
+        size_t i = 0u;
+
+        if (copy > (size_t)PAL_NUMA_MAX_CPUS_PER_NODE) {
+            copy = (size_t)PAL_NUMA_MAX_CPUS_PER_NODE;
+        }
+        out->nodes[0].node_id = 0;
+        out->nodes[0].rep_cpu = allowed[0];
+        out->nodes[0].cpu_count = copy;
+        for (i = 0u; i < copy; i++) {
+            out->nodes[0].cpus[i] = allowed[i];
+        }
+        out->node_count = 1u;
+        out->active_nodes = 1u;
+        return LB_STATUS_OK;
+    }
+
+    for (node_idx = 0u; node_idx < (size_t)PAL_NUMA_MAX_NODES; node_idx++) {
+        bool cpu_present[PAL_NUMA_SCAN_CPUS] = {false};
+        char path[128] = {0};
+        pal_numa_node_t *node = NULL;
+
+        if (!node_present[node_idx]) {
+            continue;
+        }
+        node = &out->nodes[out->node_count];
+        node->node_id = (int32_t)node_idx;
+        node->rep_cpu = -1;
+        node->cpu_count = 0u;
+
+        (void)snprintf(path, sizeof(path), "/sys/devices/system/node/node%zu/cpulist", node_idx);
+        if (pal_linux_parse_id_list(path, cpu_present, (size_t)PAL_NUMA_SCAN_CPUS)) {
+            size_t i = 0u;
+
+            for (i = 0u; i < allowed_count; i++) {
+                const int32_t cpu = allowed[i];
+
+                if (cpu >= 0 && (size_t)cpu < (size_t)PAL_NUMA_SCAN_CPUS &&
+                    cpu_present[(size_t)cpu]) {
+                    if (node->cpu_count < (size_t)PAL_NUMA_MAX_CPUS_PER_NODE) {
+                        node->cpus[node->cpu_count] = cpu;
+                        node->cpu_count++;
+                    }
+                }
+            }
+        }
+        if (node->cpu_count > 0u) {
+            node->rep_cpu = node->cpus[0];
+            out->active_nodes++;
+        }
+        out->node_count++;
+    }
+
+    if (out->node_count == 0u) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+    return LB_STATUS_OK;
+}
+
+lb_status_t pal_numa_alloc_on_node(size_t size, int32_t node_id, uint32_t flags, pal_mem_t **out)
+{
+    if (out != NULL) {
+        *out = NULL;
+    }
+    if (out == NULL || size == 0u || node_id < 0) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    if ((uint32_t)node_id >= (uint32_t)PAL_NUMA_MASK_MAX_NODES) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+
+#if defined(__NR_mbind) && !defined(__ANDROID__)
+    {
+        pal_mem_t *mem = NULL;
+        /* NOLINTNEXTLINE(google-runtime-int): Linux kernel ABI. */
+        unsigned long mask[PAL_NUMA_MASK_MAX_NODES / (sizeof(unsigned long) * CHAR_BIT) + 1u];
+        /* NOLINTNEXTLINE(google-runtime-int): Linux kernel ABI. */
+        unsigned long maxnode = 0ul;
+        /* NOLINTNEXTLINE(google-runtime-int): syscall returns long. */
+        long rc = 0l;
+
+        if (!pal_linux_numa_mask(node_id, mask, sizeof(mask) / sizeof(mask[0]), &maxnode)) {
+            return LB_STATUS_UNSUPPORTED;
+        }
+        mem = pal_mem_alloc(size, flags);
+        if (mem == NULL) {
+            return LB_STATUS_NOMEM;
+        }
+        if (mem->mapped_size == 0u) {
+            pal_mem_free(mem);
+            return LB_STATUS_UNSUPPORTED;
+        }
+        rc = syscall(__NR_mbind, mem->base, mem->mapped_size, MPOL_BIND, mask, maxnode,
+                     MPOL_MF_STRICT | MPOL_MF_MOVE);
+        if (rc != 0l && errno == EINVAL) {
+            rc = syscall(__NR_mbind, mem->base, mem->mapped_size, MPOL_BIND, mask, maxnode, 0u);
+        }
+        if (rc != 0l) {
+            const int err = errno;
+
+            pal_mem_free(mem);
+            return pal_linux_numa_errno(err);
+        }
+        *out = mem;
+        return LB_STATUS_OK;
+    }
+#else
+    (void)flags;
+    return LB_STATUS_UNSUPPORTED;
+#endif
+}
+
+lb_status_t pal_numa_set_membind(int32_t node_id)
+{
+    if (node_id < 0) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    if ((uint32_t)node_id >= (uint32_t)PAL_NUMA_MASK_MAX_NODES) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+
+#if defined(__NR_set_mempolicy) && !defined(__ANDROID__)
+    {
+        /* NOLINTNEXTLINE(google-runtime-int): Linux kernel ABI. */
+        unsigned long mask[PAL_NUMA_MASK_MAX_NODES / (sizeof(unsigned long) * CHAR_BIT) + 1u];
+        /* NOLINTNEXTLINE(google-runtime-int): Linux kernel ABI. */
+        unsigned long maxnode = 0ul;
+
+        if (!pal_linux_numa_mask(node_id, mask, sizeof(mask) / sizeof(mask[0]), &maxnode)) {
+            return LB_STATUS_UNSUPPORTED;
+        }
+        if (syscall(__NR_set_mempolicy, MPOL_BIND, mask, maxnode) != 0l) {
+            return pal_linux_numa_errno(errno);
+        }
+        return LB_STATUS_OK;
+    }
+#else
+    return LB_STATUS_UNSUPPORTED;
+#endif
+}
+
+lb_status_t pal_numa_reset_membind(void)
+{
+#if defined(__NR_set_mempolicy) && !defined(__ANDROID__)
+    if (syscall(__NR_set_mempolicy, MPOL_DEFAULT, NULL, 0u) != 0l) {
+        return pal_linux_numa_errno(errno);
+    }
+    return LB_STATUS_OK;
+#else
+    return LB_STATUS_UNSUPPORTED;
+#endif
+}
+
+lb_status_t pal_numa_current_node(int32_t *node_out)
+{
+    if (node_out != NULL) {
+        *node_out = -1;
+    }
+    if (node_out == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+#if defined(__NR_getcpu) && !defined(__ANDROID__)
+    {
+        unsigned int cpu = 0u;
+        unsigned int node = 0u;
+
+        if (syscall(__NR_getcpu, &cpu, &node, NULL) != 0l) {
+            return pal_linux_numa_errno(errno);
+        }
+        *node_out = (int32_t)node;
+        return LB_STATUS_OK;
+    }
+#else
+    return LB_STATUS_UNSUPPORTED;
+#endif
 }

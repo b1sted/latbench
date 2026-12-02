@@ -9,6 +9,7 @@
 #include "cli.h"
 #include "tty.h"
 #include "types.h"
+#include "../test_common.h"
 
 #define TEST_CAPTURE_ERR "test_cli_capture.err"
 #define TEST_MAX_ARGS 32
@@ -19,11 +20,7 @@ static int g_failures = 0;
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stdout, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stdout, &g_checks, &g_failures, condition, name);
 }
 
 static lb_status_t parse_list(const char *const *args, int count, lb_cfg_t *cfg,
@@ -75,6 +72,8 @@ static void test_valid_flags(void)
         "perf",     "--max-mem", "128",       "--batch-ms", "50",    "--cool-ms",
         "10",       "--thp",     "--threads", "4",          "--csv", "--no-color",
     };
+    const char *const numa_args[] = {"latbench", "numa", "bw", "--threads", "4"};
+    const char *const json_args[] = {"latbench", "auto", "--json"};
     const char *const ctx_args[] = {"latbench", "os", "ctx", "--mode", "proc"};
     const char *const help_args[] = {"latbench", "--help", "--no-color"};
     const char *const ver_args[] = {"latbench", "-V"};
@@ -89,6 +88,16 @@ static void test_valid_flags(void)
                "numeric options are parsed");
     check_true(!cfg.no_thp && cfg.thp_set, "--thp overrides default no-thp");
     check_true(cfg.threads == 4u && cfg.csv && cfg.no_color, "--threads, --csv, --no-color parsed");
+
+    check_true(parse_list(numa_args, (int)(sizeof(numa_args) / sizeof(numa_args[0])), &cfg, &res) ==
+                   LB_STATUS_OK,
+               "numa bw --threads succeeds");
+    check_true(cfg.threads == 4u, "numa bw records --threads value");
+
+    check_true(parse_list(json_args, (int)(sizeof(json_args) / sizeof(json_args[0])), &cfg, &res) ==
+                   LB_STATUS_OK,
+               "auto --json succeeds");
+    check_true(cfg.json && !cfg.csv, "--json sets json flag without csv");
 
     check_true(parse_list(ctx_args, (int)(sizeof(ctx_args) / sizeof(ctx_args[0])), &cfg, &res) ==
                    LB_STATUS_OK,
@@ -120,6 +129,8 @@ static void test_invalid_flags(void)
     const char *const bad_missing[] = {"latbench", "--cpu"};
     const char *const bad_threads_zero[] = {"latbench", "dram", "bw", "--threads", "0"};
     const char *const bad_threads_scope[] = {"latbench", "mem", "size", "--threads", "2"};
+    const char *const bad_threads_numa[] = {"latbench", "numa", "dist", "--threads", "2"};
+    const char *const bad_csv_json[] = {"latbench", "auto", "--csv", "--json"};
     const char *const bad_extra_pos[] = {"latbench", "sys", "info", "extra"};
     char dummy_arg[] = "latbench";
     char *dummy_argv[1] = {NULL};
@@ -144,6 +155,10 @@ static void test_invalid_flags(void)
                "--threads 0 is rejected");
     check_true(parse_list(bad_threads_scope, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "--threads outside dram bw is rejected");
+    check_true(parse_list(bad_threads_numa, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--threads on numa dist is rejected");
+    check_true(parse_list(bad_csv_json, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--csv and --json together are rejected");
     check_true(parse_list(bad_extra_pos, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "third positional argument is rejected");
 
@@ -167,9 +182,22 @@ static void test_lookup_and_modes(void)
 {
     const lb_module_t *dram = lb_cli_find_module("dram");
     const lb_subtest_t *bw = lb_cli_find_subtest(dram, "bw");
+    const lb_module_t *mem = lb_cli_find_module("mem");
+    const lb_module_t *sys = lb_cli_find_module("sys");
+    const lb_module_t *core = lb_cli_find_module("core");
+    const lb_module_t *os = lb_cli_find_module("os");
+    const lb_module_t *numa = lb_cli_find_module("numa");
 
     check_true(dram != NULL && bw != NULL && bw->run != NULL,
                "module and subtest lookup finds dram bw");
+    check_true(lb_cli_find_subtest(sys, "freq") != NULL, "sys module exposes freq subtest");
+    check_true(lb_cli_find_subtest(os, "sched") != NULL, "os module exposes sched subtest");
+    check_true(lb_cli_find_subtest(mem, "l1i") != NULL, "mem module exposes l1i subtest");
+    check_true(lb_cli_find_subtest(core, "op") != NULL, "core module exposes op subtest");
+    check_true(lb_cli_find_subtest(core, "rob") != NULL, "core module exposes rob subtest");
+    check_true(numa != NULL && lb_cli_find_subtest(numa, "dist") != NULL &&
+                   lb_cli_find_subtest(numa, "bw") != NULL,
+               "numa module exposes dist and bw subtests");
     check_true(lb_cli_find_module("nonexistent") == NULL, "unknown module returns NULL");
     check_true(lb_cli_find_module(NULL) == NULL, "NULL module returns NULL");
     check_true(lb_cli_find_subtest(dram, "nope") == NULL, "unknown subtest returns NULL");

@@ -8,71 +8,17 @@
 #include "auto.h"
 #include "passport.h"
 #include "types.h"
+#include "../test_common.h"
 
 /* Capture files live in the working directory so the test binary is portable. */
 #define TEST_CAPTURE_CSV "test_auto_capture.csv"
 #define TEST_CAPTURE_TTY "test_auto_capture.out"
+#define TEST_CAPTURE_JSON "test_auto_capture.json"
 #define TEST_CAPTURE_SIZE 16384u
 #define TEST_CSV_COLUMNS 5u
 #define TEST_CSV_HEADER "module,subtest,metric,value,unit\n"
 #define TEST_PASSPORT_PREFIX "auto,passport,"
 #define TEST_PASSPORT_PREFIX_LEN 14u
-
-static bool capture_start(const char *path)
-{
-    return freopen(path, "w", stdout) != NULL;
-}
-
-static size_t capture_read(const char *path, char *out, size_t capacity)
-{
-    FILE *stream = NULL;
-    size_t bytes = 0u;
-
-    if (out == NULL || capacity == 0u) {
-        return 0u;
-    }
-    out[0] = '\0';
-    (void)fflush(stdout);
-
-    stream = fopen(path, "r");
-    if (stream == NULL) {
-        return 0u;
-    }
-    bytes = fread(out, 1u, capacity - 1u, stream);
-    out[bytes] = '\0';
-    (void)fclose(stream);
-    return bytes;
-}
-
-static bool csv_has_fixed_columns(const char *text, size_t columns)
-{
-    const char *line = text;
-
-    if (text == NULL || columns == 0u) {
-        return false;
-    }
-
-    while (*line != '\0') {
-        const char *end = strchr(line, '\n');
-        const size_t length = (end != NULL) ? (size_t)(end - line) : strlen(line);
-        size_t commas = 0u;
-        size_t i = 0u;
-
-        for (i = 0u; i < length; i++) {
-            if (line[i] == ',') {
-                commas++;
-            }
-        }
-        if (length > 0u && commas != (columns - 1u)) {
-            return false;
-        }
-        if (end == NULL) {
-            break;
-        }
-        line = end + 1;
-    }
-    return true;
-}
 
 static bool csv_rows_are_passport(const char *text)
 {
@@ -134,13 +80,13 @@ static int test_auto_csv(void)
     cfg.suppress_drift_warn = true;
     cfg.os_ctx_mode = LB_OS_CTX_BOTH;
 
-    captured = capture_start(TEST_CAPTURE_CSV);
+    captured = test_capture_start(TEST_CAPTURE_CSV);
     status = lb_auto_run(&cfg);
     if (!captured) {
         fprintf(stderr, "FAIL: cannot capture auto CSV stdout\n");
         failures++;
     } else {
-        (void)capture_read(TEST_CAPTURE_CSV, output, sizeof(output));
+        (void)test_capture_read(TEST_CAPTURE_CSV, output, sizeof(output), true);
     }
 
     if (status != LB_STATUS_OK) {
@@ -165,6 +111,14 @@ static int test_auto_csv(void)
         fprintf(stderr, "FAIL: auto did not publish the RAM latency\n");
         failures++;
     }
+    if (!(passport->freq_ghz > 0.0)) {
+        fprintf(stderr, "FAIL: auto did not publish the effective clock frequency\n");
+        failures++;
+    }
+    if (!(passport->l1_load_ns > 0.0)) {
+        fprintf(stderr, "FAIL: auto did not publish L1 load-to-use latency\n");
+        failures++;
+    }
 
     if (captured) {
         if (strstr(output, TEST_CSV_HEADER) != output) {
@@ -175,7 +129,7 @@ static int test_auto_csv(void)
             fprintf(stderr, "FAIL: auto CSV emits more than one header\n");
             failures++;
         }
-        if (!csv_has_fixed_columns(output, TEST_CSV_COLUMNS)) {
+        if (!test_csv_has_columns(output, TEST_CSV_COLUMNS)) {
             fprintf(stderr, "FAIL: auto CSV has a row without five columns\n");
             failures++;
         }
@@ -199,6 +153,26 @@ static int test_auto_csv(void)
             fprintf(stderr, "FAIL: auto CSV contains no passport records\n");
             failures++;
         }
+        if (strstr(output, "auto,passport,freq_ghz,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no effective frequency row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,l1_load_ns,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no l1_load_ns row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,rob_entries,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no rob_entries row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,l1i,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no l1i capacity row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,l1i_ns,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no l1i nanosecond row\n");
+            failures++;
+        }
         if (strstr(output, "auto,passport,l1d_ns,") == NULL) {
             fprintf(stderr, "FAIL: auto CSV has no l1d nanosecond row\n");
             failures++;
@@ -213,6 +187,30 @@ static int test_auto_csv(void)
         }
         if (strstr(output, "auto,passport,ram_ns,") == NULL) {
             fprintf(stderr, "FAIL: auto CSV has no ram nanosecond row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,sched_preemptions,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no sched_preemptions row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,sched_p999,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no sched_p999 row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,sched_max,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no sched_max row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,numa_nodes,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no numa_nodes row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,numa_local_ns,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no numa_local_ns row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,passport,numa_remote_ns,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no numa_remote_ns row\n");
             failures++;
         }
     }
@@ -239,13 +237,13 @@ static int test_auto_tty(void)
     cfg.suppress_drift_warn = true;
     cfg.os_ctx_mode = LB_OS_CTX_BOTH;
 
-    captured = capture_start(TEST_CAPTURE_TTY);
+    captured = test_capture_start(TEST_CAPTURE_TTY);
     status = lb_auto_run(&cfg);
     if (!captured) {
         fprintf(stderr, "FAIL: cannot capture auto TTY stdout\n");
         failures++;
     } else {
-        (void)capture_read(TEST_CAPTURE_TTY, output, sizeof(output));
+        (void)test_capture_read(TEST_CAPTURE_TTY, output, sizeof(output), true);
     }
 
     if (status != LB_STATUS_OK) {
@@ -257,8 +255,17 @@ static int test_auto_tty(void)
             fprintf(stderr, "FAIL: auto TTY output lacks Passport heading\n");
             failures++;
         }
-        if (strstr(output, "Logical CPUs") == NULL || strstr(output, "RAM lat") == NULL) {
+        if (strstr(output, "Logical CPUs") == NULL || strstr(output, "Clock est.") == NULL ||
+            strstr(output, "L1i est.") == NULL || strstr(output, "RAM lat") == NULL) {
             fprintf(stderr, "FAIL: auto TTY output lacks expected Passport fields\n");
+            failures++;
+        }
+        if (strstr(output, "Sched jitter") == NULL) {
+            fprintf(stderr, "FAIL: auto TTY output lacks Sched jitter field\n");
+            failures++;
+        }
+        if (strstr(output, "NUMA local/remote") == NULL) {
+            fprintf(stderr, "FAIL: auto TTY output lacks NUMA local/remote field\n");
             failures++;
         }
         if (strstr(output, "auto: sys info") != NULL) {
@@ -275,9 +282,75 @@ static int test_auto_tty(void)
     return failures;
 }
 
+static int test_auto_json(void)
+{
+    lb_cfg_t cfg = {0};
+    lb_status_t status = LB_STATUS_ERROR;
+    char output[TEST_CAPTURE_SIZE] = {0};
+    size_t len = 0u;
+    int failures = 0;
+    bool captured = false;
+
+    cfg.cpu_id = -1;
+    cfg.batch_ms = 1u;
+    cfg.max_mem_mb = 4u;
+    cfg.no_thp = true;
+    cfg.json = true;
+    cfg.quiet = true;
+    cfg.suppress_drift_warn = true;
+    cfg.os_ctx_mode = LB_OS_CTX_BOTH;
+
+    captured = test_capture_start(TEST_CAPTURE_JSON);
+    status = lb_auto_run(&cfg);
+    if (!captured) {
+        fprintf(stderr, "FAIL: cannot capture auto JSON stdout\n");
+        failures++;
+    } else {
+        len = test_capture_read(TEST_CAPTURE_JSON, output, sizeof(output), true);
+    }
+
+    if (status != LB_STATUS_OK) {
+        fprintf(stderr, "FAIL: lb_auto_run(JSON) returned status %d\n", (int)status);
+        failures++;
+    }
+    if (captured) {
+        if (len < 2u || output[0] != '{' || output[len - 1u] != '\n' || output[len - 2u] != '}') {
+            fprintf(stderr, "FAIL: auto JSON is not a single JSON object\n");
+            failures++;
+        }
+        if (strstr(output, "\"mode\":\"auto\"") == NULL ||
+            strstr(output, "\"passport\":{") == NULL) {
+            fprintf(stderr, "FAIL: auto JSON lacks top-level passport envelope\n");
+            failures++;
+        }
+        if (strstr(output, "\"cpu_os\":{") == NULL || strstr(output, "\"cache_tlb\":{") == NULL ||
+            strstr(output, "\"core_branch\":{") == NULL ||
+            strstr(output, "\"dram_topo\":{") == NULL || strstr(output, "\"os\":{") == NULL) {
+            fprintf(stderr, "FAIL: auto JSON lacks expected passport sections\n");
+            failures++;
+        }
+        if (strstr(output, "\"freq_ghz\":") == NULL || strstr(output, "\"l1i_bytes\":") == NULL ||
+            strstr(output, "\"l1_load_ns\":") == NULL ||
+            strstr(output, "\"rob_entries\":") == NULL ||
+            strstr(output, "\"sched_max_us\":") == NULL ||
+            strstr(output, "\"numa_nodes\":") == NULL) {
+            fprintf(stderr, "FAIL: auto JSON lacks expected v0.3.0 metrics\n");
+            failures++;
+        }
+        if (strstr(output, "auto: sys info") != NULL || strstr(output, "module,subtest,") != NULL ||
+            strstr(output, "test,x,") != NULL || strstr(output, "Passport:") != NULL) {
+            fprintf(stderr, "FAIL: auto JSON leaked prose or CSV onto stdout\n");
+            failures++;
+        }
+    }
+
+    (void)remove(TEST_CAPTURE_JSON);
+    return failures;
+}
+
 int main(void)
 {
-    const int failures = test_auto_csv() + test_auto_tty();
+    const int failures = test_auto_csv() + test_auto_tty() + test_auto_json();
     fprintf(stderr, "test_auto: %s\n", (failures == 0) ? "ok" : "FAILED");
     return (failures == 0) ? 0 : 1;
 }

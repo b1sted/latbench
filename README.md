@@ -41,15 +41,16 @@ Dependency-free latency and microarchitecture benchmarking tool written in stric
 
 ## Features
 
-- **`sys`**: Timer calibration, `pal_now_ns()` call overhead, and thermal throttling behaviour under sustained load.
-- **`mem`**: Cache capacity (L1d, L2, L3) via the Sattolo single-cycle walk, cache-line boundary estimation from stride latency, L1d associativity from set conflicts, and prefetcher behaviour.
+- **`sys`**: Timer calibration, `pal_now_ns()` call overhead, thermal throttling behaviour under sustained load, and empirical effective core frequency (`sys freq`).
+- **`mem`**: Cache capacity (L1d, L2, L3) via the Sattolo single-cycle walk, L1i and µop-cache capacity (`mem l1i`), cache-line boundary estimation from stride latency, L1d associativity from set conflicts, and prefetcher behaviour.
 - **`tlb`**: L1 dTLB and L2 STLB capacity over a hardware-aligned page grid, plus first-touch page-fault cost versus a warm second pass.
-- **`core`**: ILP with independent ALU/FPU chains on the execution ports, MLP through a parallel pointer chase, unaligned read latency, and Store-to-Load Forwarding measured as a clean delta against the aligned `8B @ +0` baseline, including partial and straddling `8B @ +4` overlaps.
-- **`branch`**: Predictor history depth, mispredict penalty, Return-Stack Buffer (RSB) capacity up to 96 frames, and Indirect Branch / BTB capacity up to 4096 targets with a multi-callsite pressure sweep.
+- **`core`**: ILP with independent ALU/FPU chains on the execution ports, MLP through a parallel pointer chase, unaligned read latency, Store-to-Load Forwarding measured against `8B @ +0`, pure operation latency (`core op`: L1 load-to-use, `imul`, `idiv`, `fdiv`, `fsqrt`), and Reorder Buffer capacity (`core rob`).
+- **`branch`**: Predictor history depth, mispredict penalty, Return-Stack Buffer (RSB) capacity (`2..96` frames via piecewise hinge fit), and Indirect Branch / BTB capacity up to 4096 targets with a multi-callsite pressure sweep.
 - **`dram`**: Single- and multi-threaded read, write, and copy bandwidth (`--threads`), DRAM row-buffer locality, and pure DRAM latency comparing a 2 MiB THP arena with a 4 KiB page-walk pass.
 - **`topo`**: L1 atomics (`fetch_add`, `fence_seq`), the false-sharing (coherence line) boundary, and a core-to-core latency matrix (RTT/2) through CAS and flag ping-pong, using `pal_cpu_list()` and best-of-five batches per pair.
-- **`os`**: vDSO versus `sys_write` overhead, thread and process context switches (pipes), scheduler wakeup (`mutex+cond`), TLB shootdown (`mprotect`), `fork()`, `SIGUSR1` delivery, `nanosleep` overshoot, and, on Linux only, swap-in latency via `/proc/swaps` and `MADV_PAGEOUT` (`os swap`, not part of `auto`).
-- **`auto`**: Runs the full cycle of 27 key probes and prints a single `Passport:` card, or a machine-readable `--csv` table. Transparent huge pages are enabled automatically when the kernel supports them and neither `--thp` nor `--no-thp` was given.
+- **`numa`**: Local versus cross-node NUMA memory latency (`numa dist`) and bandwidth (`numa bw`, with `--threads`), implemented directly over Linux syscalls (`mbind`, `set_mempolicy`, `getcpu`) without `libnuma`; skipped gracefully on single-node hosts, restricted containers, and macOS.
+- **`os`**: vDSO versus `sys_write` overhead, thread and process context switches (pipes), scheduler wakeup (`mutex+cond`), TLB shootdown (`mprotect`), `fork()`, `SIGUSR1` delivery, `nanosleep` overshoot, scheduler preemption jitter (`os sched`), and, on Linux only, swap-in latency via `/proc/swaps` and `MADV_PAGEOUT` (`os swap`, not part of `auto`).
+- **`auto`**: Runs the full cycle of 33 key probes and prints a single `Passport:` card, a `--csv` table, or a structured `--json` document. Transparent huge pages are enabled automatically when the kernel supports them and neither `--thp` nor `--no-thp` was given.
 - **Zero bloat**: Clean ISO C99, no external dependencies, and an isolated platform abstraction layer (PAL).
 
 ## Architecture
@@ -85,14 +86,18 @@ Passport:
   Page size            4 KiB (4096 bytes)
   RAM                  27.1 GiB
   Logical CPUs         16
+  Clock est.           4.63 GHz
   Cache/TLB
   L1d est.             ~32 KiB (0.85 ns)
+  L1i est.             not detected
   L1d ways             8
   L2/L3 est.           ~1 MiB (2.97 ns) / ~5 MiB (51.90 ns)
   Coherence line       ~64 B
   L1 dTLB est.         ~256 entries (1 MiB)
   Core/Branch
   ALU/FPU ILP          8 chains (3.5x) / 8 chains (7.2x)
+  L1 load-to-use       0.84 ns
+  ROB est.             ~332 entries
   STLF stall           2.48 ns (8B @ +4)
   RSB est.             ~24 frames
   BTB est.             ~32 targets
@@ -102,6 +107,7 @@ Passport:
   RAM lat              154.93 ns
   Row conflict delta   +69.72 ns (+78.2%)
   Core-to-core min/med/max 21 / 26 / 32 ns
+  NUMA local/remote    skipped (single node)
   OS
   Syscall              285.92 ns/call
   Ctx thread/proc      3.554 / 4.243 us
@@ -109,6 +115,7 @@ Passport:
   Shootdown 1T/MT      1.892 / 4.027 us
   Fork                 363.12 us
   Sleep 1us            p50 54.19 us
+  Sched jitter         p99.9 19.65 / max 23.96 us (162 preempts)
 ```
 
 | Metric | Description |
@@ -117,12 +124,16 @@ Passport:
 | `Page size` | Base virtual-memory page size in bytes, used by the TLB probes. |
 | `RAM` | Total physical memory available to the process. |
 | `Logical CPUs` | Logical processors visible to the OS. |
+| `Clock est.` | Effective core clock frequency from a 1-cycle dependent integer add chain (`sys freq`). |
 | `L1d est.` | First-level data cache capacity estimated with a Sattolo cycle walk, with the measured plateau latency (`l1d_ns`). |
+| `L1i est.` | First-level instruction cache capacity measured without indirect branches (`mem l1i`), when exposed above prefetch bandwidth. |
 | `L1d ways` | L1d associativity inferred from set-conflict strides. |
 | `L2/L3 est.` | Upper-level cache capacities from the same latency-plateau walk, with their plateau latencies (`l2_ns`, `l3_ns`). |
 | `Coherence line` | Cache-line size derived from false-sharing and stride probes. |
 | `L1 dTLB est.` | First-level dTLB entry count and the address range it covers. |
 | `ALU/FPU ILP` | Independent chains that saturate the ALU and FPU ports, with speedup versus one chain. |
+| `L1 load-to-use` | Pure dependent L1 load-to-use latency (`core op`). |
+| `ROB est.` | Reorder buffer capacity estimated from two independent DRAM misses separated by filler instructions (`core rob`). |
 | `STLF stall` | Worst partial-overlap store-forwarding delta (`4B @ +1` or `8B @ +4`) relative to the aligned `8B @ +0` baseline. |
 | `RSB est.` | Return-Stack Buffer depth in call frames (swept up to 96 frames). |
 | `BTB est.` | Indirect-branch target capacity of the branch-target buffer (swept up to 4096 targets). |
@@ -131,16 +142,18 @@ Passport:
 | `RAM lat` | Pure DRAM latency from the THP pass of `dram lat` (`ram_ns`), or the 4 KiB pass when THP is unavailable. |
 | `Row conflict delta` | Extra latency caused by opening a different DRAM row. |
 | `Core-to-core` | Minimum, median, and maximum round-trip/2 latency between cores. |
+| `NUMA local/remote` | Median local vs. cross-node latency across active NUMA nodes (`skipped` on single-node hosts). |
 | `Syscall` | Cost of a minimal `sys_write` call, with vDSO comparison available in `os syscall`. |
 | `Ctx thread/proc` | Thread and process context-switch latency over pipes. |
 | `Wakeup` | Scheduler wakeup latency through `mutex+cond`. |
 | `Shootdown 1T/MT` | TLB shootdown cost for single-threaded and multi-threaded `mprotect`. |
 | `Fork` | End-to-end `fork()` latency. |
 | `Sleep 1us` | Median `nanosleep` overshoot for a 1 microsecond request. |
+| `Sched jitter` | Preemption jitter (`p99.9` and `max` across 100 us windows, plus preemption count) from `os sched`. |
 
 Run `latbench <module> <subtest>` for the full per-probe output, or add
-`--csv` to `auto` to emit a `module,subtest,metric,value,unit` table on
-`stdout`. The passport rows include `l1d_ns`, `l2_ns`, `l3_ns`, and `ram_ns`
+`--csv` or `--json` to `auto` (mutually exclusive) to emit machine-readable
+records on `stdout`. The passport includes `l1d_ns`, `l1i_ns`, `l2_ns`, `l3_ns`, and `ram_ns`
 alongside the capacity, bandwidth, branch, topology, and OS metrics.
 
 ## Supported Platforms
@@ -237,13 +250,13 @@ it locally:
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./latbench_0.2.1_*.deb
+sudo apt install ./latbench_0.3.0_*.deb
 
 # Fedora / RHEL / openSUSE
-sudo dnf install ./latbench-0.2.1.*.rpm
+sudo dnf install ./latbench-0.3.0.*.rpm
 
 # Arch Linux
-sudo pacman -U ./latbench-0.2.1-*.pkg.tar.zst
+sudo pacman -U ./latbench-0.3.0-*.pkg.tar.zst
 ```
 
 </details>
@@ -273,7 +286,7 @@ confused with the native Linux packages, while the installed package name is
 `latbench`:
 
 ```bash
-pkg install ./latbench-termux_0.2.1_*.deb
+pkg install ./latbench-termux_0.3.0_*.deb
 ```
 
 </details>
@@ -358,12 +371,13 @@ The full option list:
 | `--batch-ms <ms>` | Measurement batch duration (default: 20). |
 | `--cool-ms <ms>` | Cool-down between batches (default: 0). |
 | `--no-thp` / `--thp` | Avoid or allow transparent huge pages. The standalone default is `--no-thp`; `auto` enables THP when the kernel reports `always` or `madvise` and neither flag was given explicitly. |
-| `--threads <n>` | Worker threads for `dram bw` (default: auto, one per available CPU; capped at 64 and by the minimum slice size). Only valid for `dram bw`. |
+| `--threads <n>` | Worker threads for `dram bw` and `numa bw` (default: auto, one per available CPU; capped at 64 and by the minimum slice size). |
 | `--no-timing` | Skip the hardware ratio thresholds in `selftest` (for emulators and very noisy hosts). Only valid for `selftest`. |
 | `--write` | Modify words during the memory size walk (dirty write-back). |
 | `--long` | Extend the `sys throttle` duration to 10 seconds. |
 | `--mode <mode>` | Handoff/switch mode: `cas`/`flag` for `topo pingpong`, `thread`/`proc` for `os ctx`. |
 | `--csv` | Emit CSV to `stdout`; diagnostics go to `stderr`. |
+| `--json` | Emit JSON to `stdout`; diagnostics go to `stderr` (mutually exclusive with `--csv`). |
 | `--no-color` | Disable color output. |
 | `-h`, `--help` | Display help and exit. |
 | `-V`, `--version` | Output version information and exit. |
@@ -372,7 +386,7 @@ The full option list:
 
 ```bash
 ./build/bin/latbench -V
-# latbench v0.2.1 (x86_64)
+# latbench v0.3.0 (x86_64)
 ```
 
 `make test` runs the unit tests and then executes `./build/bin/latbench selftest`
@@ -389,6 +403,37 @@ optionally execute `make leaks`, a live `auto` calibration (human-readable and
 CSV), and standalone `mem line`, `dram lat`, `dram bw`, `topo pingpong`, and
 `os swap` probes, then uploads the host environment, passport CSV, and text
 logs as build artifacts.
+
+### Dispatching RISC-V workflows
+
+The `RISC-V 64 Smoke Test` (`riscv64-smoke.yml`) is the fast check: a strict
+build, unit tests, a small CLI contract, and one `auto` run in text, CSV, and
+JSON form. The `RISC-V 64 Full Verification & Benchmarks` workflow
+(`riscv64-full.yml`) runs the complete build/test matrix, ASan/UBSan, every
+probe with text, CSV, and JSON output, the `taskset` edge matrices, and uploads
+the reports. Its `run_clang`, `run_leaks`, and `run_all_probes` boolean inputs
+default to `true`.
+
+GitHub only registers a `workflow_dispatch` workflow from the default branch
+(`main`), so commit the workflow files there before the first dispatch. The
+console can then run the version from any branch with `--ref`:
+
+```bash
+gh workflow run riscv64-smoke.yml --ref v0.3
+gh workflow run riscv64-full.yml --ref v0.3 \
+  -f run_clang=true \
+  -f run_leaks=true \
+  -f run_all_probes=true
+```
+
+Omitting `--ref` runs the `main` version. Inspect the queue and collect the
+artifacts with:
+
+```bash
+gh run list --workflow=riscv64-full.yml --limit 5
+gh run watch <run-id> --exit-status
+gh run download <run-id>
+```
 
 ## License
 

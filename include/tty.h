@@ -5,18 +5,22 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "pal/compiler.h"
 #include "stats.h"
 #include "types.h"
 
 /*
- * Rendering helpers. In CSV mode every informational, warning, progress, and
- * error message is written to stderr, so stdout carries only clean CSV records.
- * Without CSV mode, headers, key-value lines, and progress go to stdout while
- * warnings and errors stay on stderr.
+ * Rendering helpers. In CSV and JSON modes every informational, warning,
+ * progress, and error message is written to stderr, so stdout carries only
+ * clean CSV or JSON records. Otherwise headers, key-value lines, and progress
+ * go to stdout while warnings and errors stay on stderr.
  */
 void tty_header(const lb_cfg_t *cfg, const char *fmt, ...) PAL_PRINTF_FORMAT(2, 3);
+
+/* Redirect warnings and errors to stream (NULL restores stderr). */
+void tty_set_err_stream(FILE *stream);
 
 /* Disable all ANSI styling, including [WARN] and [ERROR] status prefixes. */
 void tty_set_no_color(bool no_color);
@@ -40,6 +44,18 @@ void tty_kv(const lb_cfg_t *cfg, const char *key, const char *fmt, ...) PAL_PRIN
  * only CSV schema that belongs on stdout for an "auto --csv" run.
  */
 void tty_csv_row(const lb_cfg_t *cfg, const char *fmt, ...) PAL_PRINTF_FORMAT(2, 3);
+
+/*
+ * Emit formatted JSON fragments to stdout. Output is produced only when
+ * cfg->json is true and cfg->auto_mode is false.
+ */
+void tty_json_printf(const lb_cfg_t *cfg, const char *fmt, ...) PAL_PRINTF_FORMAT(2, 3);
+
+/* Emit a JSON-escaped quoted string to stdout under the same gate. */
+void tty_json_string(const lb_cfg_t *cfg, const char *text);
+
+/* Return value when finite, or 0.0 for NaN / infinity so JSON stays valid. */
+double tty_json_finite(double value);
 
 /*
  * Forget the one-shot CSV headers emitted by tty_plot_series() and
@@ -113,6 +129,15 @@ lb_status_t tty_print_matrix(const lb_cfg_t *cfg, const char *title, const uint6
  * or a negative entry in cpu_ids.
  */
 lb_status_t tty_print_matrix_cpus(const lb_cfg_t *cfg, const char *title, const int32_t *cpu_ids,
+                                  const uint64_t *latency_ns, size_t count);
+
+/*
+ * Render an N x N matrix using caller-supplied row/column headings (such as
+ * NUMA node IDs) while displaying and emitting diagonal (local) entries
+ * alongside off-diagonal (remote) entries. Heatmap thresholds scale from the
+ * smallest nonzero cell in the matrix.
+ */
+lb_status_t tty_print_matrix_full(const lb_cfg_t *cfg, const char *title, const int32_t *ids,
                                   const uint64_t *latency_ns, size_t count);
 
 /* Render a byte count as a binary unit, for example "27.08 GiB". */

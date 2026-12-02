@@ -14,7 +14,9 @@
 
 #include "pal/compiler.h"
 #include "pal/pal.h"
+#include "pal/pal_numa.h"
 #include "pal/pal_os.h"
+#include "../test_common.h"
 
 #define PAL_TEST_THREAD_VALUE 0x5a5a5a5au
 
@@ -41,11 +43,7 @@ PAL_NO_VECTORIZE PAL_NOINLINE static uint32_t pal_test_scalar_sum(const uint32_t
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stderr, &g_checks, &g_failures, condition, name);
 }
 
 static void test_now_ns(void)
@@ -521,6 +519,62 @@ static void test_os_swap(void)
     }
 }
 
+static void test_numa(void)
+{
+    pal_numa_topo_t topo = {0};
+    pal_mem_t *mem = NULL;
+    int32_t current_node = -1;
+    lb_status_t status = LB_STATUS_ERROR;
+
+    check_true(pal_numa_topology(NULL) == LB_STATUS_INVALID_ARG,
+               "pal_numa_topology rejects NULL output");
+    status = pal_numa_topology(&topo);
+    check_true(status == LB_STATUS_OK || status == LB_STATUS_UNSUPPORTED,
+               "pal_numa_topology succeeds or reports unsupported");
+    if (status == LB_STATUS_OK) {
+        check_true(topo.node_count >= 1u, "pal_numa_topology reports at least 1 node");
+        check_true(topo.active_nodes >= 1u, "pal_numa_topology reports at least 1 active node");
+        check_true(topo.nodes[0].cpu_count >= 1u, "node 0 exposes at least 1 CPU");
+    }
+
+    check_true(pal_numa_alloc_on_node(0u, 0, PAL_MEM_NO_THP, &mem) == LB_STATUS_INVALID_ARG,
+               "pal_numa_alloc_on_node rejects zero size");
+    check_true(pal_numa_alloc_on_node(4096u, -1, PAL_MEM_NO_THP, &mem) == LB_STATUS_INVALID_ARG,
+               "pal_numa_alloc_on_node rejects negative node id");
+    check_true(pal_numa_alloc_on_node(4096u, 0, PAL_MEM_NO_THP, NULL) == LB_STATUS_INVALID_ARG,
+               "pal_numa_alloc_on_node rejects NULL output");
+
+    status = pal_numa_alloc_on_node(8192u, 0, PAL_MEM_NO_THP, &mem);
+    check_true(status == LB_STATUS_OK || status == LB_STATUS_UNSUPPORTED,
+               "pal_numa_alloc_on_node(node=0) succeeds or reports unsupported");
+    if (status == LB_STATUS_OK && mem != NULL) {
+        unsigned char *bytes = pal_mem_data(mem);
+
+        check_true(bytes != NULL && pal_mem_size(mem) == 8192u,
+                   "NUMA-bound arena exposes requested size");
+        if (bytes != NULL) {
+            bytes[0] = (unsigned char)0x5au;
+            bytes[8191] = (unsigned char)0xa5u;
+        }
+        pal_mem_free(mem);
+    }
+
+    check_true(pal_numa_set_membind(-1) == LB_STATUS_INVALID_ARG,
+               "pal_numa_set_membind rejects negative node id");
+    status = pal_numa_set_membind(0);
+    check_true(status == LB_STATUS_OK || status == LB_STATUS_UNSUPPORTED,
+               "pal_numa_set_membind(0) succeeds or reports unsupported");
+    status = pal_numa_reset_membind();
+    check_true(status == LB_STATUS_OK || status == LB_STATUS_UNSUPPORTED,
+               "pal_numa_reset_membind succeeds or reports unsupported");
+
+    check_true(pal_numa_current_node(NULL) == LB_STATUS_INVALID_ARG,
+               "pal_numa_current_node rejects NULL output");
+    status = pal_numa_current_node(&current_node);
+    check_true(status == LB_STATUS_OK || status == LB_STATUS_UNSUPPORTED,
+               "pal_numa_current_node succeeds or reports unsupported");
+}
+
 static void test_compiler_primitives(void)
 {
     const uint32_t values[4] = {1u, 2u, 3u, 4u};
@@ -541,6 +595,9 @@ static void test_compiler_primitives(void)
     check_true(sum == 10u, "scalar sum helper stays correct");
     check_true(aligned_ptr == aligned && aligned_ptr[1] == UINT64_C(0x99aabbccddeeff00),
                "PAL_ASSUME_ALIGNED preserves pointer and values");
+    if (pal_fsqrt_supported()) {
+        check_true(pal_fsqrt_f64(4.0) == 2.0, "pal_fsqrt_f64 computes square root");
+    }
 }
 
 int main(void)
@@ -573,6 +630,7 @@ int main(void)
     test_os_sig_blocked();
     test_os_sleep();
     test_os_swap();
+    test_numa();
     test_compiler_primitives();
 
     printf("test_pal: %d checks, %d failures\n", g_checks, g_failures);

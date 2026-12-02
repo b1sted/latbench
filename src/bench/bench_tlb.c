@@ -22,11 +22,12 @@
 /*
  * Rotate the node offset inside every page by this many bytes. Two purposes:
  *  - every page holds exactly one node, so a chase of N nodes spans N pages;
- *  - consecutive pages change the L1d set index even when the cache line is
- *    128 bytes wide (Apple Silicon), avoiding data-cache set conflicts instead
- *    of measuring the TLB.
+ *  - consecutive pages change the L1d set index while avoiding set-index
+ *    aliasing on both 64 B VIPT caches (4 KiB pages) and 128 B Apple Silicon
+ *    caches (16 KiB pages).
  */
-#define TLB_NODE_OFFSET_STEP 128u
+#define TLB_NODE_OFFSET_STEP_4K 64u
+#define TLB_NODE_OFFSET_STEP_16K 128u
 
 /* tlb size: hardware-aligned page-count sweep from four pages to the ceiling. */
 #define TLB_SIZE_START_PAGES 4u
@@ -44,10 +45,6 @@ static const size_t TLB_SIZE_GRID_PAGES[] = {
     96u, 128u, 192u, 256u, 384u, 512u, 768u, 1024u, 1536u, 2048u, 3072u, 4096u, 8192u, 16384u,
 };
 
-/* Pointer hops between clock reads in the timed chase loops. */
-#define TLB_CHASE_CHUNK 64u
-#define TLB_CHASE_UNROLL 8u
-
 /* Upper bounds for the two arenas, also clipped by pal_safe_max_mem_bytes(). */
 #define TLB_SIZE_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define TLB_FAULT_MAX_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
@@ -60,48 +57,26 @@ static const size_t TLB_SIZE_GRID_PAGES[] = {
 #define TLB_FAST_BATCH_MS 5u
 #define TLB_FAST_SAMPLES 3u
 
-typedef struct tlb_node_t {
-    struct tlb_node_t *next;
-} tlb_node_t;
-
 static const char *const TLB_SIZE_LEVELS[] = {"L1 dTLB", "L2 TLB"};
 
 /*
- * Volatile result sink. Every timed loop publishes its final pointer here so
- * the optimizer cannot discard the dependent loads.
- */
-static volatile uint64_t g_tlb_sink = 0u;
-
-static uint32_t tlb_batch_ms(const lb_cfg_t *cfg)
-{
-    uint32_t batch = 0u;
-
-    if (cfg == NULL) {
-        return 0u;
-    }
-    batch = cfg->batch_ms;
-    if (!cfg->fast) {
-        return batch;
-    }
-    if (batch == 0u || batch > TLB_FAST_BATCH_MS) {
-        batch = TLB_FAST_BATCH_MS;
-    }
-    return batch;
-}
-
-/*
  * Address of node index: page index bytes apart, with a rotating offset inside
- * the page. The offset advances by TLB_NODE_OFFSET_STEP per page and wraps, so
- * adjacent nodes stay in different pages and in different L1d sets.
+ * the page. Adding (index / slots) decouples page-color bits [13:12] from the
+ * intra-page offset on 64 KiB 4-way VIPT L1d caches (4 KiB pages).
  */
 static uint8_t *tlb_node_addr(uint8_t *base, size_t index, size_t page_size)
 {
+    const size_t step =
+        (page_size >= 16384u) ? (size_t)TLB_NODE_OFFSET_STEP_16K : (size_t)TLB_NODE_OFFSET_STEP_4K;
     size_t offset = 0u;
 
-    if (page_size > TLB_NODE_OFFSET_STEP) {
-        offset = (index * TLB_NODE_OFFSET_STEP) % page_size;
+    if (page_size > step) {
+        const size_t slots = page_size / step;
+        const size_t slot = (index + (index / slots)) % slots;
+
+        offset = slot * step;
     }
-    if (offset + sizeof(tlb_node_t) > page_size) {
+    if (offset + sizeof(lb_chase_node_t) > page_size) {
         offset = 0u;
     }
     return base + (index * page_size) + offset;
@@ -123,55 +98,13 @@ static lb_status_t tlb_build_chain(uint8_t *base, size_t count, size_t page_size
     }
 
     for (i = 0u; i < count; i++) {
-        tlb_node_t *const node = (tlb_node_t *)(void *)tlb_node_addr(base, i, page_size);
-        tlb_node_t *const next = (tlb_node_t *)(void *)tlb_node_addr(base, indices[i], page_size);
+        lb_chase_node_t *const node = (lb_chase_node_t *)(void *)tlb_node_addr(base, i, page_size);
+        lb_chase_node_t *const next =
+            (lb_chase_node_t *)(void *)tlb_node_addr(base, indices[i], page_size);
 
         node->next = next;
     }
     return LB_STATUS_OK;
-}
-
-static PAL_NOINLINE void tlb_chase_until(const tlb_node_t *start, uint64_t deadline,
-                                         uint64_t *hops_out)
-{
-    const tlb_node_t *p = start;
-    uint64_t total = 0u;
-
-    for (;;) {
-        size_t chunk = 0u;
-
-        for (chunk = 0u; chunk < TLB_CHASE_CHUNK; chunk++) {
-            LB_UNROLL_8(p = p->next);
-        }
-        total += (uint64_t)TLB_CHASE_CHUNK * (uint64_t)TLB_CHASE_UNROLL;
-        if (pal_now_ns() >= deadline) {
-            break;
-        }
-    }
-
-    PAL_BARRIER();
-    g_tlb_sink = (uint64_t)(uintptr_t)p;
-    *hops_out = total;
-}
-
-static double tlb_size_sample(const tlb_node_t *start, uint32_t batch_ms)
-{
-    const uint64_t begin = pal_now_ns();
-    const uint64_t batch_ns = (uint64_t)batch_ms * UINT64_C(1000000);
-    const uint64_t deadline = begin + batch_ns;
-    uint64_t hops = 0u;
-    uint64_t end = 0u;
-
-    tlb_chase_until(start, deadline, &hops);
-
-    end = pal_now_ns();
-    if (hops == 0u) {
-        return 0.0;
-    }
-    if (end <= begin) {
-        end = begin + 1u;
-    }
-    return (double)(end - begin) / (double)hops;
 }
 
 lb_status_t tlb_size_run(const lb_cfg_t *cfg)
@@ -184,7 +117,7 @@ lb_status_t tlb_size_run(const lb_cfg_t *cfg)
     double samples[TLB_SIZE_SAMPLES] = {0.0};
     size_t sample_count = 0u;
     uint32_t batch_ms = 0u;
-    const size_t page_size = pal_page_size();
+    size_t page_size = 0u;
     size_t arena_bytes = 0u;
     size_t max_pages = 0u;
     size_t count = 0u;
@@ -198,9 +131,8 @@ lb_status_t tlb_size_run(const lb_cfg_t *cfg)
     }
 
     sample_count = cfg->fast ? TLB_FAST_SAMPLES : TLB_SIZE_SAMPLES;
-    batch_ms = tlb_batch_ms(cfg);
-    if (page_size == 0u) {
-        tty_err("cannot determine the system page size");
+    batch_ms = lb_bench_batch_ms(cfg, TLB_FAST_BATCH_MS);
+    if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
 
@@ -218,7 +150,7 @@ lb_status_t tlb_size_run(const lb_cfg_t *cfg)
     }
     arena_bytes = max_pages * page_size;
 
-    arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
+    arena = pal_mem_alloc(arena_bytes, PAL_MEM_NO_THP);
     if (arena == NULL) {
         tty_err("cannot allocate a %zu-byte tlb size arena", arena_bytes);
         goto cleanup;
@@ -271,7 +203,8 @@ lb_status_t tlb_size_run(const lb_cfg_t *cfg)
         }
 
         for (sample = 0u; sample < sample_count; sample++) {
-            samples[sample] = tlb_size_sample((const tlb_node_t *)(const void *)base, batch_ms);
+            samples[sample] =
+                lb_bench_chase_timed_batch((const lb_chase_node_t *)(const void *)base, batch_ms);
         }
         lb_bench_cool(cfg);
 
@@ -325,13 +258,15 @@ cleanup:
 static PAL_NOINLINE void tlb_fault_touch(volatile uint8_t *base, size_t page_size, size_t pages,
                                          uint8_t value)
 {
+    const size_t step =
+        (page_size >= 16384u) ? (size_t)TLB_NODE_OFFSET_STEP_16K : (size_t)TLB_NODE_OFFSET_STEP_4K;
     size_t i = 0u;
 
     for (i = 0u; i < pages; i++) {
         size_t offset = 0u;
 
-        if (page_size > TLB_NODE_OFFSET_STEP) {
-            offset = (i * TLB_NODE_OFFSET_STEP) % page_size;
+        if (page_size > step) {
+            offset = (i * step) % page_size;
         }
         base[(i * page_size) + offset] = (uint8_t)(value + (uint8_t)(i & 0xffu));
     }
@@ -351,7 +286,7 @@ lb_status_t tlb_fault_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
     volatile uint8_t *base = NULL;
-    const size_t page_size = pal_page_size();
+    size_t page_size = 0u;
     size_t arena_bytes = 0u;
     size_t pages = 0u;
     uint64_t first_begin = 0u;
@@ -370,8 +305,7 @@ lb_status_t tlb_fault_run(const lb_cfg_t *cfg)
     if (cfg == NULL) {
         return LB_STATUS_INVALID_ARG;
     }
-    if (page_size == 0u) {
-        tty_err("cannot determine the system page size");
+    if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
 
@@ -442,6 +376,12 @@ lb_status_t tlb_fault_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "tlb,fault,first_touch,%.2f,ns/page", first_per_page);
     tty_csv_row(cfg, "tlb,fault,second_pass,%.2f,ns/page", second_per_page);
     tty_csv_row(cfg, "tlb,fault,first_over_second,%.2f,x", ratio);
+    tty_json_printf(cfg,
+                    "{\"module\":\"tlb\",\"subtest\":\"fault\",\"pages\":%zu,"
+                    "\"first_touch_ns_per_page\":%.2f,\"second_pass_ns_per_page\":%.2f,"
+                    "\"first_over_second\":%.2f}\n",
+                    pages, tty_json_finite(first_per_page), tty_json_finite(second_per_page),
+                    tty_json_finite(ratio));
     status = LB_STATUS_OK;
 
 cleanup:

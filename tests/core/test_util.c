@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "util.h"
+#include "../test_common.h"
 
 #define TEST_MAX_COUNT 1024u
 
@@ -16,11 +17,7 @@ static int g_failures = 0;
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stderr, &g_checks, &g_failures, condition, name);
 }
 
 static void test_safe_free(void)

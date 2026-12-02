@@ -628,7 +628,73 @@ static bool stats_find_gradual(const double *values, size_t begin, size_t end, d
 
     if (found) {
         *boundary_out = best;
+        return true;
     }
+
+    /*
+     * Tight plateau check (<= 1.15 spread) used only by the gapped gradual pass
+     * so two separate small steps (e.g. uop-cache + L1i) cannot be bridged.
+     */
+#define STATS_GRADUAL_PLAT_SPREAD 1.15
+    /*
+     * Second pass for dense grids where a small L2 (e.g. 512 KiB) transitions
+     * monotonically across 6..8 points so adjacent 3-point windows fall under
+     * 1.30x: compare two tight 3-point plateaus separated by a rising 3-point ramp.
+     */
+    if ((end - begin) >= ((size_t)STATS_STEP_WINDOW * 3u)) {
+        for (i = begin + STATS_STEP_WINDOW; (i + ((size_t)STATS_STEP_WINDOW * 2u)) <= end; i++) {
+            const double lower = stats_window_median(values, i - STATS_STEP_WINDOW, i);
+            const double upper = stats_window_median(values, i + STATS_STEP_WINDOW,
+                                                     i + ((size_t)STATS_STEP_WINDOW * 2u));
+            const double min_step = (upper - lower) * 0.15;
+            double low_min = values[i - STATS_STEP_WINDOW];
+            double low_max = low_min;
+            double high_min = values[i + STATS_STEP_WINDOW];
+            double high_max = high_min;
+            double ratio = 0.0;
+            size_t j = 0u;
+
+            if (!stats_jump_significant(lower, upper, min_jump)) {
+                continue;
+            }
+            if ((values[i + 1u] - values[i]) < min_step ||
+                (values[i + 2u] - values[i + 1u]) < min_step) {
+                continue;
+            }
+            for (j = 1u; j < (size_t)STATS_STEP_WINDOW; j++) {
+                const double lv = values[i - STATS_STEP_WINDOW + j];
+                const double hv = values[i + STATS_STEP_WINDOW + j];
+                if (lv < low_min) {
+                    low_min = lv;
+                }
+                if (lv > low_max) {
+                    low_max = lv;
+                }
+                if (hv < high_min) {
+                    high_min = hv;
+                }
+                if (hv > high_max) {
+                    high_max = hv;
+                }
+            }
+            if (!(low_min > 0.0) || !(high_min > 0.0) ||
+                (low_max / low_min) > STATS_GRADUAL_PLAT_SPREAD ||
+                (high_max / high_min) > STATS_GRADUAL_PLAT_SPREAD) {
+                continue;
+            }
+            ratio = upper / lower;
+            if (!found || ratio > best_ratio) {
+                best_ratio = ratio;
+                best = i + 1u;
+                found = true;
+            }
+        }
+        if (found) {
+            *boundary_out = best;
+            return true;
+        }
+    }
+#undef STATS_GRADUAL_PLAT_SPREAD
     return found;
 }
 
@@ -732,9 +798,15 @@ lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t
                 continue;
             }
             if (sharp_count > 0u && i == (sharp[sharp_count - 1u] + 1u)) {
-                if ((smoothed[i] / smoothed[i - 1u]) >
-                    (smoothed[sharp[sharp_count - 1u]] / smoothed[sharp[sharp_count - 1u] - 1u])) {
+                const double prev_r =
+                    smoothed[sharp[sharp_count - 1u]] / smoothed[sharp[sharp_count - 1u] - 1u];
+                const double cur_r = smoothed[i] / smoothed[i - 1u];
+
+                if (cur_r > prev_r) {
                     sharp[sharp_count - 1u] = i;
+                    if (prev_r < 1.55 && cur_r >= (prev_r * 2.0)) {
+                        sharp_fit[sharp_count - 1u] = i;
+                    }
                 }
                 continue;
             }

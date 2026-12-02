@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "stats.h"
+#include "../test_common.h"
 
 #define TEST_STEP_TOLERANCE 1e-9
 
@@ -15,11 +16,7 @@ static int g_failures = 0;
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stderr, &g_checks, &g_failures, condition, name);
 }
 
 static bool approx(double actual, double expected)
@@ -234,6 +231,39 @@ static void test_detect_two_level_dense_grid(void)
     if (steps.count >= 2u) {
         check_true(steps.items[1].x == 131072u, "dense two-level L2 capacity is exactly 128 KiB");
     }
+}
+
+static void test_detect_ecore_edge_and_gradual_l2(void)
+{
+    enum { POINT_COUNT = 24 };
+    const size_t kib[POINT_COUNT] = {
+        16u,  20u,  24u,  28u,  32u,  36u,  40u,  48u,  64u,  80u,  96u,   128u,
+        160u, 192u, 224u, 256u, 320u, 384u, 512u, 640u, 768u, 896u, 1024u, 1536u,
+    };
+    const double ecore_l1d[POINT_COUNT] = {
+        0.77, 0.77, 0.77, 0.81, 1.17, 4.85, 5.04, 5.04, 5.04, 5.04, 5.04, 5.04,
+        5.04, 5.04, 5.04, 5.04, 5.04, 5.04, 5.04, 5.04, 5.04, 5.04, 5.04, 5.04,
+    };
+    const double a715_gradual_l2[POINT_COUNT] = {
+        1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 1.6, 4.4, 4.4, 4.4,
+        4.4, 4.5, 4.7, 4.9, 5.2, 5.5, 6.1, 6.4, 6.6, 6.9, 7.1, 7.1,
+    };
+    size_t x[POINT_COUNT] = {0u};
+    stats_steps_t steps = {0};
+    size_t i = 0u;
+
+    for (i = 0u; i < POINT_COUNT; i++) {
+        x[i] = kib[i] * 1024u;
+    }
+
+    check_true(stats_detect_steps(x, ecore_l1d, POINT_COUNT, &steps) == LB_STATUS_OK &&
+                   steps.count == 1u && steps.items[0].x == 32768u,
+               "E-core slight edge rise at 32 KiB does not pull L1d down to 28 KiB");
+
+    check_true(stats_detect_steps(x, a715_gradual_l2, POINT_COUNT, &steps) == LB_STATUS_OK &&
+                   steps.count == 2u && steps.items[0].x == 65536u && steps.items[1].x >= 196608u &&
+                   steps.items[1].x <= 524288u,
+               "dense gradual 512 KiB L2 rise is detected separately from L1d");
 }
 
 static void test_detect_dense_close_levels(void)
@@ -621,6 +651,7 @@ int main(void)
     test_detect_tlb_edge();
     test_detect_flat_with_ram();
     test_detect_two_level_dense_grid();
+    test_detect_ecore_edge_and_gradual_l2();
     test_detect_dense_close_levels();
     test_detect_tlb_close_levels();
     test_detect_two_point_edge();

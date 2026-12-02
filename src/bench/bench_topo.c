@@ -202,6 +202,11 @@ lb_status_t topo_atomic_run(const lb_cfg_t *cfg)
     tty_csv_row(cfg, "topo,atomic,fetch_add_u64,%.2f", fetch_ns);
     tty_csv_row(cfg, "topo,atomic,fence_seq,%.2f", fence_ns);
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"topo\",\"subtest\":\"atomic\",\"fetch_add_u64_ns\":%.2f,"
+                    "\"fence_seq_ns\":%.2f}\n",
+                    tty_json_finite(fetch_ns), tty_json_finite(fence_ns));
+
     if (!(fetch_ns > 0.0) || !(fence_ns > 0.0)) {
         tty_warn("topo atomic could not time one of the probes");
     }
@@ -250,12 +255,14 @@ static void topo_fs_worker(void *arg)
     ctx->elapsed_ns = (end > start) ? (end - start) : 1u;
 }
 
-static void topo_pick_pair(const lb_cfg_t *cfg, uint32_t *cpu_a, uint32_t *cpu_b)
+static void topo_pick_pair(const lb_cfg_t *cfg, const int32_t *cpus, size_t avail, uint32_t *cpu_a,
+                           uint32_t *cpu_b, size_t *idx_a_out)
 {
-    int32_t cpus[TOPO_PP_MAX_CPUS] = {0};
-    size_t avail = 0u;
     size_t index = 0u;
 
+    if (idx_a_out != NULL) {
+        *idx_a_out = 0u;
+    }
     if (cpu_a == NULL || cpu_b == NULL) {
         return;
     }
@@ -263,7 +270,7 @@ static void topo_pick_pair(const lb_cfg_t *cfg, uint32_t *cpu_a, uint32_t *cpu_b
     *cpu_a = 0u;
     *cpu_b = 1u;
 
-    if (pal_cpu_list(cpus, (size_t)TOPO_PP_MAX_CPUS, &avail) != LB_STATUS_OK || avail < 2u) {
+    if (cpus == NULL || avail < 2u) {
         return;
     }
 
@@ -288,6 +295,9 @@ static void topo_pick_pair(const lb_cfg_t *cfg, uint32_t *cpu_a, uint32_t *cpu_b
 
     if (cpus[index] >= 0) {
         *cpu_a = (uint32_t)cpus[index];
+    }
+    if (idx_a_out != NULL) {
+        *idx_a_out = index;
     }
     index = (index + 1u) % avail;
     if (cpus[index] >= 0) {
@@ -565,11 +575,13 @@ static lb_status_t topo_fs_measure_pair(uint8_t *base, uint32_t cpu_a, uint32_t 
 
 lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
 {
-    const uint32_t cpu_count = pal_cpu_count();
+    int32_t cpus[TOPO_PP_MAX_CPUS] = {0};
+    size_t avail = 0u;
     pal_mem_t *arena = NULL;
     uint8_t *base = NULL;
     uint32_t cpu_a = 0u;
     uint32_t cpu_b = 1u;
+    size_t idx_a = 0u;
     uint32_t batch_ms = 0u;
     bool pin = false;
     bool pin_ok = true;
@@ -582,15 +594,21 @@ lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
     if (cfg == NULL) {
         return LB_STATUS_INVALID_ARG;
     }
-    if (cpu_count < 2u) {
-        tty_header(cfg, "topo falseshare: skipped (need at least 2 CPUs, found %" PRIu32 ")",
-                   cpu_count);
+    pin = pal_pin_supported();
+    if (pal_cpu_list(cpus, (size_t)TOPO_PP_MAX_CPUS, &avail) != LB_STATUS_OK) {
+        avail = (size_t)pal_cpu_count();
+    }
+    if (avail < 2u) {
+        tty_header(cfg, "topo falseshare: skipped (need at least 2 available CPUs, found %zu)",
+                   avail);
+        tty_csv_row(cfg, "topo,falseshare,status,skipped");
+        tty_json_printf(
+            cfg, "{\"module\":\"topo\",\"subtest\":\"falseshare\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
     }
 
-    pin = pal_pin_supported();
     if (pin) {
-        topo_pick_pair(cfg, &cpu_a, &cpu_b);
+        topo_pick_pair(cfg, cpus, avail, &cpu_a, &cpu_b, &idx_a);
     }
     batch_ms = (cfg->batch_ms > 0u) ? cfg->batch_ms : TOPO_FS_DEFAULT_BATCH_MS;
     if (batch_ms < TOPO_FS_MIN_BATCH_MS) {
@@ -628,30 +646,30 @@ lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
     /*
      * On Intel Hyper-Threading the first two CPUs often share one physical
      * core, so their counters never contend. If that pair found no line, retry
-     * once on CPUs 0 and 2 before giving up.
+     * once with a non-adjacent CPU before giving up.
      */
-    if (cfg->cpu_id < 0 && pin && line_bytes == 0u) {
-        int32_t cpus[TOPO_PP_MAX_CPUS] = {0};
-        size_t avail = 0u;
+    if (pin && line_bytes == 0u && avail >= 3u) {
+        const size_t alt_idx = (idx_a + 2u) % avail;
 
-        if (pal_cpu_list(cpus, (size_t)TOPO_PP_MAX_CPUS, &avail) == LB_STATUS_OK && avail >= 3u &&
-            cpus[2] != (int32_t)cpu_a && cpus[2] != (int32_t)cpu_b) {
-            double alt_samples[TOPO_FS_OFFSET_COUNT] = {0.0};
-            bool alt_pin_ok = true;
-            lb_status_t alt_status =
-                topo_fs_measure_pair(base, (uint32_t)cpus[0], (uint32_t)cpus[2], batch_ms, pin,
-                                     &alt_pin_ok, alt_samples);
+        if (cpus[alt_idx] >= 0) {
+            const uint32_t alt_b = (uint32_t)cpus[alt_idx];
+            if (alt_b != cpu_a && alt_b != cpu_b) {
+                double alt_samples[TOPO_FS_OFFSET_COUNT] = {0.0};
+                bool alt_pin_ok = true;
+                lb_status_t alt_status = topo_fs_measure_pair(base, cpu_a, alt_b, batch_ms, pin,
+                                                              &alt_pin_ok, alt_samples);
 
-            if (alt_status == LB_STATUS_OK) {
-                const uint32_t alt_line =
-                    topo_fs_estimate_line(alt_samples, (size_t)TOPO_FS_OFFSET_COUNT);
+                if (alt_status == LB_STATUS_OK) {
+                    const uint32_t alt_line =
+                        topo_fs_estimate_line(alt_samples, (size_t)TOPO_FS_OFFSET_COUNT);
 
-                if (alt_line != 0u || !topo_fs_has_drop(samples, (size_t)TOPO_FS_OFFSET_COUNT)) {
-                    cpu_a = (uint32_t)cpus[0];
-                    cpu_b = (uint32_t)cpus[2];
-                    pin_ok = alt_pin_ok;
-                    line_bytes = alt_line;
-                    (void)memcpy(samples, alt_samples, sizeof(samples));
+                    if (alt_line != 0u ||
+                        !topo_fs_has_drop(samples, (size_t)TOPO_FS_OFFSET_COUNT)) {
+                        cpu_b = alt_b;
+                        pin_ok = alt_pin_ok;
+                        line_bytes = alt_line;
+                        (void)memcpy(samples, alt_samples, sizeof(samples));
+                    }
                 }
             }
         }
@@ -685,6 +703,18 @@ lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
     } else {
         tty_kv(cfg, "Coherence line", "~%" PRIu32 " B (latency drop threshold)", line_bytes);
     }
+
+    tty_json_printf(
+        cfg,
+        "{\"module\":\"topo\",\"subtest\":\"falseshare\",\"coherence_line_bytes\":%" PRIu32
+        ",\"offsets\":[",
+        line_bytes);
+    for (offset_index = 0u; offset_index < (size_t)TOPO_FS_OFFSET_COUNT; offset_index++) {
+        tty_json_printf(cfg, "%s{\"offset_bytes\":%zu,\"ns_per_op\":%.2f}",
+                        (offset_index == 0u) ? "" : ",", TOPO_FS_OFFSETS[offset_index],
+                        tty_json_finite(samples[offset_index]));
+    }
+    tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
     {
@@ -1007,6 +1037,9 @@ static lb_status_t topo_pp_matrix(const lb_cfg_t *cfg, bool cas_mode)
     if (status != LB_STATUS_OK || count < 2u) {
         tty_header(cfg, "topo pingpong: skipped (need at least 2 available CPUs, found %zu)",
                    count);
+        tty_csv_row(cfg, "topo,pingpong,status,skipped");
+        tty_json_printf(cfg,
+                        "{\"module\":\"topo\",\"subtest\":\"pingpong\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
     }
     if (count > max_count) {
@@ -1089,6 +1122,9 @@ static lb_status_t topo_pp_mac_pairs(const lb_cfg_t *cfg, bool cas_mode)
     tty_header(cfg, "  %-6s %16s", "Pair", "one-way ns");
     tty_csv_row(cfg, "topo,pingpong,pair,one_way_ns");
 
+    tty_json_printf(cfg,
+                    "{\"module\":\"topo\",\"subtest\":\"pingpong\",\"mode\":\"%s\",\"pairs\":[",
+                    cas_mode ? "cas" : "flag");
     for (i = 0u; i < 3u; i++) {
         uint64_t one_way_ns = 0u;
         const lb_status_t status = topo_pp_run_pair_best(0u, 0u, TOPO_PP_QOS_A[i], TOPO_PP_QOS_B[i],
@@ -1099,9 +1135,12 @@ static lb_status_t topo_pp_mac_pairs(const lb_cfg_t *cfg, bool cas_mode)
         }
         tty_header(cfg, "  %-6s %16" PRIu64, TOPO_PP_NAMES[i], one_way_ns);
         tty_csv_row(cfg, "topo,pingpong,%s,%" PRIu64, TOPO_PP_NAMES[i], one_way_ns);
+        tty_json_printf(cfg, "%s{\"pair\":\"%s\",\"one_way_ns\":%" PRIu64 "}", (i == 0u) ? "" : ",",
+                        TOPO_PP_NAMES[i], one_way_ns);
         values[value_count] = one_way_ns;
         value_count++;
     }
+    tty_json_printf(cfg, "]}\n");
 
     topo_pp_publish(values, value_count);
     return LB_STATUS_OK;
@@ -1122,6 +1161,9 @@ lb_status_t topo_pingpong_run(const lb_cfg_t *cfg)
     if (pal_cpu_count() < 2u) {
         tty_header(cfg, "topo pingpong: skipped (need at least 2 CPUs, found %" PRIu32 ")",
                    pal_cpu_count());
+        tty_csv_row(cfg, "topo,pingpong,status,skipped");
+        tty_json_printf(cfg,
+                        "{\"module\":\"topo\",\"subtest\":\"pingpong\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
     }
     return topo_pp_mac_pairs(cfg, cas_mode);

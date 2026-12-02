@@ -43,6 +43,7 @@ typedef struct lb_cfg_t {
     bool thp_set;     /* true when --thp or --no-thp was given explicitly */
     uint32_t threads; /* 0 = auto, >= 1 = explicit */
     bool csv;
+    bool json;
     bool no_color;
     bool write;                   /* --write: modify words during the memory-size walk */
     bool throttle_long;           /* --long: extend sys throttle from 5 s to 10 s */
@@ -66,9 +67,12 @@ typedef struct lb_passport_t {
     size_t page_size;
     uint64_t ram_bytes;
     uint32_t cpu_count;
+    double freq_ghz;
 
     uint64_t l1d_bytes;
     double l1d_ns;
+    uint64_t l1i_bytes;
+    double l1i_ns;
     uint32_t l1d_ways;
     uint64_t l2_bytes;
     double l2_ns;
@@ -82,10 +86,14 @@ typedef struct lb_passport_t {
     uint32_t fpu_ilp_chains;
     double alu_ilp_speedup;
     double fpu_ilp_speedup;
+    double l1_load_ns;
+    uint32_t rob_entries;
     double stlf_stall_ns;
     const char *stlf_variant;
     uint64_t rsb_frames;
+    bool rsb_beyond;
     uint64_t btb_targets;
+    bool btb_beyond;
     double mispredict_ns;
 
     double dram_read_gibs;
@@ -104,6 +112,12 @@ typedef struct lb_passport_t {
     double os_shootdown_multi_us;
     double os_fork_us;
     double os_sleep_1us_p50_us;
+    uint64_t os_sched_preemptions;
+    double os_sched_p999_us;
+    double os_sched_max_us;
+    uint32_t numa_nodes;
+    double numa_local_ns;
+    double numa_remote_ns;
 } lb_passport_t;
 
 /* One measured latency sample. */

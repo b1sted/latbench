@@ -10,11 +10,14 @@
 #include "stats.h"
 #include "tty.h"
 #include "types.h"
+#include "../test_common.h"
 
 /* Capture files live in the working directory: standalone test binaries are
  * also run on targets where no build/ tree was copied. */
 #define TEST_CAPTURE_OUT "test_tty_capture.out"
 #define TEST_CAPTURE_CSV "test_tty_capture.csv"
+#define TEST_CAPTURE_JSON "test_tty_capture.json"
+#define TEST_CAPTURE_ERR "test_tty_capture.err"
 #define TEST_CAPTURE_SIZE 8192u
 #define TEST_PLOT_WIDTH 80u
 #define TEST_CSV_COLUMNS 8
@@ -25,40 +28,18 @@ static bool g_stdout_captured = false;
 
 static void check_true(bool condition, const char *name)
 {
-    g_checks++;
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", name);
-        g_failures++;
-    }
+    test_check_to(stderr, &g_checks, &g_failures, condition, name);
 }
 
 static bool capture_start(const char *path)
 {
-    g_stdout_captured = (freopen(path, "w", stdout) != NULL);
+    g_stdout_captured = test_capture_start(path);
     return g_stdout_captured;
 }
 
 static size_t capture_read(const char *path, char *out, size_t capacity)
 {
-    FILE *stream = NULL;
-    size_t bytes = 0u;
-
-    if (out == NULL || capacity == 0u) {
-        return 0u;
-    }
-    out[0] = '\0';
-    if (g_stdout_captured) {
-        (void)fflush(stdout);
-    }
-
-    stream = fopen(path, "r");
-    if (stream == NULL) {
-        return 0u;
-    }
-    bytes = fread(out, 1u, capacity - 1u, stream);
-    out[bytes] = '\0';
-    (void)fclose(stream);
-    return bytes;
+    return test_capture_read(path, out, capacity, g_stdout_captured);
 }
 
 static bool lines_fit(const char *text, size_t width)
@@ -116,39 +97,9 @@ static size_t count_substring(const char *text, const char *needle)
     return count;
 }
 
-static bool csv_rows_valid_cols(const char *text, size_t columns)
-{
-    const char *line = text;
-
-    if (text == NULL || columns == 0u) {
-        return false;
-    }
-
-    while (*line != '\0') {
-        const char *end = strchr(line, '\n');
-        const size_t length = (end != NULL) ? (size_t)(end - line) : strlen(line);
-        size_t i = 0u;
-        size_t commas = 0u;
-
-        for (i = 0u; i < length; i++) {
-            if (line[i] == ',') {
-                commas++;
-            }
-        }
-        if (length > 0u && commas != (columns - 1u)) {
-            return false;
-        }
-        if (end == NULL) {
-            break;
-        }
-        line = end + 1;
-    }
-    return true;
-}
-
 static bool csv_rows_valid(const char *text)
 {
-    return csv_rows_valid_cols(text, TEST_CSV_COLUMNS);
+    return test_csv_has_columns(text, TEST_CSV_COLUMNS);
 }
 
 static stats_series_t *make_series(void)
@@ -442,7 +393,7 @@ static void test_matrix_csv(void)
         check_true(strstr(output, "3,2,70") != NULL, "matrix CSV prints the mirrored pair");
         check_true(strstr(output, "0,0,") == NULL, "matrix CSV skips the diagonal");
         check_true(count_lines(output) == 13u, "matrix CSV has a header and twelve pairs");
-        check_true(csv_rows_valid_cols(output, 3u), "matrix CSV rows have three columns");
+        check_true(test_csv_has_columns(output, 3u), "matrix CSV rows have three columns");
         check_true(strstr(output, "Topology") == NULL, "matrix CSV stdout has no prose");
     }
 }
@@ -534,8 +485,135 @@ static void test_matrix_cpus_csv(void)
         check_true(strstr(output, "0,") == NULL, "sparse matrix CSV does not invent cpu 0");
         check_true(strstr(output, "Sparse") == NULL, "sparse matrix CSV stdout has no prose");
         check_true(count_lines(output) == 7u, "sparse matrix CSV has a header and six pairs");
-        check_true(csv_rows_valid_cols(output, 3u), "sparse matrix CSV rows have three columns");
+        check_true(test_csv_has_columns(output, 3u), "sparse matrix CSV rows have three columns");
     }
+}
+
+static const uint64_t TEST_MATRIX_NUMA[4] = {
+    55u,
+    125u,
+    121u,
+    58u,
+};
+
+static void test_matrix_full(void)
+{
+    const int32_t nodes[2] = {0, 2};
+    lb_cfg_t cfg = {0};
+    char output[TEST_CAPTURE_SIZE] = {0};
+
+    cfg.no_color = true;
+    cfg.csv = false;
+    tty_set_no_color(true);
+
+    check_true(capture_start(TEST_CAPTURE_OUT), "full matrix TTY capture starts");
+    if (g_stdout_captured) {
+        check_true(tty_print_matrix_full(&cfg, "NUMA matrix", nodes, TEST_MATRIX_NUMA, 2u) ==
+                       LB_STATUS_OK,
+                   "full matrix TTY print succeeds");
+        (void)capture_read(TEST_CAPTURE_OUT, output, sizeof(output));
+
+        check_true(strstr(output, "55") != NULL, "full matrix TTY prints diagonal cell");
+        check_true(strstr(output, "125") != NULL, "full matrix TTY prints off-diagonal cell");
+        check_true(strstr(output, " - ") == NULL, "full matrix TTY does not replace diagonal");
+    }
+
+    cfg.csv = true;
+    tty_reset_csv_headers();
+    check_true(capture_start(TEST_CAPTURE_CSV), "full matrix CSV capture starts");
+    if (g_stdout_captured) {
+        check_true(tty_print_matrix_full(&cfg, "NUMA matrix", nodes, TEST_MATRIX_NUMA, 2u) ==
+                       LB_STATUS_OK,
+                   "full matrix CSV print succeeds");
+        (void)capture_read(TEST_CAPTURE_CSV, output, sizeof(output));
+
+        check_true(strstr(output, "0,0,55") != NULL, "full matrix CSV includes node 0 local cell");
+        check_true(strstr(output, "2,2,58") != NULL, "full matrix CSV includes node 2 local cell");
+        check_true(strstr(output, "0,2,125") != NULL, "full matrix CSV includes remote cell");
+        check_true(count_lines(output) == 5u, "full matrix CSV has a header and four cells");
+        check_true(test_csv_has_columns(output, 3u), "full matrix CSV rows have three columns");
+    }
+}
+
+static void test_plot_and_matrix_json(void)
+{
+    const char *names[2] = {"L1", "L2"};
+    const int32_t nodes[2] = {0, 1};
+    stats_series_t *series = make_series();
+    stats_steps_t steps = {0};
+    lb_cfg_t cfg = {0};
+    char output[TEST_CAPTURE_SIZE] = {0};
+
+    check_true(series != NULL, "JSON series is created");
+    if (series == NULL) {
+        return;
+    }
+
+    make_steps(&steps);
+    cfg.no_color = true;
+    cfg.json = true;
+    tty_set_no_color(true);
+
+    check_true(capture_start(TEST_CAPTURE_JSON), "series JSON capture starts");
+    if (g_stdout_captured) {
+        check_true(tty_plot_series(&cfg, series, &steps, names, 2u, 0u) == LB_STATUS_OK,
+                   "series JSON plot succeeds");
+        (void)capture_read(TEST_CAPTURE_JSON, output, sizeof(output));
+
+        check_true(output[0] == '{' && strstr(output, "\"test\":\"cache-sweep\"") != NULL,
+                   "series JSON contains test name");
+        check_true(strstr(output, "\"points\":[") != NULL && strstr(output, "\"steps\":[") != NULL,
+                   "series JSON contains points and steps");
+        check_true(strstr(output, "\"label\":\"L1\"") != NULL, "series JSON labels threshold step");
+    }
+    stats_series_free(series);
+
+    check_true(capture_start(TEST_CAPTURE_JSON), "matrix JSON capture starts");
+    if (g_stdout_captured) {
+        check_true(tty_print_matrix_full(&cfg, "NUMA matrix", nodes, TEST_MATRIX_NUMA, 2u) ==
+                       LB_STATUS_OK,
+                   "matrix JSON print succeeds");
+        (void)capture_read(TEST_CAPTURE_JSON, output, sizeof(output));
+
+        check_true(output[0] == '{' && strstr(output, "\"title\":\"NUMA matrix\"") != NULL,
+                   "matrix JSON contains title");
+        check_true(strstr(output, "\"ids\":[0,1]") != NULL &&
+                       strstr(output, "\"latency_ns\":55") != NULL &&
+                       strstr(output, "\"latency_ns\":125") != NULL,
+                   "matrix JSON emits ids and local/remote cells");
+    }
+}
+
+static void test_warn_drift(void)
+{
+    lb_cfg_t cfg = {0};
+    FILE *err_file = NULL;
+    char output[TEST_CAPTURE_SIZE] = {0};
+    size_t bytes = 0u;
+
+    err_file = fopen(TEST_CAPTURE_ERR, "w");
+    check_true(err_file != NULL, "drift warning capture opens");
+    if (err_file == NULL) {
+        return;
+    }
+
+    tty_set_err_stream(err_file);
+    tty_warn_drift(&cfg, -5.0);
+    tty_warn_drift(&cfg, 20.0);
+    cfg.suppress_drift_warn = true;
+    tty_warn_drift(&cfg, -25.0);
+    cfg.suppress_drift_warn = false;
+    tty_warn_drift(&cfg, -15.5);
+    tty_set_err_stream(NULL);
+    (void)fclose(err_file);
+
+    bytes = test_capture_read(TEST_CAPTURE_ERR, output, sizeof(output), false);
+    check_true(bytes > 0u, "tty_warn_drift emits warning on large negative drift");
+    check_true(strstr(output, "[WARN] frequency drift -15.5%") != NULL,
+               "tty_warn_drift formats negative drift percentage");
+    check_true(strstr(output, "-5.0%") == NULL && strstr(output, "+20.0%") == NULL &&
+                   strstr(output, "-25.0%") == NULL,
+               "tty_warn_drift ignores mild drops, positive ramps, and suppressed runs");
 }
 
 static void test_format_helpers(void)
@@ -583,6 +661,9 @@ int main(void)
     test_matrix_csv();
     test_matrix_cpus_table();
     test_matrix_cpus_csv();
+    test_matrix_full();
+    test_plot_and_matrix_json();
+    test_warn_drift();
     test_format_helpers();
 
     if (g_stdout_captured) {
@@ -590,6 +671,8 @@ int main(void)
     }
     (void)remove(TEST_CAPTURE_OUT);
     (void)remove(TEST_CAPTURE_CSV);
+    (void)remove(TEST_CAPTURE_JSON);
+    (void)remove(TEST_CAPTURE_ERR);
 
     fprintf(stderr, "test_tty: %d checks, %d failures\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;

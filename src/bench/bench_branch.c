@@ -36,10 +36,7 @@
 #define BR_RSB_ITERATIONS UINT64_C(200000)
 #define BR_RSB_WARMUP UINT64_C(20000)
 #define BR_RSB_REPEATS 3u
-#define BR_RSB_JUMP_PCT 30.0
-#define BR_RSB_SUSTAIN_PCT 25.0
-#define BR_RSB_SMALL_DEPTH 32u
-#define BR_RSB_DEPTH_COUNT 12u
+#define BR_RSB_DEPTH_COUNT 14u
 
 /* branch btb: indirect calls through a table of unique trampolines. */
 #define BR_BTB_MAX 4096u
@@ -69,7 +66,7 @@ static const size_t BR_HIST_PERIODS[BR_HIST_PERIOD_COUNT] = {
 };
 
 static const uint64_t BR_RSB_DEPTHS[BR_RSB_DEPTH_COUNT] = {
-    4u, 8u, 12u, 16u, 20u, 24u, 32u, 48u, 56u, 64u, 80u, 96u,
+    2u, 4u, 6u, 8u, 12u, 16u, 20u, 24u, 32u, 48u, 56u, 64u, 80u, 96u,
 };
 
 static const size_t BR_BTB_COUNTS[BR_BTB_COUNT_COUNT] = {
@@ -191,10 +188,7 @@ static double br_hist_sample(const uint64_t *pattern, uint64_t iterations, uint6
     uint64_t end = pal_now_ns();
 
     g_br_sink = sink;
-    if (end <= begin) {
-        end = begin + 1u;
-    }
-    return (double)(end - begin) / (double)iterations;
+    return lb_bench_ns_per_op(begin, end, iterations);
 }
 
 static double br_hist_measure(const lb_cfg_t *cfg, const uint64_t *pattern, uint64_t seed,
@@ -318,6 +312,11 @@ lb_status_t br_hist_run(const lb_cfg_t *cfg)
         tty_csv_row(cfg, "branch,hist,mispredict_penalty,0.0000,ns");
     }
 
+    tty_json_printf(cfg, "{\"module\":\"branch\",\"subtest\":\"hist\",\"history_estimate\":%zu,",
+                    history_found ? BR_HIST_PERIODS[history_index] : (size_t)BR_HIST_ARRAY_BYTES);
+    tty_json_printf(cfg, "\"mispredict_penalty_ns\":%.4f}\n",
+                    (peak_delta > 0.0) ? tty_json_finite(peak_delta * 2.0) : 0.0);
+
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
     return LB_STATUS_OK;
@@ -388,65 +387,7 @@ static double br_rsb_sample(uint64_t depth, uint64_t iterations)
     uint64_t end = pal_now_ns();
 
     g_br_sink = sink;
-    if (end <= begin || calls == 0u) {
-        return 0.0;
-    }
-    return (double)(end - begin) / (double)calls;
-}
-
-bool br_rsb_detect_threshold(const uint64_t *depths, const double *ns_per_call, size_t count,
-                             size_t *base_index_out, size_t *threshold_index_out)
-{
-    double base_ns = 0.0;
-    size_t base_index = 0u;
-    size_t index = 0u;
-
-    if (base_index_out != NULL) {
-        *base_index_out = 0u;
-    }
-    if (threshold_index_out != NULL) {
-        *threshold_index_out = 0u;
-    }
-    if (depths == NULL || ns_per_call == NULL || count < 2u) {
-        return false;
-    }
-
-    /*
-     * The shallow depths carry call-entry overhead that can dwarf the RSB miss
-     * on some cores, so the baseline is the cheapest shallow depth rather than
-     * a fixed depth == 4 reading.
-     */
-    base_ns = ns_per_call[0];
-    for (index = 0u; index < count; index++) {
-        if (depths[index] <= BR_RSB_SMALL_DEPTH && ns_per_call[index] < base_ns) {
-            base_ns = ns_per_call[index];
-            base_index = index;
-        }
-    }
-    if (base_index_out != NULL) {
-        *base_index_out = base_index;
-    }
-    if (!(base_ns > 0.0)) {
-        return false;
-    }
-
-    for (index = 0u; index < count; index++) {
-        /*
-         * A real RSB overflow is persistent: the next depth must stay above the
-         * sustain threshold. Only depths above the chosen baseline can overflow
-         * the RSB; comparing a shallower depth against a deeper baseline would
-         * report a false threshold.
-         */
-        if (index > base_index && (index + 1u) < count &&
-            ns_per_call[index] >= (base_ns * (1.0 + (BR_RSB_JUMP_PCT / 100.0))) &&
-            ns_per_call[index + 1u] >= (base_ns * (1.0 + (BR_RSB_SUSTAIN_PCT / 100.0)))) {
-            if (threshold_index_out != NULL) {
-                *threshold_index_out = index;
-            }
-            return true;
-        }
-    }
-    return false;
+    return lb_bench_ns_per_op(begin, end, calls);
 }
 
 lb_status_t br_rsb_run(const lb_cfg_t *cfg)
@@ -514,19 +455,33 @@ lb_status_t br_rsb_run(const lb_cfg_t *cfg)
 
     if (threshold_found) {
         lb_passport_mutable()->rsb_frames = BR_RSB_DEPTHS[threshold_index - 1u];
+        lb_passport_mutable()->rsb_beyond = false;
         tty_blank(cfg);
-        tty_header(cfg, "  RSB threshold: ~%" PRIu64 " frames (next depth +%.0f%%)",
-                   BR_RSB_DEPTHS[threshold_index - 1u], BR_RSB_JUMP_PCT);
+        tty_header(cfg, "  RSB threshold: ~%" PRIu64 " frames (piecewise hinge fit)",
+                   BR_RSB_DEPTHS[threshold_index - 1u]);
         tty_csv_row(cfg, "branch,rsb,threshold,%" PRIu64 ",frames",
                     BR_RSB_DEPTHS[threshold_index - 1u]);
     } else {
         lb_passport_mutable()->rsb_frames = BR_RSB_DEPTHS[BR_RSB_DEPTH_COUNT - 1u];
+        lb_passport_mutable()->rsb_beyond = true;
         tty_blank(cfg);
         tty_header(cfg, "  RSB threshold: beyond %" PRIu64 " frames",
                    BR_RSB_DEPTHS[BR_RSB_DEPTH_COUNT - 1u]);
         tty_csv_row(cfg, "branch,rsb,threshold,%" PRIu64 ",frames",
                     BR_RSB_DEPTHS[BR_RSB_DEPTH_COUNT - 1u]);
     }
+
+    tty_json_printf(cfg, "{\"module\":\"branch\",\"subtest\":\"rsb\",\"threshold_frames\":%" PRIu64,
+                    lb_passport_get()->rsb_frames);
+    tty_json_printf(cfg, ",\"depths\":[");
+    for (index = 0u; index < BR_RSB_DEPTH_COUNT; index++) {
+        const double delta_pct =
+            (base_ns > 0.0) ? (((ns_per_call[index] - base_ns) / base_ns) * 100.0) : 0.0;
+        tty_json_printf(cfg, "%s{\"depth\":%" PRIu64 ",\"ns_per_call\":%.4f,\"delta_pct\":%.2f}",
+                        (index == 0u) ? "" : ",", BR_RSB_DEPTHS[index],
+                        tty_json_finite(ns_per_call[index]), tty_json_finite(delta_pct));
+    }
+    tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
@@ -827,10 +782,7 @@ static double br_btb_sites_sample(size_t blocks, uint64_t iterations)
     uint64_t end = pal_now_ns();
 
     g_br_sink = sink;
-    if (end <= begin || calls == 0u) {
-        return 0.0;
-    }
-    return (double)(end - begin) / (double)calls;
+    return lb_bench_ns_per_op(begin, end, calls);
 }
 
 static double br_btb_sample(size_t count, uint64_t iterations)
@@ -841,10 +793,7 @@ static double br_btb_sample(size_t count, uint64_t iterations)
     uint64_t end = pal_now_ns();
 
     g_br_sink = sink;
-    if (end <= begin || calls == 0u) {
-        return 0.0;
-    }
-    return (double)(end - begin) / (double)calls;
+    return lb_bench_ns_per_op(begin, end, calls);
 }
 
 lb_status_t br_btb_run(const lb_cfg_t *cfg)
@@ -929,12 +878,14 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
 
     if (threshold_found) {
         lb_passport_mutable()->btb_targets = BR_BTB_COUNTS[threshold_index - 1u];
+        lb_passport_mutable()->btb_beyond = false;
         tty_blank(cfg);
         tty_header(cfg, "  BTB / L1i capacity: ~%zu targets (next count +%.0f%%)",
                    BR_BTB_COUNTS[threshold_index - 1u], BR_BTB_JUMP_PCT);
         tty_csv_row(cfg, "branch,btb,capacity,%zu,targets", BR_BTB_COUNTS[threshold_index - 1u]);
     } else {
         lb_passport_mutable()->btb_targets = BR_BTB_COUNTS[BR_BTB_COUNT_COUNT - 1u];
+        lb_passport_mutable()->btb_beyond = true;
         tty_blank(cfg);
         tty_header(cfg, "  BTB / L1i capacity: beyond %zu targets",
                    BR_BTB_COUNTS[BR_BTB_COUNT_COUNT - 1u]);
@@ -997,6 +948,13 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
         tty_csv_row(cfg, "branch,btb,callsite_capacity,%zu,sites",
                     BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u]);
     }
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"branch\",\"subtest\":\"btb\",\"btb_capacity_targets\":%" PRIu64
+                    ",\"callsite_capacity_sites\":%zu}\n",
+                    lb_passport_get()->btb_targets,
+                    site_threshold_found ? BR_BTB_SITE_COUNTS[site_threshold_index - 1u]
+                                         : BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u]);
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
