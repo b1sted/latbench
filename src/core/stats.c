@@ -800,9 +800,15 @@ lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t
                 continue;
             }
             if (sharp_count > 0u && i == (sharp[sharp_count - 1u] + 1u)) {
-                if ((smoothed[i] / smoothed[i - 1u]) >
-                    (smoothed[sharp[sharp_count - 1u]] / smoothed[sharp[sharp_count - 1u] - 1u])) {
+                const double prev_r =
+                    smoothed[sharp[sharp_count - 1u]] / smoothed[sharp[sharp_count - 1u] - 1u];
+                const double cur_r = smoothed[i] / smoothed[i - 1u];
+
+                if (cur_r > prev_r) {
                     sharp[sharp_count - 1u] = i;
+                    if (prev_r < 1.55 && cur_r >= (prev_r * 2.0)) {
+                        sharp_fit[sharp_count - 1u] = i;
+                    }
                 }
                 continue;
             }
