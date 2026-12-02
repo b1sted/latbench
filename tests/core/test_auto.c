@@ -334,7 +334,7 @@ static int test_auto_json(void)
             strstr(output, "\"rob_entries\":") == NULL ||
             strstr(output, "\"sched_max_us\":") == NULL ||
             strstr(output, "\"numa_nodes\":") == NULL) {
-            fprintf(stderr, "FAIL: auto JSON lacks expected v0.3.0 metrics\n");
+            fprintf(stderr, "FAIL: auto JSON lacks expected v0.3.1 metrics\n");
             failures++;
         }
         if (strstr(output, "auto: sys info") != NULL || strstr(output, "module,subtest,") != NULL ||

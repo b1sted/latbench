@@ -17,7 +17,7 @@
 #include "types.h"
 
 #ifndef LB_VERSION
-#define LB_VERSION "0.3.0"
+#define LB_VERSION "0.3.1"
 #endif
 
 typedef struct lb_auto_probe_t {
