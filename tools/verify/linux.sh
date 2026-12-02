@@ -13,7 +13,8 @@
 #   tools/verify/linux.sh [-h]
 #
 # Environment:
-#   RDIR  Report directory (default: results/linux-<host>-<arch>)
+#   RDIR        Report directory (default: results/linux-<host>-<arch>)
+#   RUN_BUDGET  Set to 0 to skip the resource budget checks (default: 1)
 #
 # Reports are written to $RDIR. The script exits non-zero if any check fails.
 
@@ -40,6 +41,7 @@ Options:
 
 Environment:
   RDIR        Override the report directory.
+  RUN_BUDGET  Set to 0 to skip resource budget checks (default: 1).
 EOF
 }
 
@@ -483,6 +485,19 @@ run_taskset_and_numa() {
     } >"$RDIR/taskset_and_numa.txt" 2>&1 || rec_fail "taskset/numa block"
 }
 
+# 10. Check deterministic resource ceilings: binary size, worst stack frame,
+#     auto RSS/runtime, and the DRAM worker count.
+run_resource_budget() {
+    step "Resource budgets"
+    if [ "${RUN_BUDGET:-1}" = "0" ]; then
+        log "NOTE: RUN_BUDGET=0, skipping resource budgets"
+        return
+    fi
+    if ! RDIR="$RDIR/perf" tools/perf/budget.sh 2>&1 | tee "$RDIR/perf-budget.txt"; then
+        rec_fail "resource budgets"
+    fi
+}
+
 run_env_report
 run_build_matrix
 run_cli_contract
@@ -492,6 +507,7 @@ run_probes
 run_structured_outputs
 run_edge_flags
 run_taskset_and_numa
+run_resource_budget
 
 rm -f "$RDIR/p.out" "$RDIR/p.err" "$RDIR/p.json" "$RDIR/p.csv"
 log "Linux verification finished: $FAILS failure(s); reports in $RDIR"

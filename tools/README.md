@@ -18,9 +18,11 @@ Runs the complete Linux verification matrix on the current machine:
 - `auto` in text, CSV, and JSON form
 - every benchmark probe in text, CSV, and JSON form
 - heterogeneous CPU cluster, `taskset`, and multi-node NUMA checks
+- resource budgets: binary size, stack usage, `auto` RSS/runtime, DRAM workers
 
 ```sh
 tools/verify/linux.sh
+RUN_BUDGET=0 tools/verify/linux.sh   # skip the budget stage
 ```
 
 Requirements: Linux, GNU `make`, Python 3. Clang, `clang-format`,
@@ -105,6 +107,54 @@ tools/luckfox/run-remote.sh root@172.32.0.93
 
 Set `TARGET`, `BUNDLE`, `RDIR`, `RWORK`, `SSH_PORT`, or `CONTROL_PERSIST` to
 override the defaults. The remote scratch directory is removed on exit.
+
+## Resource budgets
+
+### `perf/budget.sh`
+
+Checks the deterministic resource ceilings in `perf/limits.env`:
+
+- release binary size
+- worst stack frame from `make stack-usage`
+- peak RSS and wall time of `auto --batch-ms 1 --max-mem 4`
+- DRAM worker count at `--threads 64`
+
+```sh
+tools/perf/budget.sh
+tools/perf/budget.sh --clean --static
+```
+
+The checks target the harness, not the measured workload: the probes are
+supposed to generate cache misses and DRAM traffic. The ceilings are
+deliberately generous so CI catches order-of-magnitude regressions rather than
+machine-to-machine noise. Reports go to `results/perf-<host>-<arch>/`.
+
+`make budget` is a shortcut. `make stack-usage` only emits the `.su` reports
+under `build/obj/stack/`.
+
+Requirements: Linux or macOS, GNU `make`, a C compiler, and Python 3 (for
+peak-RSS measurement). `--static` is Linux-only.
+
+## Profiling
+
+### `perf/profile.sh`
+
+Builds `build/bin/latbench-prof` (`-O2 -g -fno-omit-frame-pointer`) and runs a
+developer-selected profiler:
+
+```sh
+tools/perf/profile.sh                       # perf record (default)
+tools/perf/profile.sh --stat                # hardware counters
+tools/perf/profile.sh --massif              # Valgrind Massif
+tools/perf/profile.sh --all
+tools/perf/profile.sh --stat -- dram bw --threads 4 --max-mem 8
+```
+
+This is not a CI gate and not a license to rewrite measurement loops: a
+profile of `auto` is dominated by intentional cache and DRAM misses. Use it
+for setup/teardown, statistics, and formatting paths, or to understand a
+specific probe. `perf` may need `kernel.perf_event_paranoid <= 1`; `massif`
+needs Valgrind. Reports go to `results/perf-<host>-<arch>/profiles/`.
 
 ## Repository checks
 
