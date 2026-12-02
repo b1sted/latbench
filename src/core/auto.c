@@ -495,6 +495,7 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
     end = pal_now_ns();
     tty_progress(&run, "auto: %zu probes in %.2f s (%" PRIu32 " failed)",
                  LB_ARRAY_SIZE(AUTO_PROBES), (double)(end - begin) / 1.0e9, failures);
+    (void)fflush(stderr);
 
     if (cfg->csv) {
         /*
