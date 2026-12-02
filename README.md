@@ -397,6 +397,20 @@ tests under AddressSanitizer and UndefinedBehaviorSanitizer.
 The `Tests and Linters` GitHub Actions workflow runs `make test`, the QEMU
 cross-architecture self-tests, `make leaks`, and `make lint`.
 
+### Verification harnesses
+
+Additional end-to-end harnesses live under `tools/` and write their reports to
+the git-ignored `results/` directory:
+
+| Harness | Purpose |
+| --- | --- |
+| `tools/verify/linux.sh` | Full Linux build/test matrix, CLI contract, every probe, CPU clusters, and NUMA checks. |
+| `tools/verify/fake-numa.sh` | Synthetic 2- and 4-node NUMA topologies under QEMU, including seccomp and single-node pinning edges. |
+| `tools/luckfox/build.sh` | Static ARMv7/uClibc cross-build bundle for the Luckfox Pico Plus. |
+| `tools/luckfox/run-remote.sh` | Upload the bundle and run the complete suite on the board over SSH. |
+
+See [`tools/README.md`](tools/README.md) for requirements and usage.
+
 The manual `RISC-V 64 Live Calibration` workflow (`riscv64.yml`) runs the same
 strict build and tests on RISE RISC-V Runners (`ubuntu-24.04-riscv`). It can
 optionally execute `make leaks`, a live `auto` calibration (human-readable and

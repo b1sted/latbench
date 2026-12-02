@@ -1,62 +1,22 @@
-#!/usr/bin/env bash
-set -euo pipefail
+/* SPDX-License-Identifier: GPL-3.0 */
 
-RDIR="results/fake-numa"
-CACHE_DIR="results/.cache/numa-qemu"
-mkdir -p "$RDIR" "$CACHE_DIR"
+/*
+ * Minimal init process and helper for the fake-NUMA QEMU harness.
+ *
+ * When executed as PID 1 inside the initramfs, it mounts the pseudo
+ * filesystems, prints the detected NUMA topology, runs the latbench tests and
+ * probes, and powers the VM off. When invoked with "pin" or "deny_mbind", it
+ * acts as a small wrapper that constrains the child process before exec:
+ *
+ *   numa_helper pin <cpu-list> <program> [args...]
+ *   numa_helper deny_mbind <program> [args...]
+ *
+ * The harness compiles this file statically and installs it as /init and
+ * /bin/numa_helper in the initramfs.
+ */
 
-# Режим --host: если уже находимся на системе/ВМ с >= 2 NUMA-узлами
-if [ "${1:-}" = "--host" ]; then
-  BIN="./build/bin/latbench"
-  make clean && make && make test
-  node_count="$(find /sys/devices/system/node -maxdepth 1 -name 'node[0-9]*' 2>/dev/null | wc -l)"
-  if [ "$node_count" -lt 2 ]; then
-    echo "ERROR: host reports only $node_count NUMA node(s); run without --host for QEMU fake NUMA."
-    exit 1
-  fi
-  {
-    echo "=== Host NUMA topology ==="
-    cat /sys/devices/system/node/online
-    "$BIN" numa dist --no-color
-    "$BIN" numa dist --csv
-    "$BIN" numa dist --json | python3 -m json.tool
-    "$BIN" numa bw --no-color
-    "$BIN" numa bw --threads 1 --no-color
-    "$BIN" numa bw --threads 999 --max-mem 8 --no-color 2>&1
-    "$BIN" numa bw --thp --max-mem 8 --no-color
-    "$BIN" numa bw --csv
-    "$BIN" numa bw --json | python3 -m json.tool
-    "$BIN" auto --no-color 2>&1
-    "$BIN" auto --csv
-    "$BIN" auto --json | python3 -m json.tool
-    if [ -r /sys/devices/system/node/node0/cpulist ] && command -v taskset >/dev/null 2>&1; then
-      n0_cpus="$(cat /sys/devices/system/node/node0/cpulist)"
-      echo "=== Constrained to node0 ($n0_cpus) ==="
-      taskset -c "$n0_cpus" "$BIN" numa dist --no-color
-      taskset -c "$n0_cpus" "$BIN" numa bw --no-color
-    fi
-  } 2>&1 | tee "$RDIR/host-numa.log"
-  exit 0
-fi
-
-for tool in qemu-system-x86_64 cpio gzip cc make python3; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool"; exit 1; }
-done
-
-# 1. Статическая сборка latbench + тестов + PID1/helper
-echo "=== Building static latbench, tests, and init helper ==="
-make clean
-make STATIC=1 LDFLAGS="-static" -j"$(nproc)" \
-  build/bin/latbench \
-  build/bin/tests/rel/platform/test_pal \
-  build/bin/tests/rel/core/test_bench \
-  build/bin/tests/rel/core/test_auto
-
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
-
-cat > "$WORK/numa_helper.c" <<'EOF'
 #define _GNU_SOURCE
+
 #include <dirent.h>
 #include <errno.h>
 #include <linux/filter.h>
@@ -76,6 +36,7 @@ cat > "$WORK/numa_helper.c" <<'EOF'
 
 static int g_fails = 0;
 
+/* Read a small sysfs/procfs file and strip trailing newlines. */
 static void read_small_file(const char *path, char *buf, size_t cap)
 {
     FILE *f = fopen(path, "r");
@@ -93,6 +54,7 @@ static void read_small_file(const char *path, char *buf, size_t cap)
     }
 }
 
+/* Print the online NUMA nodes and the CPU list attached to each node. */
 static void print_nodes_info(void)
 {
     char buf[256];
@@ -117,6 +79,7 @@ static void print_nodes_info(void)
     fflush(stdout);
 }
 
+/* Run a program, echo its command line, and count non-zero exits as failures. */
 static void run_step(char *const argv[])
 {
     pid_t pid;
@@ -155,6 +118,11 @@ static void run_step(char *const argv[])
     fflush(stdout);
 }
 
+/*
+ * Run a JSON-producing program, capture its stdout, and emit it on a single
+ * JSON_LINE_<tag>=... line. The host-side harness parses these lines to verify
+ * that every JSON document is well formed.
+ */
 static void run_json(const char *tag, char *const argv[])
 {
     static char buf[16384];
@@ -219,6 +187,7 @@ static void run_json(const char *tag, char *const argv[])
     fflush(stdout);
 }
 
+/* pin <cpu-list> <program> [args...]: set affinity and exec the program. */
 static int cmd_pin(int argc, char **argv)
 {
     cpu_set_t set;
@@ -247,6 +216,7 @@ static int cmd_pin(int argc, char **argv)
     return 127;
 }
 
+/* deny_mbind <program> [args...]: make mbind/set_mempolicy fail with EPERM. */
 static int cmd_deny_mbind(int argc, char **argv)
 {
     struct sock_filter filter[] = {
@@ -278,6 +248,7 @@ static int cmd_deny_mbind(int argc, char **argv)
     return 127;
 }
 
+/* PID 1 entry point: mount pseudo filesystems, run the scenario, power off. */
 static int run_init(void)
 {
     char mode[64];
@@ -381,112 +352,3 @@ int main(int argc, char **argv)
     }
     return 2;
 }
-EOF
-cc -O2 -Wall -Wextra -static "$WORK/numa_helper.c" -o "$WORK/numa_helper"
-
-# 2. Загрузка (с кэшированием) только ядра Alpine LTS (CONFIG_NUMA=y)
-BASE_URL="${ALPINE_NETBOOT_URL:-https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/netboot}"
-if [ ! -s "$CACHE_DIR/vmlinuz-lts" ]; then
-  echo "=== Downloading vmlinuz-lts ==="
-  if command -v curl >/dev/null 2>&1; then
-    curl -fL "$BASE_URL/vmlinuz-lts" -o "$CACHE_DIR/vmlinuz-lts.tmp"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q "$BASE_URL/vmlinuz-lts" -O "$CACHE_DIR/vmlinuz-lts.tmp"
-  else
-    echo "Need curl or wget to download Alpine netboot kernel"
-    exit 1
-  fi
-  mv "$CACHE_DIR/vmlinuz-lts.tmp" "$CACHE_DIR/vmlinuz-lts"
-fi
-
-# 3. Выбор KVM vs TCG
-if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-  ACCEL_ARGS=(-enable-kvm -cpu host)
-  BATCH_VAL="20"
-else
-  echo "WARN: /dev/kvm inaccessible, falling back to TCG (slower)"
-  ACCEL_ARGS=(-accel tcg)
-  BATCH_VAL="1"
-fi
-
-# 4. Сборка минимального initramfs без busybox/initramfs-lts
-make_initrd() {
-  local mode="$1"
-  local ov="$WORK/ov-$mode"
-  mkdir -p "$ov/bin" "$ov/etc" "$ov/proc" "$ov/sys" "$ov/dev" "$ov/tmp"
-  cp build/bin/latbench "$ov/bin/latbench"
-  cp build/bin/tests/rel/platform/test_pal "$ov/bin/test_pal"
-  cp build/bin/tests/rel/core/test_bench "$ov/bin/test_bench"
-  cp build/bin/tests/rel/core/test_auto "$ov/bin/test_auto"
-  cp "$WORK/numa_helper" "$ov/bin/numa_helper"
-  cp "$WORK/numa_helper" "$ov/init"
-  chmod 755 "$ov/bin/"* "$ov/init"
-  printf '%s\n' "$mode" > "$ov/etc/numa_mode"
-  printf '%s\n' "$BATCH_VAL" > "$ov/etc/batch_ms"
-
-  (cd "$ov" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK/initrd-$mode.img"
-}
-
-run_vm() {
-  local mode="$1"
-  local logfile="$RDIR/$mode.log"
-  shift
-  echo "=== Running QEMU scenario: $mode ==="
-  make_initrd "$mode"
-  qemu-system-x86_64 \
-    "${ACCEL_ARGS[@]}" \
-    -display none -serial stdio -monitor none -no-reboot \
-    -kernel "$CACHE_DIR/vmlinuz-lts" \
-    -initrd "$WORK/initrd-$mode.img" \
-    -append "console=ttyS0 quiet panic=-1" \
-    "$@" </dev/null | tr -d '\r' | tee "$logfile"
-
-  grep -q "NUMA_EMU_DONE mode=$mode fails=0" "$logfile" || {
-    echo "FAIL: scenario $mode did not complete cleanly (see $logfile)"
-    exit 1
-  }
-  python3 - "$logfile" <<'PY'
-import json, sys
-for line in open(sys.argv[1]):
-    if line.startswith("JSON_LINE_"):
-        payload = line.split("=", 1)[1].strip()
-        json.loads(payload)
-print("JSON validation OK:", sys.argv[1])
-PY
-}
-
-# Сценарий 1: 2 узла (node 0: CPUs 0-1, node 1: CPUs 2-3), + seccomp + pin-to-1-node + max-mem=1
-run_vm "2node" \
-  -smp 4,sockets=2,cores=2 -m 1G \
-  -object memory-backend-ram,size=512M,id=m0 \
-  -object memory-backend-ram,size=512M,id=m1 \
-  -numa node,nodeid=0,cpus=0-1,memdev=m0 \
-  -numa node,nodeid=1,cpus=2-3,memdev=m1 \
-  -numa dist,src=0,dst=1,val=25
-
-# Сценарий 2: 4 узла (матрица 4x4, медиана 4 local + 12 remote ячеек)
-run_vm "4node" \
-  -smp 4,sockets=4,cores=1 -m 1G \
-  -object memory-backend-ram,size=256M,id=m0 \
-  -object memory-backend-ram,size=256M,id=m1 \
-  -object memory-backend-ram,size=256M,id=m2 \
-  -object memory-backend-ram,size=256M,id=m3 \
-  -numa node,nodeid=0,cpus=0,memdev=m0 \
-  -numa node,nodeid=1,cpus=1,memdev=m1 \
-  -numa node,nodeid=2,cpus=2,memdev=m2 \
-  -numa node,nodeid=3,cpus=3,memdev=m3 \
-  -numa dist,src=0,dst=1,val=15 -numa dist,src=0,dst=2,val=25 -numa dist,src=0,dst=3,val=40 \
-  -numa dist,src=1,dst=2,val=20 -numa dist,src=1,dst=3,val=35 \
-  -numa dist,src=2,dst=3,val=15
-
-# Сценарий 3: разреженные ID + CPU-less узел (node 0: CPUs 0-1, node 1: 0 CPU, node 2: CPUs 2-3)
-run_vm "sparse_cpuless" \
-  -smp 4,sockets=2,cores=2 -m 1536M \
-  -object memory-backend-ram,size=512M,id=m0 \
-  -object memory-backend-ram,size=512M,id=m1 \
-  -object memory-backend-ram,size=512M,id=m2 \
-  -numa node,nodeid=0,cpus=0-1,memdev=m0 \
-  -numa node,nodeid=1,memdev=m1 \
-  -numa node,nodeid=2,cpus=2-3,memdev=m2
-
-echo "ALL FAKE-NUMA SCENARIOS PASSED. Logs in $RDIR/"
