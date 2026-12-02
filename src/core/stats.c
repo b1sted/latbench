@@ -628,8 +628,6 @@ static bool stats_find_gradual(const double *values, size_t begin, size_t end, d
 
     if (found) {
         *boundary_out = best;
-    }
-    if (found) {
         return true;
     }
 
