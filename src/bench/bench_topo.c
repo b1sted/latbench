@@ -1037,6 +1037,7 @@ static lb_status_t topo_pp_matrix(const lb_cfg_t *cfg, bool cas_mode)
     if (status != LB_STATUS_OK || count < 2u) {
         tty_header(cfg, "topo pingpong: skipped (need at least 2 available CPUs, found %zu)",
                    count);
+        tty_csv_row(cfg, "topo,pingpong,status,skipped");
         tty_json_printf(cfg,
                         "{\"module\":\"topo\",\"subtest\":\"pingpong\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
@@ -1160,6 +1161,7 @@ lb_status_t topo_pingpong_run(const lb_cfg_t *cfg)
     if (pal_cpu_count() < 2u) {
         tty_header(cfg, "topo pingpong: skipped (need at least 2 CPUs, found %" PRIu32 ")",
                    pal_cpu_count());
+        tty_csv_row(cfg, "topo,pingpong,status,skipped");
         tty_json_printf(cfg,
                         "{\"module\":\"topo\",\"subtest\":\"pingpong\",\"status\":\"skipped\"}\n");
         return LB_STATUS_OK;
