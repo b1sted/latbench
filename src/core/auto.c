@@ -262,6 +262,8 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     if (p->numa_nodes >= 2u && p->numa_remote_ns > 0.0) {
         tty_kv(cfg, "NUMA local/remote", "%.1f / %.1f ns (%" PRIu32 " nodes)", p->numa_local_ns,
                p->numa_remote_ns, p->numa_nodes);
+    } else if (p->numa_nodes >= 2u) {
+        tty_kv(cfg, "NUMA local/remote", "skipped (unsupported)");
     } else {
         tty_kv(cfg, "NUMA local/remote", "skipped (single node)");
     }
