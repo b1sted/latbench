@@ -26,6 +26,7 @@ static void test_mem_line_estimator(void)
     static const double LINE_32B[6] = {10.0, 10.0, 20.0, 20.5, 20.2, 20.1};
     static const double FLAT[6] = {10.0, 10.1, 10.0, 10.2, 10.1, 10.0};
     static const double SPIKE[6] = {10.0, 10.0, 10.0, 15.0, 10.0, 10.0};
+    static const double MT6897_8B_BURST[6] = {110.6, 170.7, 171.7, 175.4, 178.0, 179.7};
 
     check_true(mem_line_estimate_p10(RISCV_64B, STEPS, 6u) == 64u,
                "mem_line detects 64 B cache line");
@@ -36,6 +37,8 @@ static void test_mem_line_estimator(void)
     check_true(mem_line_estimate_p10(FLAT, STEPS, 6u) == 0u, "mem_line rejects flat latency curve");
     check_true(mem_line_estimate_p10(SPIKE, STEPS, 6u) == 0u,
                "mem_line rejects single unsustained spike");
+    check_true(mem_line_estimate_p10(MT6897_8B_BURST, STEPS, 6u) == 0u,
+               "mem_line ignores 8B->16B burst jump when 16B->32B is flat");
     check_true(mem_line_estimate_p10(NULL, STEPS, 6u) == 0u, "mem_line rejects NULL latencies");
     check_true(mem_line_estimate_p10(RISCV_64B, NULL, 6u) == 0u, "mem_line rejects NULL steps");
     check_true(mem_line_estimate_p10(RISCV_64B, STEPS, 0u) == 0u, "mem_line rejects zero count");

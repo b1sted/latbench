@@ -638,10 +638,15 @@ size_t mem_line_estimate_p10(const double *p10_ns, const size_t *steps, size_t c
         if (steps[index] > 128u) {
             continue;
         }
-        if (!(p10 >= (base * MEM_LINE_JUMP_RATIO))) {
+        if (!(p10_ns[index - 1u] > 0.0)) {
             continue;
         }
-        if ((p10 - base) < MEM_LINE_JUMP_MIN_NS) {
+        if (!(p10 >= (base * MEM_LINE_JUMP_RATIO)) ||
+            !(p10 >= (p10_ns[index - 1u] * MEM_LINE_JUMP_RATIO))) {
+            continue;
+        }
+        if ((p10 - base) < MEM_LINE_JUMP_MIN_NS ||
+            (p10 - p10_ns[index - 1u]) < MEM_LINE_JUMP_MIN_NS) {
             continue;
         }
         if ((index + 1u) < count && !(p10_ns[index + 1u] >= (base * MEM_LINE_SUSTAIN_RATIO))) {
