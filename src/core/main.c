@@ -18,7 +18,7 @@
 #include "util.h"
 
 #ifndef LB_VERSION
-#define LB_VERSION "0.3.0"
+#define LB_VERSION "0.3.1"
 #endif
 
 #define LB_SELFTEST_MAX_NODES 4096u
@@ -101,8 +101,10 @@ static double lb_selftest_median(const double *values, size_t count)
 static bool lb_selftest_sattolo_check(const lb_cfg_t *cfg)
 {
     static const size_t LB_SELFTEST_SIZES[] = {1u, 2u, 3u, 16u, 257u, 4096u};
-    size_t indices[LB_SELFTEST_MAX_NODES] = {0};
-    uint8_t seen[LB_SELFTEST_MAX_NODES] = {0};
+    /* Selftest scratch lives in BSS: these functions are single-threaded and
+     * tools/perf/budget.sh enforces a small stack ceiling. */
+    static size_t indices[LB_SELFTEST_MAX_NODES] = {0};
+    static uint8_t seen[LB_SELFTEST_MAX_NODES] = {0};
     bool ok = true;
     size_t size_index = 0u;
 
@@ -159,7 +161,8 @@ static bool lb_selftest_sattolo_check(const lb_cfg_t *cfg)
 
 static bool lb_selftest_build_chain(lb_selftest_node_t *nodes, size_t count)
 {
-    size_t order[LB_SELFTEST_MAX_NODES] = {0};
+    /* See lb_selftest_sattolo_check: keep the scratch array off the stack. */
+    static size_t order[LB_SELFTEST_MAX_NODES] = {0};
     size_t i = 0u;
 
     if (nodes == NULL || count == 0u || count > LB_SELFTEST_MAX_NODES) {

@@ -250,13 +250,13 @@ it locally:
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./latbench_0.3.0_*.deb
+sudo apt install ./latbench_0.3.1_*.deb
 
 # Fedora / RHEL / openSUSE
-sudo dnf install ./latbench-0.3.0.*.rpm
+sudo dnf install ./latbench-0.3.1.*.rpm
 
 # Arch Linux
-sudo pacman -U ./latbench-0.3.0-*.pkg.tar.zst
+sudo pacman -U ./latbench-0.3.1-*.pkg.tar.zst
 ```
 
 </details>
@@ -286,7 +286,7 @@ confused with the native Linux packages, while the installed package name is
 `latbench`:
 
 ```bash
-pkg install ./latbench-termux_0.3.0_*.deb
+pkg install ./latbench-termux_0.3.1_*.deb
 ```
 
 </details>
@@ -348,6 +348,9 @@ make test           # unit tests + -O2 selftest
 make leaks          # AddressSanitizer/UBSan run with bounded test buffers
 make lint           # style, format, clang-tidy, and cppcheck (when installed)
 make STATIC=1       # self-contained static binary (Linux only)
+make budget         # resource ceilings: size, stack, RSS, runtime, threads
+make stack-usage    # emit -fstack-usage reports for budget.sh
+make prof           # -O2 -g profiling binary in build/bin/latbench-prof
 ```
 
 Override the version at build time with `make VERSION=<version>`; release
@@ -386,7 +389,7 @@ The full option list:
 
 ```bash
 ./build/bin/latbench -V
-# latbench v0.3.0 (x86_64)
+# latbench v0.3.1 (x86_64)
 ```
 
 `make test` runs the unit tests and then executes `./build/bin/latbench selftest`
@@ -396,6 +399,23 @@ tests under AddressSanitizer and UndefinedBehaviorSanitizer.
 
 The `Tests and Linters` GitHub Actions workflow runs `make test`, the QEMU
 cross-architecture self-tests, `make leaks`, and `make lint`.
+
+### Verification harnesses
+
+Additional end-to-end harnesses live under `tools/` and write their reports to
+the git-ignored `results/` directory:
+
+| Harness | Purpose |
+| --- | --- |
+| `tools/verify/linux.sh` | Full Linux build/test matrix, CLI contract, every probe, CPU clusters, NUMA checks, and resource budgets. |
+| `tools/perf/budget.sh` | Deterministic resource ceilings: binary size, stack usage, `auto` RSS/runtime, and DRAM workers. |
+| `tools/perf/profile.sh` | Developer-only `perf`/`stat`/Massif profiles for the `-O2 -g` profiling binary. |
+| `tools/verify/fake-numa.sh` | Synthetic 2- and 4-node NUMA topologies under QEMU, including seccomp and single-node pinning edges. |
+| `tools/verify/riscv64.sh` | Smoke, live-calibration, and full-verification profiles used by the manual RISC-V workflows. |
+| `tools/luckfox/build.sh` | Static ARMv7/uClibc cross-build bundle for the Luckfox Pico Plus. |
+| `tools/luckfox/run-remote.sh` | Upload the bundle and run the complete suite on the board over SSH. |
+
+See [`tools/README.md`](tools/README.md) for requirements and usage.
 
 The manual `RISC-V 64 Live Calibration` workflow (`riscv64.yml`) runs the same
 strict build and tests on RISE RISC-V Runners (`ubuntu-24.04-riscv`). It can
@@ -413,6 +433,9 @@ JSON form. The `RISC-V 64 Full Verification & Benchmarks` workflow
 probe with text, CSV, and JSON output, the `taskset` edge matrices, and uploads
 the reports. Its `run_clang`, `run_leaks`, and `run_all_probes` boolean inputs
 default to `true`.
+
+All three workflows delegate their checks to `tools/verify/riscv64.sh`, so the
+same `smoke`, `live`, and `full` profiles can be run locally on a RISC-V host.
 
 GitHub only registers a `workflow_dispatch` workflow from the default branch
 (`main`), so commit the workflow files there before the first dispatch. The

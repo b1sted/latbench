@@ -42,76 +42,18 @@ jobs:
             sudo apt-get install -y --no-install-recommends build-essential
           fi
 
-      - name: Build & strict tests
-        run: make clean && make style-check && make dev && make test
-
-      - name: Collect host environment info
-        run: |
-          set -eu
-          mkdir -p build
-          {
-            echo "=== uname ==="
-            uname -a
-            echo "=== compiler ==="
-            cc --version
-            echo "=== lscpu ==="
-            lscpu || true
-            echo "=== THP ==="
-            cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo "thp: unavailable"
-            echo "=== /proc/swaps ==="
-            cat /proc/swaps 2>/dev/null || echo "swaps: unavailable"
-          } > build/riscv64-env.txt
-
-      - name: Optional ASan/UBSan (make leaks)
-        if: ${{ inputs.run_leaks }}
-        run: make leaks
-
-      - name: Optional live auto calibration
-        if: ${{ inputs.run_auto }}
-        run: |
-          set -eu
-          {
-            ./build/bin/latbench -V
-            ./build/bin/latbench sys info --no-color
-            ./build/bin/latbench sys timer --no-color
-            ./build/bin/latbench auto --no-color
-          } > build/riscv64-auto.txt 2>&1
-          ./build/bin/latbench auto --csv > build/riscv64-passport.csv
-
-      - name: Optional standalone v0.2 probes
-        if: ${{ inputs.run_extra }}
-        run: |
-          set -eu
-          OUT="build/riscv64-extra.txt"
-          : > "$OUT"
-          for probe in \
-            "mem size" \
-            "mem line" \
-            "core stlf" \
-            "branch rsb" \
-            "branch btb" \
-            "dram lat" \
-            "dram bw" \
-            "dram bw --threads 2" \
-            "dram row" \
-            "topo falseshare" \
-            "topo pingpong --mode flag" \
-            "topo pingpong --mode cas" \
-            "os swap"; do
-            echo "=== latbench $probe ===" >> "$OUT"
-            # shellcheck disable=SC2086
-            ./build/bin/latbench $probe --no-color >> "$OUT" 2>&1
-          done
-          if command -v taskset >/dev/null 2>&1; then
-            echo "=== sparse cpuset (0,2): topo pingpong ===" >> "$OUT"
-            taskset -c 0,2 ./build/bin/latbench topo pingpong --no-color >> "$OUT" 2>&1
-          fi
+      - name: Run live calibration
+        env:
+          RUN_AUTO: ${{ inputs.run_auto }}
+          RUN_EXTRA: ${{ inputs.run_extra }}
+          RUN_LEAKS: ${{ inputs.run_leaks }}
+        run: tools/verify/riscv64.sh live
 
       - name: Write job summary
         if: always()
         run: |
           set -eu
-          for f in build/riscv64-env.txt build/riscv64-auto.txt; do
+          for f in results/riscv64-live/env.txt results/riscv64-live/auto.txt; do
             if [ -f "$f" ]; then
               {
                 echo "### $f"
@@ -121,22 +63,22 @@ jobs:
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           done
-          if [ -s build/riscv64-extra.txt ]; then
+          if [ -s results/riscv64-live/extra.txt ]; then
             {
-              echo "<details><summary>Standalone v0.2 probes (riscv64-extra.txt)</summary>"
+              echo "<details><summary>Standalone v0.2 probes (extra.txt)</summary>"
               echo ""
               echo '```text'
-              cat build/riscv64-extra.txt
+              cat results/riscv64-live/extra.txt
               echo '```'
               echo "</details>"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ -s build/riscv64-passport.csv ]; then
+          if [ -s results/riscv64-live/passport.csv ]; then
             {
               echo "<details><summary>Passport CSV</summary>"
               echo ""
               echo '```csv'
-              cat build/riscv64-passport.csv
+              cat results/riscv64-live/passport.csv
               echo '```'
               echo "</details>"
             } >> "$GITHUB_STEP_SUMMARY"
@@ -149,7 +91,7 @@ jobs:
           name: riscv64-calibration-${{ github.run_number }}
           if-no-files-found: ignore
           path: |
-            build/riscv64-env.txt
-            build/riscv64-auto.txt
-            build/riscv64-passport.csv
-            build/riscv64-extra.txt
+            results/riscv64-live/env.txt
+            results/riscv64-live/auto.txt
+            results/riscv64-live/passport.csv
+            results/riscv64-live/extra.txt
