@@ -235,6 +235,10 @@ static void test_core_rob_estimator(void)
         264.50, 370.59, 486.82, 500.71, 510.70,  547.05,  580.30,  625.43,
         665.42, 753.10, 825.48, 882.23, 1560.21, 1600.60, 1655.06, 1817.03,
     };
+    static const double X4_OSCILLATION[16] = {
+        68.68,  66.35, 66.39, 98.00,  102.00, 70.96,  120.31, 79.91,
+        126.06, 81.14, 85.09, 142.14, 118.55, 130.34, 143.60, 204.77,
+    };
     size_t rob = 0u;
 
     check_true(core_rob_detect(OPS, SKYLAKE, 16u, &rob) && rob == 236u,
@@ -249,6 +253,8 @@ static void test_core_rob_estimator(void)
                "core_rob rejects linear cache-resident filler ramp");
     check_true(!core_rob_detect(OPS, IN_ORDER_STEP, 16u, &rob),
                "core_rob rejects noisy in-order curve");
+    check_true(core_rob_detect(OPS, X4_OSCILLATION, 16u, &rob) && rob == 460u,
+               "core_rob ignores transient prefetcher spikes before real ROB cliff");
     check_true(!core_rob_detect(OPS, FLAT, 16u, &rob), "core_rob rejects flat curve");
     check_true(!core_rob_detect(NULL, FLAT, 16u, &rob), "core_rob rejects NULL ops");
     check_true(!core_rob_detect(OPS, NULL, 16u, &rob), "core_rob rejects NULL latencies");
