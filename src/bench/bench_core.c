@@ -79,7 +79,7 @@
 #define CORE_ROB_MIN_NODES 256u
 #define CORE_ROB_PAIRS UINT64_C(393216)
 #define CORE_ROB_FAST_PAIRS UINT64_C(262144)
-#define CORE_ROB_REPEATS 2u
+#define CORE_ROB_REPEATS 3u
 #define CORE_ROB_CHUNK_OPS 32u
 #define CORE_ROB_POINTS 16u
 #define CORE_ROB_OVERHEAD_OPS 12u
@@ -1465,16 +1465,26 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
         const double prev = ns_per_pair[i - 1u];
         const double cur = ns_per_pair[i];
         const double next = ns_per_pair[i + 1u];
+        bool sustained = true;
+        size_t tail = 0u;
 
         if (prev <= 0.0) {
             continue;
         }
-        if (prev <= (base_ns * 1.60) && cur >= (prev * 1.35) && cur >= (base_ns * 1.35) &&
+        if (prev <= (base_ns * 1.45) && cur >= (prev * 1.35) && cur >= (base_ns * 1.35) &&
             next >= (base_ns * 1.30)) {
-            if (rob_out != NULL) {
-                *rob_out = ops[i];
+            for (tail = i + 2u; tail < count; tail++) {
+                if (ns_per_pair[tail] < (base_ns * 1.25)) {
+                    sustained = false;
+                    break;
+                }
             }
-            return true;
+            if (sustained) {
+                if (rob_out != NULL) {
+                    *rob_out = ops[i];
+                }
+                return true;
+            }
         }
     }
     return false;
