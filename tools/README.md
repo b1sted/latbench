@@ -50,6 +50,30 @@ cached in `results/.cache/numa-qemu/`. Reports go to `results/fake-numa/`.
 `verify/numa-init.c` is the PID 1 init process and pinning/seccomp helper that
 the harness compiles into the initramfs.
 
+## RISC-V 64
+
+### `verify/riscv64.sh`
+
+Runs the profiles used by the manual RISC-V workflows:
+
+- `smoke` — style, strict build, release build, unit tests, and a quick
+  CLI/auto smoke matrix.
+- `live` — build and strict tests, environment report, optional ASan/UBSan,
+  optional auto calibration, and optional standalone probes.
+- `full` — full build matrix, ASan/UBSan, CLI contract, auto profiles, all
+  probes, CSV/JSON validation, `taskset`, and boundary flags.
+
+```sh
+tools/verify/riscv64.sh smoke
+RUN_AUTO=false tools/verify/riscv64.sh live
+RUN_LEAKS=false RUN_ALL_PROBES=false tools/verify/riscv64.sh full
+```
+
+The optional stages can also be controlled with `--clang`/`--no-clang`,
+`--leaks`/`--no-leaks`, `--all-probes`/`--no-all-probes`,
+`--auto`/`--no-auto`, and `--extra`/`--no-extra`. Reports go to
+`results/riscv64-<profile>/`.
+
 ## Luckfox Pico Plus
 
 ### `luckfox/build.sh`
