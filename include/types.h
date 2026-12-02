@@ -91,7 +91,9 @@ typedef struct lb_passport_t {
     double stlf_stall_ns;
     const char *stlf_variant;
     uint64_t rsb_frames;
+    bool rsb_beyond;
     uint64_t btb_targets;
+    bool btb_beyond;
     double mispredict_ns;
 
     double dram_read_gibs;

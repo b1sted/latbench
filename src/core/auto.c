@@ -222,12 +222,12 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
         tty_kv(cfg, "STLF stall", "not detected");
     }
     if (p->rsb_frames > 0u) {
-        tty_kv(cfg, "RSB est.", "~%" PRIu64 " frames", p->rsb_frames);
+        tty_kv(cfg, "RSB est.", "%s%" PRIu64 " frames", p->rsb_beyond ? ">" : "~", p->rsb_frames);
     } else {
         tty_kv(cfg, "RSB est.", "not detected");
     }
     if (p->btb_targets > 0u) {
-        tty_kv(cfg, "BTB est.", "~%" PRIu64 " targets", p->btb_targets);
+        tty_kv(cfg, "BTB est.", "%s%" PRIu64 " targets", p->btb_beyond ? ">" : "~", p->btb_targets);
     } else {
         tty_kv(cfg, "BTB est.", "not detected");
     }
