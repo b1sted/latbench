@@ -82,7 +82,6 @@ typedef struct dram_node_t {
 typedef struct dram_bw_shared_t {
     uint32_t ready;
     uint32_t go;
-    uint32_t done;
 } dram_bw_shared_t;
 
 /* One worker's slice of the arena for read, write, or copy. */
@@ -92,6 +91,7 @@ typedef struct dram_bw_ctx_t {
     size_t words;
     uint64_t seed;
     uint32_t pattern;
+    uint64_t end_ns;
     dram_bw_shared_t *shared;
 } dram_bw_ctx_t;
 
@@ -261,7 +261,7 @@ static void dram_bw_worker(void *arg)
     }
 
     dram_bw_worker_pass(ctx);
-    (void)pal_atomic_fetch_add_u32(&shared->done, 1u);
+    ctx->end_ns = pal_now_ns();
 }
 
 static void dram_bw_setup_ctxs(dram_bw_ctx_t *ctxs, uint32_t mt_threads, uint32_t pattern,
@@ -277,6 +277,7 @@ static void dram_bw_setup_ctxs(dram_bw_ctx_t *ctxs, uint32_t mt_threads, uint32_
         ctxs[t].words = slice_words;
         ctxs[t].seed = seed;
         ctxs[t].pattern = pattern;
+        ctxs[t].end_ns = 0u;
         ctxs[t].shared = NULL;
 
         if (pattern == DRAM_BW_PATTERN_READ) {
@@ -292,9 +293,8 @@ static void dram_bw_setup_ctxs(dram_bw_ctx_t *ctxs, uint32_t mt_threads, uint32_
 
 /*
  * Run one multi-threaded bandwidth sample. Workers warm their slice and then
- * block on the start gate, so the timed window contains only the memory
- * traffic. The end timestamp is taken before join() to keep thread teardown
- * out of the reported bandwidth.
+ * block on the start gate. Joining immediately lets the main thread sleep in
+ * the kernel instead of competing for a core under tight cpusets (taskset).
  */
 static lb_status_t dram_bw_mt_measure(dram_bw_ctx_t *ctxs, pal_thread_t **threads,
                                       uint32_t mt_threads, size_t slice_words, const int32_t *cpus,
@@ -335,10 +335,15 @@ static lb_status_t dram_bw_mt_measure(dram_bw_ctx_t *ctxs, pal_thread_t **thread
 
     begin = pal_now_ns();
     pal_atomic_store_u32(&shared.go, 1u);
-    while (pal_atomic_load_u32(&shared.done) < mt_threads) {
-        /* Wait for every worker to finish its slice. */
+    for (t = 0u; t < spawned; t++) {
+        if (pal_thread_join(threads[t]) != LB_STATUS_OK) {
+            status = LB_STATUS_ERROR;
+        }
+        threads[t] = NULL;
+        if (ctxs[t].end_ns > end) {
+            end = ctxs[t].end_ns;
+        }
     }
-    end = pal_now_ns();
     if (end <= begin) {
         end = begin + 1u;
     }
@@ -350,8 +355,10 @@ release:
         pal_atomic_store_u32(&shared.go, 1u);
     }
     for (t = 0u; t < spawned; t++) {
-        (void)pal_thread_join(threads[t]);
-        threads[t] = NULL;
+        if (threads[t] != NULL) {
+            (void)pal_thread_join(threads[t]);
+            threads[t] = NULL;
+        }
     }
     return status;
 }

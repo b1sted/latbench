@@ -57,7 +57,6 @@ typedef struct numa_dist_ctx_t {
 typedef struct numa_bw_shared_t {
     uint32_t ready;
     uint32_t go;
-    uint32_t done;
 } numa_bw_shared_t;
 
 typedef struct numa_bw_ctx_t {
@@ -66,6 +65,7 @@ typedef struct numa_bw_ctx_t {
     size_t words;
     uint64_t seed;
     bool is_write;
+    uint64_t end_ns;
     numa_bw_shared_t *shared;
 } numa_bw_ctx_t;
 
@@ -399,7 +399,7 @@ static void numa_bw_worker(void *arg)
     } else {
         (void)numa_bw_read(ctx->src, ctx->words);
     }
-    (void)pal_atomic_fetch_add_u32(&shared->done, 1u);
+    ctx->end_ns = pal_now_ns();
 }
 
 /* cppcheck-suppress constParameterCallback */
@@ -444,6 +444,7 @@ static lb_status_t numa_bw_measure_pair(const pal_numa_node_t *cpu_node, const p
         ctxs[t].words = slice_words;
         ctxs[t].seed = UINT64_C(0x517cc1b727220a95) ^ (uint64_t)t;
         ctxs[t].is_write = is_write;
+        ctxs[t].end_ns = 0u;
         /* cppcheck-suppress autoVariables */
         ctxs[t].shared = &shared;
         threads[t] = pal_thread_spawn(numa_bw_worker, &ctxs[t], pin_cpu, true);
@@ -468,10 +469,15 @@ static lb_status_t numa_bw_measure_pair(const pal_numa_node_t *cpu_node, const p
 
     begin = pal_now_ns();
     pal_atomic_store_u32(&shared.go, 1u);
-    while (pal_atomic_load_u32(&shared.done) < thread_count) {
-        /* Wait for every worker to finish its slice. */
+    for (t = 0u; t < spawned; t++) {
+        if (pal_thread_join(threads[t]) != LB_STATUS_OK) {
+            status = LB_STATUS_ERROR;
+        }
+        threads[t] = NULL;
+        if (ctxs[t].end_ns > end) {
+            end = ctxs[t].end_ns;
+        }
     }
-    end = pal_now_ns();
     if (end <= begin) {
         end = begin + 1u;
     }
@@ -482,8 +488,10 @@ release:
         pal_atomic_store_u32(&shared.go, 1u);
     }
     for (t = 0u; t < spawned; t++) {
-        (void)pal_thread_join(threads[t]);
-        threads[t] = NULL;
+        if (threads[t] != NULL) {
+            (void)pal_thread_join(threads[t]);
+            threads[t] = NULL;
+        }
     }
     return status;
 }
