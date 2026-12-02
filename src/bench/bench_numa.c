@@ -265,6 +265,9 @@ lb_status_t numa_dist_run(const lb_cfg_t *cfg)
         tty_kv(cfg, "Nodes", "%zu active", active_count);
         tty_kv(cfg, "Arena per node", "%s (%zu nodes)", human, node_count);
         tty_kv(cfg, "Accesses / repeats", "%" PRIu64 " / %zu", accesses, repeats);
+        if (arena_bytes < (size_t)(UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024))) {
+            tty_warn("numa dist: per-node arena (%s) may fit in L3 cache", human);
+        }
     }
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
