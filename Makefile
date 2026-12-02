@@ -71,14 +71,18 @@ RELEASE_OBJDIR := $(OBJ_DIR)/rel
 DEV_OBJDIR := $(OBJ_DIR)/dev
 LEAKS_OBJDIR := $(OBJ_DIR)/asan
 STACK_OBJDIR := $(OBJ_DIR)/stack
+PROF_OBJDIR := $(OBJ_DIR)/prof
 RELEASE_OBJS := $(SRCS:%.c=$(RELEASE_OBJDIR)/%.o)
 DEV_OBJS := $(SRCS:%.c=$(DEV_OBJDIR)/%.o)
 LEAKS_OBJS := $(SRCS:%.c=$(LEAKS_OBJDIR)/%.o)
 STACK_OBJS := $(SRCS:%.c=$(STACK_OBJDIR)/%.o)
+PROF_OBJS := $(SRCS:%.c=$(PROF_OBJDIR)/%.o)
+PROF_CFLAGS := $(COMMON_CFLAGS) -O2 -g -fno-omit-frame-pointer
 
 BIN := $(BIN_DIR)/latbench
 DEV_BIN := $(BIN_DIR)/latbench-dev
 LEAKS_BIN := $(BIN_DIR)/latbench-asan
+PROF_BIN := $(BIN_DIR)/latbench-prof
 
 PLATFORM_RELEASE_OBJS := $(PLATFORM_SRCS:%.c=$(RELEASE_OBJDIR)/%.o)
 PLATFORM_LEAKS_OBJS := $(PLATFORM_SRCS:%.c=$(LEAKS_OBJDIR)/%.o)
@@ -108,7 +112,7 @@ ifeq ($(STATIC),1)
 endif
 
 .PHONY: all dev leaks test lint format format-check style-check clean \
-	budget stack-usage
+	budget stack-usage prof
 
 all: $(BIN)
 
@@ -125,6 +129,12 @@ $(DEV_BIN): $(DEV_OBJS)
 $(LEAKS_BIN): $(LEAKS_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) $(LEAKS_LDFLAGS) $^ $(LDLIBS) -o $@
+
+$(PROF_BIN): $(PROF_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+prof: $(PROF_BIN)
 
 $(RELEASE_OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -143,6 +153,10 @@ $(LEAKS_OBJDIR)/%.o: %.c
 $(STACK_OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(RELEASE_CFLAGS) -fstack-usage $(CFLAGS) $(CPPFLAGS) -Iinclude -MMD -MP -c $< -o $@
+
+$(PROF_OBJDIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(PROF_CFLAGS) $(CFLAGS) $(CPPFLAGS) -Iinclude -MMD -MP -c $< -o $@
 
 stack-usage: $(STACK_OBJS)
 	@echo "stack-usage: reports written under $(STACK_OBJDIR)"
@@ -239,5 +253,5 @@ clean:
 	rm -f latbench latbench-dev latbench-asan
 
 -include $(RELEASE_OBJS:.o=.d) $(DEV_OBJS:.o=.d) $(LEAKS_OBJS:.o=.d) \
-	$(STACK_OBJS:.o=.d) \
+	$(STACK_OBJS:.o=.d) $(PROF_OBJS:.o=.d) \
 	$(TEST_RELEASE_OBJS:.o=.d) $(TEST_LEAKS_OBJS:.o=.d)

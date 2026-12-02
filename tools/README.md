@@ -111,6 +111,27 @@ under `build/obj/stack/`.
 Requirements: Linux or macOS, GNU `make`, a C compiler, and Python 3 (for
 peak-RSS measurement). `--static` is Linux-only.
 
+## Profiling
+
+### `perf/profile.sh`
+
+Builds `build/bin/latbench-prof` (`-O2 -g -fno-omit-frame-pointer`) and runs a
+developer-selected profiler:
+
+```sh
+tools/perf/profile.sh                       # perf record (default)
+tools/perf/profile.sh --stat                # hardware counters
+tools/perf/profile.sh --massif              # Valgrind Massif
+tools/perf/profile.sh --all
+tools/perf/profile.sh --stat -- dram bw --threads 4 --max-mem 8
+```
+
+This is not a CI gate and not a license to rewrite measurement loops: a
+profile of `auto` is dominated by intentional cache and DRAM misses. Use it
+for setup/teardown, statistics, and formatting paths, or to understand a
+specific probe. `perf` may need `kernel.perf_event_paranoid <= 1`; `massif`
+needs Valgrind. Reports go to `results/perf-<host>-<arch>/profiles/`.
+
 ## Repository checks
 
 ### `style-check.sh`

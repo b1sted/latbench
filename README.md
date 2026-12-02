@@ -350,6 +350,7 @@ make lint           # style, format, clang-tidy, and cppcheck (when installed)
 make STATIC=1       # self-contained static binary (Linux only)
 make budget         # resource ceilings: size, stack, RSS, runtime, threads
 make stack-usage    # emit -fstack-usage reports for budget.sh
+make prof           # -O2 -g profiling binary in build/bin/latbench-prof
 ```
 
 Override the version at build time with `make VERSION=<version>`; release
@@ -408,6 +409,7 @@ the git-ignored `results/` directory:
 | --- | --- |
 | `tools/verify/linux.sh` | Full Linux build/test matrix, CLI contract, every probe, CPU clusters, NUMA checks, and resource budgets. |
 | `tools/perf/budget.sh` | Deterministic resource ceilings: binary size, stack usage, `auto` RSS/runtime, and DRAM workers. |
+| `tools/perf/profile.sh` | Developer-only `perf`/`stat`/Massif profiles for the `-O2 -g` profiling binary. |
 | `tools/verify/fake-numa.sh` | Synthetic 2- and 4-node NUMA topologies under QEMU, including seccomp and single-node pinning edges. |
 | `tools/luckfox/build.sh` | Static ARMv7/uClibc cross-build bundle for the Luckfox Pico Plus. |
 | `tools/luckfox/run-remote.sh` | Upload the bundle and run the complete suite on the board over SSH. |
