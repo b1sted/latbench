@@ -129,7 +129,7 @@ run_host_mode() {
 
 # QEMU mode: build a static bundle and boot it in a minimal initramfs.
 run_qemu_mode() {
-    local tool base_url kernel tmp ov mode
+    local tool base_url kernel tmp
     local -a accel_args
     local batch_val
 
