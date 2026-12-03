@@ -75,6 +75,16 @@ static const lb_subtest_t OS_SUBTESTS[] = {
     {"sched", "scheduler preemption jitter and quantum noise", os_sched_run},
 };
 
+static const lb_subtest_t IPC_SUBTESTS[] = {
+    {"sync", "uncontended lock/unlock and contended two-thread handoff cost", ipc_sync_run},
+    {"msg", "1 B, 4 KiB, and 64 KiB message latency and throughput", ipc_msg_run},
+};
+
+static const lb_subtest_t IO_SUBTESTS[] = {
+    {"read", "direct and cached 4 KiB random-read latency", io_read_run},
+    {"fsync", "fsync, fdatasync/F_FULLFSYNC, and pwrite durability latency", io_fsync_run},
+};
+
 static const lb_subtest_t NUMA_SUBTESTS[] = {
     {"dist", "local versus cross-node NUMA memory latency matrix", numa_dist_run},
     {"bw", "local versus cross-node NUMA read and write bandwidth", numa_bw_run},
@@ -95,6 +105,10 @@ static const lb_module_t BENCH_MODULES[] = {
      LB_ARRAY_SIZE(TOPO_SUBTESTS)},
     {"os", "syscall, context switch, shootdown, fork, signal, and sleep probes", OS_SUBTESTS,
      LB_ARRAY_SIZE(OS_SUBTESTS)},
+    {"ipc", "synchronization primitives and message-transport latency", IPC_SUBTESTS,
+     LB_ARRAY_SIZE(IPC_SUBTESTS)},
+    {"io", "filesystem read latency and durability sync cost", IO_SUBTESTS,
+     LB_ARRAY_SIZE(IO_SUBTESTS)},
     {"numa", "NUMA node latency and cross-node bandwidth", NUMA_SUBTESTS,
      LB_ARRAY_SIZE(NUMA_SUBTESTS)},
 };
@@ -218,6 +232,7 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
     int positional_count = 0;
     int i = 0;
     bool threads_set = false;
+    bool io_dir_set = false;
 
     if (cfg == NULL || out == NULL || argc < 0 || (argc > 0 && argv == NULL)) {
         return LB_STATUS_INVALID_ARG;
@@ -310,7 +325,8 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
 
         if (strcmp(arg, "--cpu") == 0 || strcmp(arg, "--qos") == 0 ||
             strcmp(arg, "--max-mem") == 0 || strcmp(arg, "--batch-ms") == 0 ||
-            strcmp(arg, "--cool-ms") == 0 || strcmp(arg, "--threads") == 0) {
+            strcmp(arg, "--cool-ms") == 0 || strcmp(arg, "--threads") == 0 ||
+            strcmp(arg, "--io-dir") == 0) {
             const char *value = NULL;
 
             if (i + 1 >= argc || argv[i + 1] == NULL) {
@@ -345,6 +361,13 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
                     return LB_STATUS_INVALID_ARG;
                 }
                 threads_set = true;
+            } else if (strcmp(arg, "--io-dir") == 0) {
+                if (value[0] == '\0') {
+                    tty_err("invalid value for --io-dir: path must not be empty");
+                    return LB_STATUS_INVALID_ARG;
+                }
+                cfg->io_dir = value;
+                io_dir_set = true;
             } else {
                 if (parse_u32_option(arg, value, &cfg->cool_ms) != LB_STATUS_OK) {
                     return LB_STATUS_INVALID_ARG;
@@ -384,6 +407,15 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
 
         if (!is_dram_bw && !is_numa_bw) {
             tty_err("--threads is only valid for 'dram bw' and 'numa bw'");
+            return LB_STATUS_INVALID_ARG;
+        }
+    }
+
+    if (io_dir_set && !out->show_help) {
+        const bool is_io = (positionals[0] != NULL && strcmp(positionals[0], "io") == 0);
+
+        if (!is_io) {
+            tty_err("--io-dir is only valid for the 'io' module");
             return LB_STATUS_INVALID_ARG;
         }
     }
