@@ -40,8 +40,9 @@ typedef struct lb_cfg_t {
     uint32_t batch_ms;
     uint32_t cool_ms;
     bool no_thp;
-    bool thp_set;     /* true when --thp or --no-thp was given explicitly */
-    uint32_t threads; /* 0 = auto, >= 1 = explicit */
+    bool thp_set;       /* true when --thp or --no-thp was given explicitly */
+    uint32_t threads;   /* 0 = auto, >= 1 = explicit */
+    const char *io_dir; /* --io-dir probe directory, NULL selects $TMPDIR or /tmp */
     bool csv;
     bool json;
     bool no_color;

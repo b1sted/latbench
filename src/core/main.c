@@ -618,6 +618,9 @@ static void print_module_options(const lb_cfg_t *cfg, const lb_module_t *module)
     if (strcmp(module->name, "numa") == 0) {
         help_line(cfg, "--threads <n>", "worker threads for numa bw (default: auto)");
     }
+    if (strcmp(module->name, "io") == 0) {
+        help_line(cfg, "--io-dir <path>", "probe directory for io read/fsync (default: TMPDIR)");
+    }
 
     help_line(cfg, "--csv", "emit CSV to stdout; diagnostics to stderr");
     help_line(cfg, "--json", "emit JSON to stdout; diagnostics to stderr");
@@ -654,6 +657,7 @@ static void print_help(const lb_cfg_t *cfg)
     help_line(cfg, "--long", "extend sys throttle duration to 10 seconds");
     help_line(cfg, "--mode <mode>", "handoff/switch mode (cas|flag, thread|proc)");
     help_line(cfg, "--threads <n>", "worker threads for dram/numa bw (default: auto)");
+    help_line(cfg, "--io-dir <path>", "probe directory for io read/fsync (default: TMPDIR)");
     help_line(cfg, "--no-timing", "skip selftest ratio thresholds (for emulators)");
     help_line(cfg, "--csv", "emit CSV to stdout; diagnostics to stderr");
     help_line(cfg, "--json", "emit JSON to stdout; diagnostics to stderr");

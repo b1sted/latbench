@@ -47,6 +47,7 @@ typedef struct pal_io_fsync_result_t {
     uint64_t file_bytes;
     size_t fsync_count;
     size_t datasync_count;
+    size_t pwrite_count;
     bool datasync_supported;
 } pal_io_fsync_result_t;
 
@@ -72,13 +73,15 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
 /*
  * Preallocate and synchronize a file, then time fsync() and fdatasync()
  * (Linux) or fsync() and fcntl(F_FULLFSYNC) (macOS) after rewriting 4 KiB of
- * changing nonzero data per iteration. The probe always tries to collect at
- * least min_samples samples (clamped to 8) and stops at batch_ms or a hard
- * 1.5 s wall-clock limit. Both sample arrays must hold at least capacity
- * entries; capacity must be at least the effective minimum.
+ * changing nonzero data per iteration. The pwrite that precedes each sync is
+ * timed separately. The probe always tries to collect at least min_samples
+ * samples (clamped to 8) and stops at batch_ms or a hard 1.5 s wall-clock
+ * limit. All three sample arrays must hold at least capacity entries; capacity
+ * must be at least the effective minimum.
  */
 lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t min_samples,
                                uint64_t *fsync_samples_ns, uint64_t *datasync_samples_ns,
-                               size_t capacity, pal_io_fsync_result_t *out);
+                               uint64_t *pwrite_samples_ns, size_t capacity,
+                               pal_io_fsync_result_t *out);
 
 #endif /* PAL_PAL_IO_H */
