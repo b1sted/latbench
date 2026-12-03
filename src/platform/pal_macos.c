@@ -4,17 +4,28 @@
 #define _DARWIN_C_SOURCE 1
 /* NOLINTEND(bugprone-reserved-identifier, readability-identifier-naming) */
 
+#include <errno.h>
+#include <fcntl.h>
+#include <semaphore.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
+#include <dispatch/dispatch.h>
 #include <mach/kern_return.h>
 #include <mach/mach_time.h>
+#include <os/lock.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <sys/types.h>
 
+#include "pal/compiler.h"
 #include "pal/pal.h"
 #include "pal_internal.h"
 
@@ -183,4 +194,396 @@ cleanup:
         free(base);
     }
     return NULL;
+}
+
+/* --------------------------------------------------------------- IPC probes */
+
+#define PAL_MACOS_SEM_NAME_MAX 32u
+#define PAL_MACOS_SEM_RETRIES 64u
+#define PAL_MACOS_IPC_WARMUP_OPS 1000u
+
+static sem_t *pal_macos_sem_create(unsigned int value)
+{
+    static uint32_t sequence = 0u;
+    uint32_t attempt = 0u;
+
+    for (attempt = 0u; attempt < PAL_MACOS_SEM_RETRIES; attempt++) {
+        const uint32_t id = pal_atomic_fetch_add_u32(&sequence, 1u);
+        char name[PAL_MACOS_SEM_NAME_MAX] = {0};
+        const int written =
+            snprintf(name, sizeof(name), "/lb%x_%u", (unsigned)getpid(), (unsigned)id);
+        sem_t *sem = NULL;
+
+        if (written < 0 || (size_t)written >= sizeof(name)) {
+            return SEM_FAILED;
+        }
+        sem = sem_open(name, O_CREAT | O_EXCL, (mode_t)0600, value);
+        if (sem != SEM_FAILED) {
+            (void)sem_unlink(name);
+            return sem;
+        }
+        if (errno != EEXIST) {
+            return SEM_FAILED;
+        }
+    }
+    return SEM_FAILED;
+}
+
+static bool pal_macos_sem_wait_intr(sem_t *sem)
+{
+    int rc = 0;
+
+    do {
+        rc = sem_wait(sem);
+    } while (rc != 0 && errno == EINTR);
+    return rc == 0;
+}
+
+lb_status_t pal_platform_ipc_sem_uncontended(uint32_t iterations, uint64_t *elapsed_ns,
+                                             uint64_t *ops)
+{
+    sem_t *sem = NULL;
+    uint64_t start = 0u;
+    uint64_t end = 0u;
+    uint32_t i = 0u;
+
+    sem = pal_macos_sem_create(1u);
+    if (sem == SEM_FAILED) {
+        return LB_STATUS_ERROR;
+    }
+    for (i = 0u; i < PAL_MACOS_IPC_WARMUP_OPS; i++) {
+        if (!pal_macos_sem_wait_intr(sem)) {
+            (void)sem_close(sem);
+            return LB_STATUS_ERROR;
+        }
+        (void)sem_post(sem);
+    }
+
+    start = pal_now_ns();
+    for (i = 0u; i < iterations; i++) {
+        if (!pal_macos_sem_wait_intr(sem)) {
+            break;
+        }
+        (void)sem_post(sem);
+        PAL_BARRIER();
+    }
+    end = pal_now_ns();
+    (void)sem_close(sem);
+
+    if (i == 0u) {
+        return LB_STATUS_ERROR;
+    }
+    *elapsed_ns = (end >= start) ? (end - start) : 0u;
+    *ops = (uint64_t)i;
+    return LB_STATUS_OK;
+}
+
+typedef struct pal_macos_sem_ctx_t {
+    sem_t *ab;
+    sem_t *ba;
+    uint32_t rounds;
+    uint32_t ready;
+    uint32_t stop;
+} pal_macos_sem_ctx_t;
+
+static void pal_macos_sem_worker(void *arg)
+{
+    pal_macos_sem_ctx_t *ctx = arg;
+    uint32_t i = 0u;
+
+    if (ctx == NULL) {
+        return;
+    }
+    pal_atomic_store_u32_release(&ctx->ready, 1u);
+    for (i = 0u; i < ctx->rounds; i++) {
+        if (!pal_macos_sem_wait_intr(ctx->ab)) {
+            pal_atomic_store_u32_release(&ctx->stop, 1u);
+            (void)sem_post(ctx->ba);
+            break;
+        }
+        if (pal_atomic_load_u32_acquire(&ctx->stop) != 0u) {
+            break;
+        }
+        if (sem_post(ctx->ba) != 0) {
+            pal_atomic_store_u32_release(&ctx->stop, 1u);
+            break;
+        }
+    }
+}
+
+lb_status_t pal_platform_ipc_sem_contended(uint32_t round_trips, uint64_t *elapsed_ns,
+                                           uint64_t *handoffs)
+{
+    pal_macos_sem_ctx_t ctx = {0};
+    pal_thread_t *thread = NULL;
+    uint64_t start = 0u;
+    uint64_t end = 0u;
+    uint32_t completed = 0u;
+    uint32_t i = 0u;
+    lb_status_t status = LB_STATUS_ERROR;
+
+    ctx.ab = pal_macos_sem_create(0u);
+    if (ctx.ab == SEM_FAILED) {
+        goto cleanup;
+    }
+    ctx.ba = pal_macos_sem_create(0u);
+    if (ctx.ba == SEM_FAILED) {
+        goto cleanup;
+    }
+    ctx.rounds = round_trips;
+
+    thread = pal_thread_spawn(pal_macos_sem_worker, &ctx, -1, false);
+    if (thread == NULL) {
+        goto cleanup;
+    }
+    while (pal_atomic_load_u32_acquire(&ctx.ready) == 0u) {
+        /* Wait for the worker to enter its wait/post loop. */
+    }
+
+    start = pal_now_ns();
+    for (i = 0u; i < round_trips; i++) {
+        if (sem_post(ctx.ab) != 0) {
+            break;
+        }
+        if (!pal_macos_sem_wait_intr(ctx.ba)) {
+            break;
+        }
+        if (pal_atomic_load_u32_acquire(&ctx.stop) != 0u) {
+            break;
+        }
+        completed++;
+    }
+    end = pal_now_ns();
+
+    pal_atomic_store_u32_release(&ctx.stop, 1u);
+    (void)sem_post(ctx.ab);
+    (void)sem_post(ctx.ba);
+
+    if (pal_thread_join(thread) == LB_STATUS_OK) {
+        thread = NULL;
+    } else {
+        goto cleanup;
+    }
+    if (completed == 0u) {
+        goto cleanup;
+    }
+
+    *elapsed_ns = (end >= start) ? (end - start) : 0u;
+    *handoffs = (uint64_t)completed * 2u;
+    status = LB_STATUS_OK;
+
+cleanup:
+    if (thread != NULL) {
+        pal_atomic_store_u32_release(&ctx.stop, 1u);
+        if (ctx.ab != SEM_FAILED) {
+            (void)sem_post(ctx.ab);
+        }
+        if (ctx.ba != SEM_FAILED) {
+            (void)sem_post(ctx.ba);
+        }
+        (void)pal_thread_join(thread);
+    }
+    if (ctx.ba != SEM_FAILED) {
+        (void)sem_close(ctx.ba);
+    }
+    if (ctx.ab != SEM_FAILED) {
+        (void)sem_close(ctx.ab);
+    }
+    return status;
+}
+
+lb_status_t pal_platform_ipc_unfair_uncontended(uint32_t iterations, uint64_t *elapsed_ns,
+                                                uint64_t *ops)
+{
+    os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    uint64_t start = 0u;
+    uint64_t end = 0u;
+    uint32_t i = 0u;
+
+    for (i = 0u; i < PAL_MACOS_IPC_WARMUP_OPS; i++) {
+        os_unfair_lock_lock(&lock);
+        PAL_BARRIER();
+        os_unfair_lock_unlock(&lock);
+        PAL_BARRIER();
+    }
+
+    start = pal_now_ns();
+    for (i = 0u; i < iterations; i++) {
+        os_unfair_lock_lock(&lock);
+        PAL_BARRIER();
+        os_unfair_lock_unlock(&lock);
+        PAL_BARRIER();
+    }
+    end = pal_now_ns();
+
+    if (i == 0u) {
+        return LB_STATUS_ERROR;
+    }
+    *elapsed_ns = (end >= start) ? (end - start) : 0u;
+    *ops = (uint64_t)i;
+    return LB_STATUS_OK;
+}
+
+typedef struct pal_macos_dispatch_ctx_t {
+    dispatch_semaphore_t ab;
+    dispatch_semaphore_t ba;
+    uint32_t posted[2];
+    uint32_t waited[2];
+    uint32_t ready;
+    uint32_t stop;
+} pal_macos_dispatch_ctx_t;
+
+static void pal_macos_dispatch_balance(dispatch_semaphore_t sem, uint32_t posted, uint32_t waited)
+{
+    if (posted > waited) {
+        uint32_t diff = posted - waited;
+
+        while (diff > 0u) {
+            (void)dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            diff--;
+        }
+    } else if (waited > posted) {
+        uint32_t diff = waited - posted;
+
+        while (diff > 0u) {
+            (void)dispatch_semaphore_signal(sem);
+            diff--;
+        }
+    }
+}
+
+static void pal_macos_dispatch_worker(void *arg)
+{
+    pal_macos_dispatch_ctx_t *ctx = arg;
+
+    if (ctx == NULL) {
+        return;
+    }
+    pal_atomic_store_u32_release(&ctx->ready, 1u);
+    for (;;) {
+        if (pal_atomic_load_u32_acquire(&ctx->stop) != 0u) {
+            break;
+        }
+        if (dispatch_semaphore_wait(ctx->ab, DISPATCH_TIME_FOREVER) != 0) {
+            pal_atomic_store_u32_release(&ctx->stop, 1u);
+            (void)dispatch_semaphore_signal(ctx->ba);
+            (void)pal_atomic_fetch_add_u32(&ctx->posted[1], 1u);
+            break;
+        }
+        (void)pal_atomic_fetch_add_u32(&ctx->waited[0], 1u);
+        if (pal_atomic_load_u32_acquire(&ctx->stop) != 0u) {
+            break;
+        }
+        (void)dispatch_semaphore_signal(ctx->ba);
+        (void)pal_atomic_fetch_add_u32(&ctx->posted[1], 1u);
+    }
+}
+
+lb_status_t pal_platform_ipc_dispatch_contended(uint32_t round_trips, uint64_t *elapsed_ns,
+                                                uint64_t *handoffs)
+{
+    pal_macos_dispatch_ctx_t ctx = {0};
+    pal_thread_t *thread = NULL;
+    uint64_t start = 0u;
+    uint64_t end = 0u;
+    uint32_t completed = 0u;
+    uint32_t i = 0u;
+    lb_status_t status = LB_STATUS_ERROR;
+
+    ctx.ab = dispatch_semaphore_create(0);
+    if (ctx.ab == NULL) {
+        goto cleanup;
+    }
+    ctx.ba = dispatch_semaphore_create(0);
+    if (ctx.ba == NULL) {
+        goto cleanup;
+    }
+
+    thread = pal_thread_spawn(pal_macos_dispatch_worker, &ctx, -1, false);
+    if (thread == NULL) {
+        goto cleanup;
+    }
+    while (pal_atomic_load_u32_acquire(&ctx.ready) == 0u) {
+        /* Wait for the worker to enter its semaphore loop. */
+    }
+
+    start = pal_now_ns();
+    for (i = 0u; i < round_trips; i++) {
+        (void)dispatch_semaphore_signal(ctx.ab);
+        (void)pal_atomic_fetch_add_u32(&ctx.posted[0], 1u);
+        if (dispatch_semaphore_wait(ctx.ba, DISPATCH_TIME_FOREVER) != 0) {
+            break;
+        }
+        (void)pal_atomic_fetch_add_u32(&ctx.waited[1], 1u);
+        if (pal_atomic_load_u32_acquire(&ctx.stop) != 0u) {
+            break;
+        }
+        completed++;
+    }
+    end = pal_now_ns();
+
+    pal_atomic_store_u32_release(&ctx.stop, 1u);
+    (void)dispatch_semaphore_signal(ctx.ab);
+    (void)pal_atomic_fetch_add_u32(&ctx.posted[0], 1u);
+    (void)dispatch_semaphore_signal(ctx.ba);
+    (void)pal_atomic_fetch_add_u32(&ctx.posted[1], 1u);
+
+    if (pal_thread_join(thread) == LB_STATUS_OK) {
+        thread = NULL;
+    } else {
+        goto cleanup;
+    }
+    if (completed == 0u) {
+        goto cleanup;
+    }
+
+    *elapsed_ns = (end >= start) ? (end - start) : 0u;
+    *handoffs = (uint64_t)completed * 2u;
+    status = LB_STATUS_OK;
+
+cleanup:
+    if (thread != NULL) {
+        pal_atomic_store_u32_release(&ctx.stop, 1u);
+        (void)dispatch_semaphore_signal(ctx.ab);
+        (void)pal_atomic_fetch_add_u32(&ctx.posted[0], 1u);
+        (void)dispatch_semaphore_signal(ctx.ba);
+        (void)pal_atomic_fetch_add_u32(&ctx.posted[1], 1u);
+        (void)pal_thread_join(thread);
+    }
+    if (ctx.ba != NULL) {
+        pal_macos_dispatch_balance(ctx.ba, ctx.posted[1], ctx.waited[1]);
+        dispatch_release(ctx.ba);
+    }
+    if (ctx.ab != NULL) {
+        pal_macos_dispatch_balance(ctx.ab, ctx.posted[0], ctx.waited[0]);
+        dispatch_release(ctx.ab);
+    }
+    return status;
+}
+
+lb_status_t pal_platform_ipc_futex_contended(uint32_t round_trips, uint64_t *elapsed_ns,
+                                             uint64_t *handoffs)
+{
+    (void)round_trips;
+    if (elapsed_ns != NULL) {
+        *elapsed_ns = 0u;
+    }
+    if (handoffs != NULL) {
+        *handoffs = 0u;
+    }
+    return LB_STATUS_UNSUPPORTED;
+}
+
+lb_status_t pal_platform_ipc_eventfd_msg(uint32_t round_trips, size_t bytes, uint64_t *elapsed_ns,
+                                         uint64_t *messages)
+{
+    (void)round_trips;
+    (void)bytes;
+    if (elapsed_ns != NULL) {
+        *elapsed_ns = 0u;
+    }
+    if (messages != NULL) {
+        *messages = 0u;
+    }
+    return LB_STATUS_UNSUPPORTED;
 }
