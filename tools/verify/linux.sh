@@ -213,7 +213,7 @@ run_cli_contract() {
     check_ok0 "$BIN" --version
     check_ok0 "$BIN" auto --help
     check_ok0 "$BIN" selftest --help
-    for mod in sys mem tlb core branch dram topo os numa; do
+    for mod in sys mem tlb core branch dram topo os numa ipc io; do
         check_ok0 "$BIN" "$mod"
         check_ok0 "$BIN" "$mod" --help
     done
@@ -236,11 +236,13 @@ run_cli_contract() {
         "topo pingpong --mode thread" "os ctx --mode cas" "os ctx --mode invalid" \
         "mem size --threads 2" "dram lat --threads 2" "numa dist --threads 2" \
         "os ctx --threads 2" "auto --threads 2" "selftest --threads 2" \
-        "sys info --no-timing" "auto --no-timing" "auto extra" "selftest extra"; do
+        "sys info --no-timing" "auto --no-timing" "auto extra" "selftest extra" \
+        "mem size --io-dir /tmp" "io read --io-dir" "auto --io-dir /tmp"; do
         # shellcheck disable=SC2086
         check_fail2 "$BIN" $bad
     done
     check_fail2 "$BIN" sys info --qos ""
+    check_fail2 "$BIN" io read --io-dir ""
 
     # PTY checks: --no-color and NO_COLOR must suppress ANSI escapes even when
     # stdout is a terminal.
@@ -345,6 +347,7 @@ run_probes() {
         "numa dist" "numa bw" "numa bw --threads 2"
         "os syscall" "os ctx" "os ctx --mode thread" "os ctx --mode proc"
         "os wakeup" "os shootdown" "os fork" "os sig" "os sleep" "os swap" "os sched"
+        "ipc sync" "ipc msg" "io read" "io fsync"
     )
 
     : >"$RDIR/probes.txt"
@@ -380,6 +383,7 @@ run_structured_outputs() {
         "numa dist" "numa bw"
         "os syscall" "os ctx" "os ctx --mode thread" "os ctx --mode proc"
         "os wakeup" "os shootdown" "os fork" "os sig" "os sleep" "os swap" "os sched"
+        "ipc sync" "ipc msg" "io read" "io fsync"
     )
 
     local probe extra rc
