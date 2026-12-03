@@ -278,6 +278,38 @@ static inline bool pal_atomic_cas_u32_relaxed(uint32_t *ptr, uint32_t expected, 
 #endif
 }
 
+/*
+ * Acquire/release pair for SPSC handoff. The payload is written before the
+ * release store of the sequence counter and read after the acquire load, so no
+ * sequential-consistency fence is needed on the hot path.
+ */
+static inline uint32_t pal_atomic_load_u32_acquire(const uint32_t *ptr)
+{
+#if PAL_HAVE_ATOMIC_BUILTINS
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+#else
+    const volatile uint32_t *addr = ptr;
+    const uint32_t value = *addr;
+
+    __sync_synchronize();
+    return value;
+#endif
+}
+
+static inline void pal_atomic_store_u32_release(uint32_t *ptr, uint32_t value)
+{
+#if PAL_HAVE_ATOMIC_BUILTINS
+    __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+#else
+    __sync_synchronize();
+    {
+        volatile uint32_t *addr = ptr;
+
+        *addr = value;
+    }
+#endif
+}
+
 static inline void pal_atomic_fence_seq(void)
 {
 #if PAL_HAVE_ATOMIC_BUILTINS
