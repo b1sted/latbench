@@ -94,6 +94,16 @@ die() {
     exit 1
 }
 
+# Expand the literal $RWORK placeholder used in probe lists for the remote shell.
+expand_rwork() {
+    case "$1" in
+    *'$RWORK'*)
+        printf '%s%s%s\n' "${1%%\$RWORK*}" "$RWORK" "${1#*\$RWORK}"
+        ;;
+    *) printf '%s\n' "$1" ;;
+    esac
+}
+
 ssh_cmd() {
     if [ -n "$SSH_PORT" ]; then
         ssh -p "$SSH_PORT" "$@"
@@ -174,7 +184,7 @@ run_selftests() {
     remote "'$RWORK/latbench' -V" >"$RDIR/version.txt"
     remote "'$RWORK/latbench' >/dev/null" || rec_fail "bare latbench"
 
-    for mod in sys mem tlb core branch dram topo os numa; do
+    for mod in sys mem tlb core branch dram topo os numa ipc io; do
         remote "'$RWORK/latbench' '$mod' --help >/dev/null" || rec_fail "help $mod"
     done
 }
@@ -198,6 +208,10 @@ auto --mode cas
 numa dist --threads 2
 dram bw --threads 0
 sys info --no-timing
+mem size --io-dir /tmp
+io read --io-dir
+auto --io-dir /tmp
+io read --io-dir ""
 EOF
     rm -f "$RDIR/cli.err"
 }
@@ -218,9 +232,10 @@ run_probes() {
     : >"$RDIR/probes.txt"
     while IFS= read -r probe; do
         [ -n "$probe" ] || continue
-        echo "=== latbench $probe ===" >>"$RDIR/probes.txt"
+        probe_cmd="$(expand_rwork "$probe")"
+        echo "=== latbench $probe_cmd ===" >>"$RDIR/probes.txt"
         rc=0
-        remote "'$RWORK/latbench' $probe --no-color" >"$RDIR/p.out" 2>"$RDIR/p.err" || rc=$?
+        remote "'$RWORK/latbench' $probe_cmd --no-color" >"$RDIR/p.out" 2>"$RDIR/p.err" || rc=$?
         cat "$RDIR/p.out" >>"$RDIR/probes.txt"
         if [ -s "$RDIR/p.err" ]; then
             {
@@ -228,7 +243,7 @@ run_probes() {
                 cat "$RDIR/p.err"
             } >>"$RDIR/probes.txt"
         fi
-        [ "$rc" -eq 0 ] || rec_fail "probe exit=$rc: $probe"
+        [ "$rc" -eq 0 ] || rec_fail "probe exit=$rc: $probe_cmd"
     done <<'EOF'
 sys info
 sys info --qos perf
@@ -275,6 +290,12 @@ os sig
 os sleep
 os swap
 os sched
+ipc sync
+ipc msg
+io read
+io fsync
+io read --io-dir $RWORK
+io fsync --io-dir $RWORK
 EOF
 }
 
@@ -282,30 +303,31 @@ run_structured_outputs() {
     step "Running probes in CSV and JSON form"
     while IFS= read -r probe; do
         [ -n "$probe" ] || continue
+        probe_cmd="$(expand_rwork "$probe")"
         extra="--batch-ms 1 --max-mem 4"
         [ "$probe" = "sys throttle" ] && extra=""
 
         rc=0
-        remote "'$RWORK/latbench' $probe $extra --json" >"$RDIR/p.json" 2>"$RDIR/p.err" || rc=$?
-        [ "$rc" -eq 0 ] || rec_fail "JSON exit=$rc: $probe"
-        python3 -m json.tool "$RDIR/p.json" >/dev/null 2>&1 || rec_fail "JSON invalid: $probe"
+        remote "'$RWORK/latbench' $probe_cmd $extra --json" >"$RDIR/p.json" 2>"$RDIR/p.err" || rc=$?
+        [ "$rc" -eq 0 ] || rec_fail "JSON exit=$rc: $probe_cmd"
+        python3 -m json.tool "$RDIR/p.json" >/dev/null 2>&1 || rec_fail "JSON invalid: $probe_cmd"
         if grep -q "$ESC" "$RDIR/p.json"; then
-            rec_fail "JSON ANSI leak: $probe"
+            rec_fail "JSON ANSI leak: $probe_cmd"
         fi
 
         rc=0
-        remote "'$RWORK/latbench' $probe $extra --csv" >"$RDIR/p.csv" 2>"$RDIR/p.err" || rc=$?
-        [ "$rc" -eq 0 ] || rec_fail "CSV exit=$rc: $probe"
+        remote "'$RWORK/latbench' $probe_cmd $extra --csv" >"$RDIR/p.csv" 2>"$RDIR/p.err" || rc=$?
+        [ "$rc" -eq 0 ] || rec_fail "CSV exit=$rc: $probe_cmd"
         if [ ! -s "$RDIR/p.csv" ]; then
             case "$probe" in
             topo\ falseshare* | topo\ pingpong*)
-                log "NOTE: empty CSV on 1-CPU skip (known bench_topo.c behavior): $probe"
+                log "NOTE: empty CSV on 1-CPU skip (known bench_topo.c behavior): $probe_cmd"
                 ;;
-            *) rec_fail "CSV empty: $probe" ;;
+            *) rec_fail "CSV empty: $probe_cmd" ;;
             esac
         fi
         if grep -q "$ESC" "$RDIR/p.csv"; then
-            rec_fail "CSV ANSI leak: $probe"
+            rec_fail "CSV ANSI leak: $probe_cmd"
         fi
     done <<'EOF'
 sys info
@@ -345,6 +367,12 @@ os sig
 os sleep
 os swap
 os sched
+ipc sync
+ipc msg
+io read
+io fsync
+io read --io-dir $RWORK
+io fsync --io-dir $RWORK
 EOF
 }
 

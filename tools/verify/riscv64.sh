@@ -323,7 +323,7 @@ run_cli_contract() {
     check_ok0 "$BIN" --version
     check_ok0 "$BIN" auto --help
     check_ok0 "$BIN" selftest --help
-    for mod in sys mem tlb core branch dram topo os numa; do
+    for mod in sys mem tlb core branch dram topo os numa ipc io; do
         check_ok0 "$BIN" "$mod"
         check_ok0 "$BIN" "$mod" --help
     done
@@ -378,6 +378,10 @@ run_cli_contract() {
     check_fail2 "$BIN" auto --no-timing
     check_fail2 "$BIN" auto extra_subtest
     check_fail2 "$BIN" selftest extra_subtest
+    check_fail2 "$BIN" mem size --io-dir /tmp
+    check_fail2 "$BIN" io read --io-dir
+    check_fail2 "$BIN" auto --io-dir /tmp
+    check_fail2 "$BIN" io read --io-dir ""
     rm -f "$cli_err"
 
     if command -v script >/dev/null 2>&1; then
@@ -499,6 +503,10 @@ run_probes() {
         "os sleep"
         "os swap"
         "os sched"
+        "ipc sync"
+        "ipc msg"
+        "io read"
+        "io fsync"
     )
     local subtests=(
         "sys info" "sys timer" "sys freq" "sys throttle"
@@ -512,6 +520,7 @@ run_probes() {
         "numa dist" "numa bw"
         "os syscall" "os ctx" "os ctx --mode thread" "os ctx --mode proc"
         "os wakeup" "os shootdown" "os fork" "os sig" "os sleep" "os swap" "os sched"
+        "ipc sync" "ipc msg" "io read" "io fsync"
     )
     local min_mem_probes=(
         "mem size" "mem line" "mem assoc" "mem prefetch"
