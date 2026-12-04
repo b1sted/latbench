@@ -31,6 +31,10 @@ typedef struct pal_test_thread_arg_t {
     uint32_t seen;
 } pal_test_thread_arg_t;
 
+typedef struct pal_test_pin_arg_t {
+    lb_status_t status;
+} pal_test_pin_arg_t;
+
 static int g_checks = 0;
 static int g_failures = 0;
 
@@ -195,18 +199,33 @@ static void test_arch_name(void)
     check_true(arch != NULL && arch[0] != '\0', "pal_arch_name returns a non-empty string");
 }
 
+static void pal_test_pin_thread(void *arg)
+{
+    pal_test_pin_arg_t *ctx = arg;
+
+    if (ctx != NULL) {
+        ctx->status = pal_pin_cpu(0);
+    }
+}
+
 static void test_cpu_and_pinning(void)
 {
     const uint32_t count = pal_cpu_count();
+    pal_test_pin_arg_t pin = {LB_STATUS_ERROR};
+    pal_thread_t *thread = NULL;
     lb_status_t status = LB_STATUS_ERROR;
 
     check_true(count >= 1u, "pal_cpu_count is at least 1");
 
-    status = pal_pin_cpu(0);
-    check_true(status == LB_STATUS_OK || status == LB_STATUS_UNSUPPORTED,
-               "pal_pin_cpu(0) succeeds or reports unsupported");
-    if (status == LB_STATUS_UNSUPPORTED) {
-        printf("SKIP: CPU pinning is not permitted on this host\n");
+    thread = pal_thread_spawn(pal_test_pin_thread, &pin, -1, false);
+    check_true(thread != NULL, "pal_thread_spawn returns a handle for CPU pinning");
+    if (thread != NULL) {
+        check_true(pal_thread_join(thread) == LB_STATUS_OK, "CPU pinning thread joins");
+        check_true(pin.status == LB_STATUS_OK || pin.status == LB_STATUS_UNSUPPORTED,
+                   "pal_pin_cpu(0) succeeds or reports unsupported");
+        if (pin.status == LB_STATUS_UNSUPPORTED) {
+            printf("SKIP: CPU pinning is not permitted on this host\n");
+        }
     }
 
     status = pal_pin_cpu(-1);
