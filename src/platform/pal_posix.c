@@ -1597,6 +1597,25 @@ static void pal_io_restore_xfsz(const struct sigaction *old_action, bool install
 #endif
 }
 
+typedef struct pal_io_fs_magic_t {
+    uint64_t magic;
+    const char *name;
+    bool is_tmpfs;
+} pal_io_fs_magic_t;
+
+static const pal_io_fs_magic_t PAL_IO_FS_MAGICS[] = {
+    {UINT64_C(0xef53), "ext4", false},          {UINT64_C(0x9123683e), "btrfs", false},
+    {UINT64_C(0x58465342), "xfs", false},       {UINT64_C(0xf2f52010), "f2fs", false},
+    {UINT64_C(0x794c7630), "overlayfs", false}, {UINT64_C(0x24051905), "ubifs", false},
+    {UINT64_C(0x2fc12fc1), "zfs", false},       {UINT64_C(0xca451a4e), "bcachefs", false},
+    {UINT64_C(0x4d44), "vfat", false},          {UINT64_C(0x2011bab0), "exfat", false},
+    {UINT64_C(0x7366746e), "ntfs3", false},     {UINT64_C(0x5346544e), "ntfs", false},
+    {UINT64_C(0x01021994), "tmpfs", true},      {UINT64_C(0x858458f6), "ramfs", true},
+    {UINT64_C(0x65735546), "fuse", false},      {UINT64_C(0x01021997), "9p", false},
+    {UINT64_C(0x6969), "nfs", false},           {UINT64_C(0xfe534d42), "smb", false},
+    {UINT64_C(0xff534d42), "cifs", false},
+};
+
 static void pal_io_describe_fs(const char *path, pal_io_dir_info_t *out)
 {
 #if defined(__linux__)
@@ -1610,30 +1629,20 @@ static void pal_io_describe_fs(const char *path, pal_io_dir_info_t *out)
     /*
      * Mask to 32 bits before comparing: on 32-bit ARM, magic values with the
      * high bit set are sign-extended to 0xffffffff........ when converted to
-     * uint64_t and would never match the expected constants.
+     * uint64_t and would never match the table entries.
      */
     {
         const uint64_t fs_magic = (uint64_t)sfs.f_type & UINT64_C(0xffffffff);
+        size_t i = 0u;
 
-        if (fs_magic == (uint64_t)TMPFS_MAGIC) {
-            (void)snprintf(out->fs_name, sizeof(out->fs_name), "tmpfs");
-            out->is_tmpfs = true;
-        } else if (fs_magic == (uint64_t)RAMFS_MAGIC) {
-            (void)snprintf(out->fs_name, sizeof(out->fs_name), "ramfs");
-            out->is_tmpfs = true;
-        } else if (fs_magic == (uint64_t)EXT4_SUPER_MAGIC) {
-            (void)snprintf(out->fs_name, sizeof(out->fs_name), "ext4");
-        } else if (fs_magic == (uint64_t)BTRFS_SUPER_MAGIC) {
-            (void)snprintf(out->fs_name, sizeof(out->fs_name), "btrfs");
-        } else if (fs_magic == (uint64_t)XFS_SUPER_MAGIC) {
-            (void)snprintf(out->fs_name, sizeof(out->fs_name), "xfs");
-        } else if (fs_magic == (uint64_t)F2FS_SUPER_MAGIC) {
-            (void)snprintf(out->fs_name, sizeof(out->fs_name), "f2fs");
-        } else if (fs_magic == (uint64_t)OVERLAYFS_MAGIC) {
-            (void)snprintf(out->fs_name, sizeof(out->fs_name), "overlayfs");
-        } else {
-            (void)snprintf(out->fs_name, sizeof(out->fs_name), "type_%lx", (unsigned long)fs_magic);
+        for (i = 0u; i < sizeof(PAL_IO_FS_MAGICS) / sizeof(PAL_IO_FS_MAGICS[0]); i++) {
+            if (PAL_IO_FS_MAGICS[i].magic == fs_magic) {
+                (void)snprintf(out->fs_name, sizeof(out->fs_name), "%s", PAL_IO_FS_MAGICS[i].name);
+                out->is_tmpfs = PAL_IO_FS_MAGICS[i].is_tmpfs;
+                return;
+            }
         }
+        (void)snprintf(out->fs_name, sizeof(out->fs_name), "type_%lx", (unsigned long)fs_magic);
     }
 #elif defined(__APPLE__)
     struct statfs sfs = {0};
