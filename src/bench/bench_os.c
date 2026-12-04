@@ -531,6 +531,15 @@ lb_status_t os_swap_run(const lb_cfg_t *cfg)
     }
     if (result.major_faults == 0u) {
         tty_warn("os swap: 0 major faults recorded; pages may have remained in RAM");
+        tty_header(cfg, "os swap: not measured (0 major faults; pages remained in RAM)");
+        tty_csv_row(cfg, "os,swap,metric,value,unit");
+        tty_csv_row(cfg, "os,swap,status,not_measured,text");
+        tty_json_printf(cfg,
+                        "{\"module\":\"os\",\"subtest\":\"swap\",\"status\":\"not_measured\","
+                        "\"major_faults\":0,\"minor_faults\":%" PRIu64 "}\n",
+                        result.minor_faults);
+        status = LB_STATUS_OK;
+        goto cleanup;
     }
 
     for (i = 0u; i < count; i++) {
