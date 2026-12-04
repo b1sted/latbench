@@ -546,19 +546,19 @@ static void test_io(void)
                    LB_STATUS_INVALID_ARG,
                "pal_io_read_probe rejects NULL output");
 
-    check_true(pal_io_fsync_probe(NULL, 1u, 1u, NULL, datasync_samples, pwrite_samples, 8u,
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, NULL, datasync_samples, pwrite_samples, 8u, 8u,
                                   &fsync_result) == LB_STATUS_INVALID_ARG,
                "pal_io_fsync_probe rejects NULL fsync samples");
-    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, NULL, pwrite_samples, 8u,
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, NULL, pwrite_samples, 8u, 8u,
                                   &fsync_result) == LB_STATUS_INVALID_ARG,
                "pal_io_fsync_probe rejects NULL datasync samples");
-    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, datasync_samples, NULL, 8u,
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, datasync_samples, NULL, 8u, 8u,
                                   &fsync_result) == LB_STATUS_INVALID_ARG,
                "pal_io_fsync_probe rejects NULL pwrite samples");
-    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, datasync_samples, pwrite_samples,
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, datasync_samples, pwrite_samples, 8u,
                                   4u, &fsync_result) == LB_STATUS_INVALID_ARG,
                "pal_io_fsync_probe rejects a small capacity");
-    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, datasync_samples, pwrite_samples,
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, datasync_samples, pwrite_samples, 8u,
                                   8u, NULL) == LB_STATUS_INVALID_ARG,
                "pal_io_fsync_probe rejects NULL output");
 
@@ -579,7 +579,7 @@ static void test_io(void)
     check_true(!pal_test_has_io_temp(dir), "pal_io_read_probe removes its temporary file");
 
     status = pal_io_fsync_probe(dir, 1u, 1u, fsync_samples, datasync_samples, pwrite_samples, 8u,
-                                &fsync_result);
+                                8u, &fsync_result);
     check_true(status == LB_STATUS_OK, "pal_io_fsync_probe completes a small sample batch");
     if (status == LB_STATUS_OK) {
         check_true(fsync_result.file_bytes > 0u, "pal_io_fsync_probe reports the probe file size");

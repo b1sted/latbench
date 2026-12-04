@@ -76,12 +76,14 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
  * changing nonzero data per iteration. The pwrite that precedes each sync is
  * timed separately. The probe always tries to collect at least min_samples
  * samples (clamped to 8) and stops at batch_ms or a hard 1.5 s wall-clock
- * limit. All three sample arrays must hold at least capacity entries; capacity
- * must be at least the effective minimum.
+ * limit. fsync_samples_ns and datasync_samples_ns must each hold at least
+ * capacity entries; capacity must be at least the effective minimum.
+ * pwrite_samples_ns has its own pwrite_capacity because each iteration records
+ * up to two writes (one before fsync and one before fdatasync).
  */
 lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t min_samples,
                                uint64_t *fsync_samples_ns, uint64_t *datasync_samples_ns,
-                               uint64_t *pwrite_samples_ns, size_t capacity,
+                               uint64_t *pwrite_samples_ns, size_t pwrite_capacity, size_t capacity,
                                pal_io_fsync_result_t *out);
 
 #endif /* PAL_PAL_IO_H */
