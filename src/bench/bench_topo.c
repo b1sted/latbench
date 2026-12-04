@@ -696,7 +696,18 @@ lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
                     samples[offset_index]);
     }
 
-    lb_passport_mutable()->coherence_line_bytes = line_bytes;
+    {
+        lb_passport_t *passport = lb_passport_mutable();
+
+        /*
+         * On an unpinned host the false-sharing pair can migrate between
+         * clusters and report a line smaller than the real one. Keep the
+         * single-threaded mem line result that auto already published.
+         */
+        if (!(cfg->auto_mode && !pin && passport->coherence_line_bytes > 0u)) {
+            passport->coherence_line_bytes = line_bytes;
+        }
+    }
     tty_blank(cfg);
     if (line_bytes == 0u) {
         tty_kv(cfg, "Coherence line", "not detected (no clear latency drop)");
