@@ -32,6 +32,7 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -1530,6 +1531,60 @@ static lb_status_t pal_io_dir_error(bool explicit_dir)
     return explicit_dir ? LB_STATUS_IO : LB_STATUS_UNSUPPORTED;
 }
 
+/*
+ * Keep the probe file within RLIMIT_FSIZE. Writing past the limit raises
+ * SIGXFSZ (which is fatal by default), so the probes either shrink the file or
+ * report an error before touching it.
+ */
+static bool pal_io_clamp_to_fsize(uint64_t *file_bytes)
+{
+    uint64_t limit_bytes = UINT64_MAX;
+
+#if defined(RLIMIT_FSIZE)
+    {
+        struct rlimit limit = {0};
+
+        if (getrlimit(RLIMIT_FSIZE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) {
+            limit_bytes = (uint64_t)limit.rlim_cur;
+        }
+    }
+#endif
+    if (limit_bytes < *file_bytes) {
+        *file_bytes = limit_bytes;
+    }
+    return *file_bytes >= (uint64_t)PAL_IPC_MSG_ALIGN;
+}
+
+static bool pal_io_ignore_xfsz(struct sigaction *old_action)
+{
+#if defined(SIGXFSZ)
+    struct sigaction action;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = SIG_IGN;
+    (void)sigemptyset(&action.sa_mask);
+    if (sigaction(SIGXFSZ, &action, old_action) != 0) {
+        return false;
+    }
+    return true;
+#else
+    (void)old_action;
+    return false;
+#endif
+}
+
+static void pal_io_restore_xfsz(const struct sigaction *old_action, bool installed)
+{
+#if defined(SIGXFSZ)
+    if (installed) {
+        (void)sigaction(SIGXFSZ, old_action, NULL);
+    }
+#else
+    (void)old_action;
+    (void)installed;
+#endif
+}
+
 static void pal_io_describe_fs(const char *path, pal_io_dir_info_t *out)
 {
 #if defined(__linux__)
@@ -1619,6 +1674,9 @@ lb_status_t pal_io_probe_dir(const char *dir_opt, pal_io_dir_info_t *out)
     if (file_bytes < (uint64_t)PAL_IO_FILE_MIN_BYTES) {
         file_bytes = (uint64_t)PAL_IO_FILE_MIN_BYTES;
     }
+    if (!pal_io_clamp_to_fsize(&file_bytes) || file_bytes < (uint64_t)PAL_IO_FILE_MIN_BYTES) {
+        return pal_io_dir_error(explicit_dir);
+    }
     out->file_bytes = file_bytes;
 
     pal_io_describe_fs(out->path, out);
@@ -1655,6 +1713,8 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
     int fd = -1;
     int direct_fd = -1;
     bool direct_supported = false;
+    bool xfsz_saved = false;
+    struct sigaction old_xfsz = {0};
     lb_status_t status = LB_STATUS_ERROR;
 
     if (out == NULL || direct_samples_ns == NULL || cached_samples_ns == NULL || samples == 0u ||
@@ -1668,7 +1728,11 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
         return status;
     }
 
-    file_bytes = (info.file_bytes / (uint64_t)PAL_IPC_MSG_ALIGN) * (uint64_t)PAL_IPC_MSG_ALIGN;
+    file_bytes = info.file_bytes;
+    if (!pal_io_clamp_to_fsize(&file_bytes)) {
+        return LB_STATUS_IO;
+    }
+    file_bytes = (file_bytes / (uint64_t)PAL_IPC_MSG_ALIGN) * (uint64_t)PAL_IPC_MSG_ALIGN;
     if (file_bytes < (uint64_t)PAL_IPC_MSG_ALIGN) {
         return LB_STATUS_IO;
     }
@@ -1689,6 +1753,7 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
         status = LB_STATUS_IO;
         goto cleanup;
     }
+    xfsz_saved = pal_io_ignore_xfsz(&old_xfsz);
 #if defined(__APPLE__)
     (void)fcntl(fd, F_NOCACHE, 1);
 #endif
@@ -1787,6 +1852,7 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
     status = LB_STATUS_OK;
 
 cleanup:
+    pal_io_restore_xfsz(&old_xfsz, xfsz_saved);
     if (direct_fd >= 0 && direct_fd != fd) {
         (void)close(direct_fd);
     }
@@ -1829,6 +1895,8 @@ lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t 
     uint32_t pwrite_count = 0u;
     int fd = -1;
     bool datasync_enabled = true;
+    bool xfsz_saved = false;
+    struct sigaction old_xfsz = {0};
     lb_status_t status = LB_STATUS_ERROR;
 
     if (out == NULL || fsync_samples_ns == NULL || datasync_samples_ns == NULL ||
@@ -1854,6 +1922,9 @@ lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t 
     if (file_bytes > (uint64_t)(1024u * 1024u)) {
         file_bytes = (uint64_t)(1024u * 1024u);
     }
+    if (!pal_io_clamp_to_fsize(&file_bytes)) {
+        return LB_STATUS_IO;
+    }
     file_bytes = (file_bytes / (uint64_t)PAL_IPC_MSG_ALIGN) * (uint64_t)PAL_IPC_MSG_ALIGN;
     if (file_bytes < (uint64_t)PAL_IPC_MSG_ALIGN) {
         return LB_STATUS_IO;
@@ -1871,6 +1942,7 @@ lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t 
         status = LB_STATUS_IO;
         goto cleanup;
     }
+    xfsz_saved = pal_io_ignore_xfsz(&old_xfsz);
 
     pal_io_seed(&state, write_buf);
     if (!pal_io_fill_file(fd, file_bytes, fill_buf, PAL_IO_FILL_CHUNK_BYTES, &state)) {
@@ -1982,6 +2054,7 @@ lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t 
     status = LB_STATUS_OK;
 
 cleanup:
+    pal_io_restore_xfsz(&old_xfsz, xfsz_saved);
     if (fd >= 0) {
         (void)close(fd);
         (void)unlink(path);
