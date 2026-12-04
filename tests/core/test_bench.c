@@ -239,6 +239,15 @@ static void test_core_rob_estimator(void)
         68.68,  66.35, 66.39, 98.00,  102.00, 70.96,  120.31, 79.91,
         126.06, 81.14, 85.09, 142.14, 118.55, 130.34, 143.60, 204.77,
     };
+    /*
+     * Noisy VM slope: 1.35x-1.40x steps around the 76..172 filler window that
+     * the old thresholds mistook for a ROB cliff. A real ROB exit jumps by at
+     * least 1.45x from the previous point, so this must stay undetected.
+     */
+    static const double NOISY_SLOPE[16] = {
+        65.0,  65.4,  64.8,  89.2,  123.5, 170.1, 236.4, 239.0,
+        241.2, 238.5, 242.0, 240.1, 243.3, 239.7, 242.8, 244.0,
+    };
     size_t rob = 0u;
 
     check_true(core_rob_detect(OPS, SKYLAKE, 16u, &rob) && rob == 236u,
@@ -255,6 +264,8 @@ static void test_core_rob_estimator(void)
                "core_rob rejects noisy in-order curve");
     check_true(core_rob_detect(OPS, X4_OSCILLATION, 16u, &rob) && rob == 460u,
                "core_rob ignores transient prefetcher spikes before real ROB cliff");
+    check_true(!core_rob_detect(OPS, NOISY_SLOPE, 16u, &rob),
+               "core_rob rejects a noisy 1.35x-1.40x VM slope");
     check_true(!core_rob_detect(OPS, FLAT, 16u, &rob), "core_rob rejects flat curve");
     check_true(!core_rob_detect(NULL, FLAT, 16u, &rob), "core_rob rejects NULL ops");
     check_true(!core_rob_detect(OPS, NULL, 16u, &rob), "core_rob rejects NULL latencies");

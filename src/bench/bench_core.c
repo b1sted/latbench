@@ -1469,13 +1469,19 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
         if (prev <= 0.0) {
             continue;
         }
-        if (prev <= (base_ns * 1.45) && cur >= (prev * 1.35) && cur >= (base_ns * 1.35) &&
-            next >= (base_ns * 1.30)) {
+        /*
+         * A real ROB cliff is a sharp, sustained step: every reference curve
+         * rises by at least 1.45x from the previous point and 1.60x from the
+         * plateau, and the whole tail stays at least 1.45x above the plateau.
+         * Softer 1.35x-1.40x slopes on cloud VMs are noise, not a ROB exit.
+         */
+        if (prev <= (base_ns * 1.45) && cur >= (prev * 1.45) && cur >= (base_ns * 1.60) &&
+            next >= (base_ns * 1.45)) {
             bool sustained = true;
             size_t tail = 0u;
 
             for (tail = i + 2u; tail < count; tail++) {
-                if (ns_per_pair[tail] < (base_ns * 1.25)) {
+                if (ns_per_pair[tail] < (base_ns * 1.45)) {
                     sustained = false;
                     break;
                 }
