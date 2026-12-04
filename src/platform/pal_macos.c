@@ -322,6 +322,7 @@ lb_status_t pal_platform_ipc_sem_contended(uint32_t round_trips, uint64_t *elaps
     uint32_t i = 0u;
     lb_status_t status = LB_STATUS_ERROR;
 
+    ctx.ba = SEM_FAILED;
     ctx.ab = pal_macos_sem_create(0u);
     if (ctx.ab == SEM_FAILED) {
         goto cleanup;
@@ -383,10 +384,10 @@ cleanup:
         }
         (void)pal_thread_join(thread);
     }
-    if (ctx.ba != SEM_FAILED) {
+    if (ctx.ba != NULL && ctx.ba != SEM_FAILED) {
         (void)sem_close(ctx.ba);
     }
-    if (ctx.ab != SEM_FAILED) {
+    if (ctx.ab != NULL && ctx.ab != SEM_FAILED) {
         (void)sem_close(ctx.ab);
     }
     return status;
