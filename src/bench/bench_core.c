@@ -770,7 +770,7 @@ lb_status_t core_align_run(const lb_cfg_t *cfg)
     {
         char human[LB_NAME_MAX] = {0};
 
-        (void)tty_format_bytes((uint64_t)(2u * page_size), human, sizeof(human));
+        (void)tty_format_bytes(2u * (uint64_t)page_size, human, sizeof(human));
         tty_section(cfg, "Unaligned reads");
         tty_kv(cfg, "Page size", "%zu bytes", page_size);
         tty_kv(cfg, "Buffer", "%s", human);
@@ -1052,7 +1052,7 @@ lb_status_t core_stlf_run(const lb_cfg_t *cfg)
     {
         char human[LB_NAME_MAX] = {0};
 
-        (void)tty_format_bytes((uint64_t)(2u * page_size), human, sizeof(human));
+        (void)tty_format_bytes(2u * (uint64_t)page_size, human, sizeof(human));
         tty_section(cfg, "Store-to-load forwarding");
         tty_kv(cfg, "Page size", "%zu bytes", page_size);
         tty_kv(cfg, "Buffer", "%s", human);

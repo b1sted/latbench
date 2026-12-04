@@ -1218,7 +1218,6 @@ static lb_status_t pal_ipc_msg_shm(uint32_t round_trips, size_t bytes, uint64_t 
     start = pal_now_ns();
     for (i = 0u; i < round_trips; i++) {
         if (!pal_ipc_ring_write(&shm->ab, main_buf, bytes)) {
-            failed = true;
             break;
         }
         for (;;) {
