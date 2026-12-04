@@ -74,8 +74,8 @@
 #define CORE_OP_REPEATS 3u
 
 /* core rob: two independent L3/DRAM misses separated by N mixed int/FP fillers. */
-#define CORE_ROB_MAX_BYTES (UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024))
-#define CORE_ROB_FAST_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
+#define CORE_ROB_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+#define CORE_ROB_FAST_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define CORE_ROB_MIN_NODES 256u
 #define CORE_ROB_PAIRS UINT64_C(393216)
 #define CORE_ROB_FAST_PAIRS UINT64_C(262144)
@@ -1518,8 +1518,15 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
 
     lb_bench_apply_runtime(cfg);
 
-    arena_bytes =
-        lb_bench_arena_cap(cfg, cfg->fast ? CORE_ROB_FAST_BYTES : CORE_ROB_MAX_BYTES, true);
+    /* Fast and full mode share the same 256 MiB ceiling for large L3 caches. */
+    {
+        uint64_t rob_limit = CORE_ROB_MAX_BYTES;
+
+        if (cfg->fast) {
+            rob_limit = CORE_ROB_FAST_BYTES;
+        }
+        arena_bytes = lb_bench_arena_cap(cfg, rob_limit, true);
+    }
     arena_bytes = (arena_bytes / CORE_MLP_NODE_BYTES) * CORE_MLP_NODE_BYTES;
     node_count = arena_bytes / CORE_MLP_NODE_BYTES;
     half = node_count / 2u;

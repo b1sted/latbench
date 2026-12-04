@@ -47,7 +47,7 @@
 #define DRAM_ROW_REPEATS 3u
 
 /* Compact auto mode: fewer accesses and repeats; arenas stay above L3. */
-#define DRAM_FAST_MAX_BYTES (UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024))
+#define DRAM_FAST_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define DRAM_BW_FAST_REPEATS 2u
 #define DRAM_ROW_FAST_ACCESSES UINT64_C(262144)
 #define DRAM_ROW_FAST_REPEATS 2u
@@ -56,7 +56,7 @@
 #define DRAM_LAT_NODE_BYTES 64u
 #define DRAM_LAT_NODE_PAD (DRAM_LAT_NODE_BYTES - sizeof(lb_chase_node_t))
 #define DRAM_LAT_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
-#define DRAM_LAT_FAST_MAX_BYTES (UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024))
+#define DRAM_LAT_FAST_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define DRAM_LAT_MIN_NODES 1024u
 #define DRAM_LAT_ACCESSES UINT64_C(1048576)
 #define DRAM_LAT_FAST_ACCESSES UINT64_C(262144)
@@ -863,8 +863,15 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
 
     lb_bench_apply_runtime(cfg);
 
-    arena_bytes =
-        lb_bench_arena_cap(cfg, cfg->fast ? DRAM_LAT_FAST_MAX_BYTES : DRAM_LAT_MAX_BYTES, true);
+    /* Fast and full mode share the same 256 MiB ceiling for large L3 caches. */
+    {
+        uint64_t lat_limit = DRAM_LAT_MAX_BYTES;
+
+        if (cfg->fast) {
+            lat_limit = DRAM_LAT_FAST_MAX_BYTES;
+        }
+        arena_bytes = lb_bench_arena_cap(cfg, lat_limit, true);
+    }
     arena_bytes = (arena_bytes / page_size) * page_size;
     node_count = arena_bytes / DRAM_LAT_NODE_BYTES;
     if (node_count < DRAM_LAT_MIN_NODES) {
