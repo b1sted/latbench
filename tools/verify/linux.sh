@@ -425,13 +425,13 @@ chk(d)' "$RDIR/p.json" 2>/dev/null; then
 run_edge_flags() {
     step "Boundary flags"
     local probe rc
-    for probe in "mem size" "mem line" "mem assoc" "mem prefetch" "tlb size" "tlb fault" "core mlp" "core rob" "dram bw" "dram row" "dram lat" "numa dist" "numa bw"; do
+    for probe in "mem size" "mem line" "mem assoc" "mem prefetch" "tlb size" "tlb fault" "core mlp" "core rob" "dram bw" "dram row" "dram lat" "numa dist" "numa bw" "io read" "io fsync"; do
         rc=0
         # shellcheck disable=SC2086
         "$BIN" $probe --max-mem 1 --batch-ms 1 --no-color >"$RDIR/p.out" 2>"$RDIR/p.err" || rc=$?
         [ "$rc" -eq 0 ] || rec_fail "max-mem=1 exit=$rc: $probe"
     done
-    for probe in "sys freq" "mem size" "mem l1i" "tlb size" "topo falseshare"; do
+    for probe in "sys freq" "mem size" "mem l1i" "tlb size" "topo falseshare" "io read" "io fsync"; do
         rc=0
         # shellcheck disable=SC2086
         "$BIN" $probe --batch-ms 0 --max-mem 4 --no-color >"$RDIR/p.out" 2>"$RDIR/p.err" || rc=$?
@@ -455,6 +455,7 @@ run_taskset_and_numa() {
         taskset -c 0 "$BIN" topo pingpong --no-color
         taskset -c 0 "$BIN" topo pingpong --json
         taskset -c 0 "$BIN" topo falseshare --no-color 2>&1
+        taskset -c 0 "$BIN" ipc msg --no-color
         taskset -c 0 "$BIN" numa dist --no-color
         taskset -c 0 "$BIN" numa bw --no-color
         taskset -c 0 "$BIN" dram bw --threads 4 --max-mem 8 --no-color
