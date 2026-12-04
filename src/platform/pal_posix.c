@@ -276,6 +276,18 @@ lb_status_t pal_thread_join(pal_thread_t *t)
 #ifndef RAMFS_MAGIC
 #define RAMFS_MAGIC 0x858458f6
 #endif
+#ifndef EXT4_SUPER_MAGIC
+#define EXT4_SUPER_MAGIC 0xef53
+#endif
+#ifndef BTRFS_SUPER_MAGIC
+#define BTRFS_SUPER_MAGIC 0x9123683e
+#endif
+#ifndef XFS_SUPER_MAGIC
+#define XFS_SUPER_MAGIC 0x58465342
+#endif
+#ifndef F2FS_SUPER_MAGIC
+#define F2FS_SUPER_MAGIC 0xf2f52010
+#endif
 #ifndef OVERLAYFS_MAGIC
 #define OVERLAYFS_MAGIC 0x794c7630
 #endif
@@ -1600,9 +1612,16 @@ static void pal_io_describe_fs(const char *path, pal_io_dir_info_t *out)
     } else if (sfs.f_type == (long)RAMFS_MAGIC) {
         (void)snprintf(out->fs_name, sizeof(out->fs_name), "ramfs");
         out->is_tmpfs = true;
+    } else if (sfs.f_type == (long)EXT4_SUPER_MAGIC) {
+        (void)snprintf(out->fs_name, sizeof(out->fs_name), "ext4");
+    } else if (sfs.f_type == (long)BTRFS_SUPER_MAGIC) {
+        (void)snprintf(out->fs_name, sizeof(out->fs_name), "btrfs");
+    } else if (sfs.f_type == (long)XFS_SUPER_MAGIC) {
+        (void)snprintf(out->fs_name, sizeof(out->fs_name), "xfs");
+    } else if (sfs.f_type == (long)F2FS_SUPER_MAGIC) {
+        (void)snprintf(out->fs_name, sizeof(out->fs_name), "f2fs");
     } else if (sfs.f_type == (long)OVERLAYFS_MAGIC) {
-        (void)snprintf(out->fs_name, sizeof(out->fs_name), "overlay");
-        out->is_tmpfs = true;
+        (void)snprintf(out->fs_name, sizeof(out->fs_name), "overlayfs");
     } else {
         (void)snprintf(out->fs_name, sizeof(out->fs_name), "type_%lx", (unsigned long)sfs.f_type);
     }
