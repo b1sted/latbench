@@ -397,8 +397,7 @@ static void test_ipc(void)
                "pal_ipc_sync_contended rejects NULL output");
     check_true(pal_ipc_msg(0u, &msg) == LB_STATUS_INVALID_ARG,
                "pal_ipc_msg rejects zero round trips");
-    check_true(pal_ipc_msg(8u, NULL) == LB_STATUS_INVALID_ARG,
-               "pal_ipc_msg rejects NULL output");
+    check_true(pal_ipc_msg(8u, NULL) == LB_STATUS_INVALID_ARG, "pal_ipc_msg rejects NULL output");
 
     status = pal_ipc_sync_uncontended(1000u, &sync);
     check_true(status == LB_STATUS_OK, "pal_ipc_sync_uncontended completes a small batch");
