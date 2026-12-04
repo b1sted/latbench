@@ -222,6 +222,7 @@ lb_status_t io_fsync_run(const lb_cfg_t *cfg)
     uint64_t *pwrite_raw = NULL;
     double *scratch = NULL;
     uint32_t capacity = 0u;
+    size_t pwrite_capacity = 0u;
     uint64_t baseline = 0u;
     double fsync_p10_us = 0.0;
     double fsync_p50_us = 0.0;
@@ -257,11 +258,12 @@ lb_status_t io_fsync_run(const lb_cfg_t *cfg)
 
     capacity = io_scale_samples(cfg->batch_ms, IO_FSYNC_SAMPLES_PER_MS, IO_FSYNC_MIN_SAMPLES,
                                 IO_FSYNC_MAX_SAMPLES);
+    pwrite_capacity = (size_t)capacity * 2u;
 
     fsync_raw = malloc((size_t)capacity * sizeof(*fsync_raw));
     datasync_raw = malloc((size_t)capacity * sizeof(*datasync_raw));
-    pwrite_raw = malloc((size_t)capacity * sizeof(*pwrite_raw));
-    scratch = malloc((size_t)capacity * sizeof(*scratch));
+    pwrite_raw = malloc(pwrite_capacity * sizeof(*pwrite_raw));
+    scratch = malloc(pwrite_capacity * sizeof(*scratch));
     if (fsync_raw == NULL || datasync_raw == NULL || pwrite_raw == NULL || scratch == NULL) {
         tty_err("io fsync: cannot allocate sample buffers");
         status = LB_STATUS_NOMEM;
@@ -274,8 +276,9 @@ lb_status_t io_fsync_run(const lb_cfg_t *cfg)
     tty_kv(cfg, "Minimum samples", "%" PRIu32 " per operation", IO_FSYNC_MIN_SAMPLES);
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
-    status = pal_io_fsync_probe(cfg->io_dir, cfg->batch_ms, IO_FSYNC_MIN_SAMPLES, fsync_raw,
-                                datasync_raw, pwrite_raw, (size_t)capacity, &result);
+    status =
+        pal_io_fsync_probe(cfg->io_dir, cfg->batch_ms, IO_FSYNC_MIN_SAMPLES, fsync_raw,
+                           datasync_raw, pwrite_raw, pwrite_capacity, (size_t)capacity, &result);
     if (status != LB_STATUS_OK) {
         tty_err("io fsync: probe failed (status %d)", (int)status);
         goto cleanup;

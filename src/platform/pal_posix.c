@@ -1876,7 +1876,7 @@ static int pal_io_datasync(int fd)
 
 lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t min_samples,
                                uint64_t *fsync_samples_ns, uint64_t *datasync_samples_ns,
-                               uint64_t *pwrite_samples_ns, size_t capacity,
+                               uint64_t *pwrite_samples_ns, size_t pwrite_capacity, size_t capacity,
                                pal_io_fsync_result_t *out)
 {
     pal_io_dir_info_t info = {0};
@@ -1909,7 +1909,7 @@ lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t 
     if (needed < 8u) {
         needed = 8u;
     }
-    if (capacity < (size_t)needed) {
+    if (capacity < (size_t)needed || pwrite_capacity < (size_t)needed) {
         return LB_STATUS_INVALID_ARG;
     }
 
@@ -1989,7 +1989,7 @@ lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t 
                 goto cleanup;
             }
             write_end = pal_now_ns();
-            if ((size_t)pwrite_count < capacity) {
+            if ((size_t)pwrite_count < pwrite_capacity) {
                 pwrite_samples_ns[pwrite_count] =
                     (write_end >= write_begin) ? (write_end - write_begin) : 0u;
                 pwrite_count++;
@@ -2018,7 +2018,7 @@ lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t 
                 goto cleanup;
             }
             write_end = pal_now_ns();
-            if ((size_t)pwrite_count < capacity) {
+            if ((size_t)pwrite_count < pwrite_capacity) {
                 pwrite_samples_ns[pwrite_count] =
                     (write_end >= write_begin) ? (write_end - write_begin) : 0u;
                 pwrite_count++;
