@@ -50,7 +50,9 @@ Dependency-free latency and microarchitecture benchmarking tool written in stric
 - **`topo`**: L1 atomics (`fetch_add`, `fence_seq`), the false-sharing (coherence line) boundary, and a core-to-core latency matrix (RTT/2) through CAS and flag ping-pong, using `pal_cpu_list()` and best-of-five batches per pair.
 - **`numa`**: Local versus cross-node NUMA memory latency (`numa dist`) and bandwidth (`numa bw`, with `--threads`), implemented directly over Linux syscalls (`mbind`, `set_mempolicy`, `getcpu`) without `libnuma`; skipped gracefully on single-node hosts, restricted containers, and macOS.
 - **`os`**: vDSO versus `sys_write` overhead, thread and process context switches (pipes), scheduler wakeup (`mutex+cond`), TLB shootdown (`mprotect`), `fork()`, `SIGUSR1` delivery, `nanosleep` overshoot, scheduler preemption jitter (`os sched`), and, on Linux only, swap-in latency via `/proc/swaps` and `MADV_PAGEOUT` (`os swap`, not part of `auto`).
-- **`auto`**: Runs the full cycle of 33 key probes and prints a single `Passport:` card, a `--csv` table, or a structured `--json` document. Transparent huge pages are enabled automatically when the kernel supports them and neither `--thp` nor `--no-thp` was given.
+- **`ipc`**: Uncontended and contended synchronization costs for `pthread_mutex`, POSIX semaphores, and the platform fast path (futex on Linux, `os_unfair_lock` on macOS) in `ipc sync`; pipe latency and throughput for 1 B, 4 KiB, and 64 KiB messages, plus shared-memory/eventfd transport when available, in `ipc msg`.
+- **`io`**: Direct and cached 4 KiB random-read latency (`io read`), and `fsync`, `fdatasync`/`F_FULLFSYNC`, and timed 4 KiB `pwrite` durability costs (`io fsync`) on a temporary probe file, with `--io-dir` to select the target filesystem.
+- **`auto`**: Runs the full cycle of 33 key probes and prints a single `Passport:` card, a `--csv` table, or a structured `--json` document. Transparent huge pages are enabled automatically when the kernel supports them and neither `--thp` nor `--no-thp` was given. IPC and I/O probes are intentionally excluded from `auto`.
 - **Zero bloat**: Clean ISO C99, no external dependencies, and an isolated platform abstraction layer (PAL).
 
 ## Architecture
@@ -61,11 +63,11 @@ The code is split into a portable engine, benchmark modules, and a thin platform
 include/            Public headers shared across core, bench, and PAL
   pal/              Platform abstraction and compiler primitive interfaces
 src/core/           Portable engine: CLI, stats, step detector, TTY plots, main
-src/bench/          Benchmark suites (sys, mem, tlb, core, branch, dram, topo, os)
+src/bench/          Benchmark suites (sys, mem, tlb, core, branch, dram, topo, os, ipc, io)
 src/platform/       Platform implementations
-  pal_posix.c       POSIX.1-2008 fallbacks (threads, pipes, signals, mappings)
-  pal_linux.c       Linux/Android specifics (affinity, THP, /proc, MADV_PAGEOUT)
-  pal_macos.c       macOS specifics (mach_absolute_time, QoS, sysctl)
+  pal_posix.c       POSIX.1-2008 fallbacks (threads, pipes, signals, mappings, IPC, I/O probes)
+  pal_linux.c       Linux/Android specifics (affinity, THP, /proc, futex, MADV_PAGEOUT)
+  pal_macos.c       macOS specifics (mach_absolute_time, QoS, sysctl, unfair locks, POSIX sem)
   pal_internal.h    Private pal_mem and pal_thread layouts shared by the above
 tests/              Unit, integration, and optimizer self-tests
 ```
@@ -250,13 +252,13 @@ it locally:
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./latbench_0.3.1_*.deb
+sudo apt install ./latbench_0.4.0_*.deb
 
 # Fedora / RHEL / openSUSE
-sudo dnf install ./latbench-0.3.1.*.rpm
+sudo dnf install ./latbench-0.4.0.*.rpm
 
 # Arch Linux
-sudo pacman -U ./latbench-0.3.1-*.pkg.tar.zst
+sudo pacman -U ./latbench-0.4.0-*.pkg.tar.zst
 ```
 
 </details>
@@ -286,7 +288,7 @@ confused with the native Linux packages, while the installed package name is
 `latbench`:
 
 ```bash
-pkg install ./latbench-termux_0.3.1_*.deb
+pkg install ./latbench-termux_0.4.0_*.deb
 ```
 
 </details>
@@ -375,6 +377,7 @@ The full option list:
 | `--cool-ms <ms>` | Cool-down between batches (default: 0). |
 | `--no-thp` / `--thp` | Avoid or allow transparent huge pages. The standalone default is `--no-thp`; `auto` enables THP when the kernel reports `always` or `madvise` and neither flag was given explicitly. |
 | `--threads <n>` | Worker threads for `dram bw` and `numa bw` (default: auto, one per available CPU; capped at 64 and by the minimum slice size). |
+| `--io-dir <path>` | Directory used for the `io read` and `io fsync` probe files (default: `TMPDIR`, then `/tmp`). |
 | `--no-timing` | Skip the hardware ratio thresholds in `selftest` (for emulators and very noisy hosts). Only valid for `selftest`. |
 | `--write` | Modify words during the memory size walk (dirty write-back). |
 | `--long` | Extend the `sys throttle` duration to 10 seconds. |
@@ -389,7 +392,7 @@ The full option list:
 
 ```bash
 ./build/bin/latbench -V
-# latbench v0.3.1 (x86_64)
+# latbench v0.4.0 (x86_64)
 ```
 
 `make test` runs the unit tests and then executes `./build/bin/latbench selftest`
