@@ -22,7 +22,7 @@
 #define IPC_SYNC_ITERATIONS_PER_MS 5000u
 
 /* Two-thread wakeup handoffs are much slower, so fewer round trips suffice. */
-#define IPC_CONTENDED_MIN_ROUNDS 100u
+#define IPC_CONTENDED_MIN_ROUNDS 1000u
 #define IPC_CONTENDED_MAX_ROUNDS 20000u
 #define IPC_CONTENDED_ROUNDS_PER_MS 50u
 

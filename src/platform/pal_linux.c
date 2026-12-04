@@ -971,11 +971,17 @@ lb_status_t pal_numa_current_node(int32_t *node_out)
 static int pal_linux_futex_wait(uint32_t *addr, uint32_t expected, uint32_t *stop)
 {
 #if defined(__NR_futex)
-    while (pal_atomic_load_u32_acquire(addr) == expected &&
-           pal_atomic_load_u32_acquire(stop) == 0u) {
-        const long rc =
-            syscall(__NR_futex, addr, PAL_LINUX_FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0u);
+    for (;;) {
+        const uint32_t cur = pal_atomic_load_u32_acquire(addr);
+        long rc = 0l;
 
+        if (cur != expected) {
+            return 0;
+        }
+        if (pal_atomic_load_u32_acquire(stop) != 0u) {
+            return 0;
+        }
+        rc = syscall(__NR_futex, addr, PAL_LINUX_FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0u);
         if (rc == 0l) {
             continue;
         }
@@ -987,7 +993,6 @@ static int pal_linux_futex_wait(uint32_t *addr, uint32_t expected, uint32_t *sto
         }
         return -1;
     }
-    return 0;
 #else
     (void)addr;
     (void)expected;
@@ -1046,6 +1051,7 @@ static void pal_linux_futex_worker(void *arg)
 
     if (ctx->error != 0u) {
         pal_atomic_store_u32_release(&ctx->stop, 1u);
+        pal_atomic_store_u32_release(&ctx->seq[1], pal_atomic_load_u32_acquire(&ctx->seq[1]) + 1u);
         pal_linux_futex_wake(&ctx->seq[1]);
     }
 }
@@ -1112,6 +1118,8 @@ lb_status_t pal_platform_ipc_futex_contended(uint32_t round_trips, uint64_t *ela
     end = pal_now_ns();
 
     pal_atomic_store_u32_release(&ctx.stop, 1u);
+    pal_atomic_store_u32_release(&ctx.seq[0], pal_atomic_load_u32_acquire(&ctx.seq[0]) + 1u);
+    pal_atomic_store_u32_release(&ctx.seq[1], pal_atomic_load_u32_acquire(&ctx.seq[1]) + 1u);
     pal_linux_futex_wake(&ctx.seq[0]);
     pal_linux_futex_wake(&ctx.seq[1]);
 
@@ -1135,6 +1143,8 @@ lb_status_t pal_platform_ipc_futex_contended(uint32_t round_trips, uint64_t *ela
 cleanup:
     if (thread != NULL) {
         pal_atomic_store_u32_release(&ctx.stop, 1u);
+        pal_atomic_store_u32_release(&ctx.seq[0], pal_atomic_load_u32_acquire(&ctx.seq[0]) + 1u);
+        pal_atomic_store_u32_release(&ctx.seq[1], pal_atomic_load_u32_acquire(&ctx.seq[1]) + 1u);
         pal_linux_futex_wake(&ctx.seq[0]);
         pal_linux_futex_wake(&ctx.seq[1]);
         (void)pal_thread_join(thread);
