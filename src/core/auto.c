@@ -451,6 +451,7 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
      * selection intended for topo ping-pong must not zero one of them.
      */
     run.os_ctx_mode = LB_OS_CTX_BOTH;
+    run.topo_pingpong_cas = false;
     run.runtime_applied = false;
     /*
      * On Linux with THP available, let the auto profile use huge pages even
