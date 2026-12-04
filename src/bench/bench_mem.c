@@ -56,7 +56,7 @@ static const size_t MEM_SIZE_GRID_KIB[] = {
  * Compact auto mode: a fine 1.25x sweep with a short batch keeps the whole
  * passport run short while still resolving the 32 KiB L1d boundary.
  */
-#define MEM_FAST_MAX_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
+#define MEM_FAST_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define MEM_FAST_BATCH_MS 10u
 #define MEM_ASSOC_FAST_MAX_BYTES (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024))
 #define MEM_ASSOC_FAST_ACCESSES 32768u

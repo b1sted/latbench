@@ -74,8 +74,8 @@
 #define CORE_OP_REPEATS 3u
 
 /* core rob: two independent L3/DRAM misses separated by N mixed int/FP fillers. */
-#define CORE_ROB_MAX_BYTES (UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024))
-#define CORE_ROB_FAST_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
+#define CORE_ROB_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+#define CORE_ROB_FAST_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define CORE_ROB_MIN_NODES 256u
 #define CORE_ROB_PAIRS UINT64_C(393216)
 #define CORE_ROB_FAST_PAIRS UINT64_C(262144)
@@ -1469,13 +1469,19 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
         if (prev <= 0.0) {
             continue;
         }
-        if (prev <= (base_ns * 1.45) && cur >= (prev * 1.35) && cur >= (base_ns * 1.35) &&
-            next >= (base_ns * 1.30)) {
+        /*
+         * A real ROB cliff is a sharp, sustained step: every reference curve
+         * rises by at least 1.45x from the previous point and 1.60x from the
+         * plateau, and the whole tail stays at least 1.45x above the plateau.
+         * Softer 1.35x-1.40x slopes on cloud VMs are noise, not a ROB exit.
+         */
+        if (prev <= (base_ns * 1.45) && cur >= (prev * 1.45) && cur >= (base_ns * 1.60) &&
+            next >= (base_ns * 1.45)) {
             bool sustained = true;
             size_t tail = 0u;
 
             for (tail = i + 2u; tail < count; tail++) {
-                if (ns_per_pair[tail] < (base_ns * 1.25)) {
+                if (ns_per_pair[tail] < (base_ns * 1.45)) {
                     sustained = false;
                     break;
                 }
@@ -1518,8 +1524,15 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
 
     lb_bench_apply_runtime(cfg);
 
-    arena_bytes =
-        lb_bench_arena_cap(cfg, cfg->fast ? CORE_ROB_FAST_BYTES : CORE_ROB_MAX_BYTES, true);
+    /* Fast and full mode share the same 256 MiB ceiling for large L3 caches. */
+    {
+        uint64_t rob_limit = CORE_ROB_MAX_BYTES;
+
+        if (cfg->fast) {
+            rob_limit = CORE_ROB_FAST_BYTES;
+        }
+        arena_bytes = lb_bench_arena_cap(cfg, rob_limit, true);
+    }
     arena_bytes = (arena_bytes / CORE_MLP_NODE_BYTES) * CORE_MLP_NODE_BYTES;
     node_count = arena_bytes / CORE_MLP_NODE_BYTES;
     half = node_count / 2u;
