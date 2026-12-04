@@ -1597,6 +1597,7 @@ static void pal_io_restore_xfsz(const struct sigaction *old_action, bool install
 #endif
 }
 
+#if defined(__linux__)
 typedef struct pal_io_fs_magic_t {
     uint64_t magic;
     const char *name;
@@ -1615,6 +1616,7 @@ static const pal_io_fs_magic_t PAL_IO_FS_MAGICS[] = {
     {UINT64_C(0x6969), "nfs", false},           {UINT64_C(0xfe534d42), "smb", false},
     {UINT64_C(0xff534d42), "cifs", false},
 };
+#endif
 
 static void pal_io_describe_fs(const char *path, pal_io_dir_info_t *out)
 {
@@ -2861,6 +2863,8 @@ lb_status_t pal_os_sleep_us(uint32_t target_us, uint32_t samples, uint64_t *samp
 }
 
 #if !defined(__linux__)
+/* The stub never writes through samples_ns; the signature must match Linux. */
+/* cppcheck-suppress constParameterPointer */
 lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t capacity,
                               size_t *out_count, pal_os_swap_result_t *out)
 {
