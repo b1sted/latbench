@@ -781,6 +781,18 @@ lb_status_t mem_line_run(const lb_cfg_t *cfg)
         goto cleanup;
     }
     line_bytes = mem_line_estimate(series);
+    if (line_bytes > 0u) {
+        lb_passport_t *passport = lb_passport_mutable();
+
+        /*
+         * The stride probe runs on a single thread, so it is the most robust
+         * coherence-line estimate on hosts without CPU pinning. Let auto
+         * replace a false-sharing result only when this probe found a line.
+         */
+        if (passport->coherence_line_bytes == 0u || (cfg->auto_mode && !pal_pin_supported())) {
+            passport->coherence_line_bytes = (uint32_t)line_bytes;
+        }
+    }
     tty_blank(cfg);
     if (line_bytes > 0u) {
         tty_kv(cfg, "Cache line", "~%zu B (stride jump threshold)", line_bytes);

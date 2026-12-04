@@ -38,6 +38,7 @@ static const lb_auto_probe_t AUTO_PROBES[] = {
     {"mem", "l1i", mem_l1i_run},
     {"mem", "assoc", mem_assoc_run},
     {"mem", "prefetch", mem_prefetch_run},
+    {"mem", "line", mem_line_run},
     {"tlb", "size", tlb_size_run},
     {"tlb", "fault", tlb_fault_run},
     {"core", "ilp", core_ilp_run},
@@ -451,6 +452,7 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
      * selection intended for topo ping-pong must not zero one of them.
      */
     run.os_ctx_mode = LB_OS_CTX_BOTH;
+    run.topo_pingpong_cas = false;
     run.runtime_applied = false;
     /*
      * On Linux with THP available, let the auto profile use huge pages even
@@ -481,6 +483,18 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
         if (strcmp(AUTO_PROBES[index].module, "topo") == 0 && passport->cpu_count < 2u) {
             tty_progress(&run, "auto: %s %s ... skipped (single CPU)", AUTO_PROBES[index].module,
                          AUTO_PROBES[index].name);
+            continue;
+        }
+        /*
+         * With CPU pinning available, topo falseshare measures the coherence
+         * line without migration noise. Unpinned hosts (for example macOS)
+         * use the single-threaded stride probe first so a migrating
+         * false-sharing pair cannot publish a too-small line size.
+         */
+        if (strcmp(AUTO_PROBES[index].module, "mem") == 0 &&
+            strcmp(AUTO_PROBES[index].name, "line") == 0 && pal_pin_supported()) {
+            tty_progress(&run, "auto: %s %s ... skipped (CPU pinning available)",
+                         AUTO_PROBES[index].module, AUTO_PROBES[index].name);
             continue;
         }
 
