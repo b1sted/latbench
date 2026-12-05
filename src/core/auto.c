@@ -939,6 +939,7 @@ static void auto_aggregate_quality(lb_metric_quality_t *dst, const lb_passport_t
     bool any_small = false;
     bool any_unsupported = false;
     bool any_noisy = false;
+    bool any_suspect = false;
     const lb_metric_quality_t *first_bad = NULL;
     const lb_metric_quality_t *last_q = NULL;
 
@@ -964,6 +965,11 @@ static void auto_aggregate_quality(lb_metric_quality_t *dst, const lb_passport_t
             if (first_bad == NULL) {
                 first_bad = q;
             }
+        } else if (q->status == LB_QUALITY_SUSPECT) {
+            any_suspect = true;
+            if (first_bad == NULL) {
+                first_bad = q;
+            }
         } else if (q->status == LB_QUALITY_NOISY) {
             any_noisy = true;
             if (first_bad == NULL) {
@@ -985,12 +991,14 @@ static void auto_aggregate_quality(lb_metric_quality_t *dst, const lb_passport_t
             lb_passport_set_quality(dst, LB_QUALITY_NOT_DETECTED, "not_detected");
         }
     } else if (any_noisy) {
-        lb_passport_set_quality(dst, LB_QUALITY_NOISY, "dvfs_drift");
+        lb_passport_set_quality(dst, LB_QUALITY_NOISY, first_bad->reason);
     } else if (ok_count > 0u && ok_count < repeats) {
         lb_passport_set_quality(dst, LB_QUALITY_NOISY, "intermittent_detection");
     } else if (check_spread && st != NULL && st->n >= 2u && st->min > 0.0 &&
                (st->max / st->min) > 1.50) {
         lb_passport_set_quality(dst, LB_QUALITY_NOISY, "high_run_spread");
+    } else if (any_suspect) {
+        lb_passport_set_quality(dst, LB_QUALITY_SUSPECT, first_bad->reason);
     } else if (ok_count > 0u) {
         lb_passport_set_quality(dst, LB_QUALITY_OK, "measured");
     } else if (last_q != NULL) {
