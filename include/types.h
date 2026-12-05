@@ -114,6 +114,7 @@ typedef struct lb_measurement_t {
     uint32_t max_mem_mb;
     uint32_t batch_ms;
     uint32_t cool_ms;
+    uint32_t dram_scale;
     bool no_thp;
     int32_t cpu_id;
     const char *qos;
