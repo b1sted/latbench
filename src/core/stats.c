@@ -191,6 +191,22 @@ static bool stats_same_direction(double prev_lower, double prev_upper, double lo
     return ((prev_upper >= prev_lower) == (upper >= lower));
 }
 
+/* True when every point in [begin, end) is strictly above the one before it. */
+static bool stats_monotonic_rising(const double *values, size_t begin, size_t end)
+{
+    size_t i = 0u;
+
+    if (values == NULL || end <= begin) {
+        return false;
+    }
+    for (i = begin + 1u; i < end; i++) {
+        if (!(values[i] > values[i - 1u])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /*
  * A stable intermediate plateau means two sharp transitions belong to separate
  * cache or TLB levels even when they are close on the grid. A run of one or two
@@ -201,7 +217,14 @@ static bool stats_plateau_between(const double *values, size_t begin, size_t end
     if (values == NULL || end <= begin || (end - begin) < STATS_STEP_WINDOW) {
         return false;
     }
-    return stats_plateau_stable(values + begin, end - begin);
+    if (!stats_plateau_stable(values + begin, end - begin)) {
+        return false;
+    }
+    if (stats_monotonic_rising(values, begin, end) && values[begin] > 0.0 &&
+        (values[end - 1u] / values[begin]) > 1.25) {
+        return false;
+    }
+    return true;
 }
 
 /*
@@ -226,6 +249,18 @@ static void stats_add_step(stats_steps_t *steps, size_t *boundaries, size_t *edg
             const size_t gap = (fit > prev_boundary) ? (fit - prev_boundary) : 0u;
             const double x_ratio = (double)x[fit] / (double)x[prev_boundary];
             const bool plateau = stats_plateau_between(smoothed, prev_edge, fit);
+            /*
+             * A previous step that landed on a rising, unstable upper window
+             * did not resolve to a new level; the curve is still climbing out
+             * of the same transition. A later step on that ramp belongs to the
+             * same exit even when the working-set ratio is large.
+             */
+            const bool prev_upper_ramp = (prev->upper_spread > STATS_STEP_PLATEAU_SPREAD_MAX);
+            const bool merge =
+                (gap <= STATS_STEP_MERGE_POINTS) &&
+                (is_gradual
+                     ? (x_ratio < STATS_STEP_MERGE_RATIO)
+                     : (!plateau && ((x_ratio < STATS_STEP_MERGE_RATIO) || prev_upper_ramp)));
 
             /*
              * A smooth gradual ramp belongs to the same level as the step
@@ -233,8 +268,7 @@ static void stats_add_step(stats_steps_t *steps, size_t *boundaries, size_t *edg
              * plateau in between: two real levels separated by even a few flat
              * points must stay separate.
              */
-            if ((gap <= STATS_STEP_MERGE_POINTS) && (x_ratio < STATS_STEP_MERGE_RATIO) &&
-                (is_gradual || !plateau)) {
+            if (merge) {
                 prev->x_upper = x[edge];
                 prev->x = prev->x_lower;
                 prev->upper_ns = upper;

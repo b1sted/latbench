@@ -527,6 +527,74 @@ static void test_detect_noisy_first_point_with_real_steps(void)
     }
 }
 
+static void test_detect_regression_curves(void)
+{
+    enum { POINT_COUNT = 16 };
+    size_t x[POINT_COUNT] = {0u};
+    double latency[POINT_COUNT] = {0.0};
+    stats_steps_t steps = {0};
+    size_t i = 0u;
+
+    /*
+     * 256 MiB arena whose L3 only begins rising on the last two points must
+     * not produce a bogus L3 threshold without an upper plateau.
+     */
+    build_log_x(x, POINT_COUNT, 13u);
+    for (i = 0u; i < POINT_COUNT; i++) {
+        if (x[i] <= 32768u) {
+            latency[i] = 1.1;
+        } else if (x[i] <= 1048576u) {
+            latency[i] = 4.2;
+        } else if (i < POINT_COUNT - 2u) {
+            latency[i] = 12.5;
+        } else {
+            latency[i] = 28.0 + (double)(i - (POINT_COUNT - 2u)) * 18.0;
+        }
+    }
+    check_true(stats_detect_steps(x, latency, POINT_COUNT, &steps) == LB_STATUS_OK &&
+                   steps.count == 2u,
+               "boundary climb on last two points does not fabricate an L3 step");
+
+    /*
+     * Continuous monotonic ramp after L2 (e.g., Apple Silicon L2->SLC->DRAM
+     * transition) must collapse into one L2 exit rather than inventing L3.
+     */
+    for (i = 0u; i < POINT_COUNT; i++) {
+        if (i < 5u) {
+            latency[i] = 1.0;
+        } else if (i < 9u) {
+            latency[i] = 3.5;
+        } else if (i == 9u) {
+            latency[i] = 12.0;
+        } else if (i == 10u) {
+            latency[i] = 15.0;
+        } else if (i == 11u) {
+            latency[i] = 19.0;
+        } else {
+            latency[i] = 72.0;
+        }
+    }
+    check_true(stats_detect_steps(x, latency, POINT_COUNT, &steps) == LB_STATUS_OK &&
+                   steps.count == 2u,
+               "continuous post-L2 monotonic ramp does not invent a fake L3 step");
+
+    /* Noisy RISC-V two-level cache with +/-10% jitter still finds L1 and L2. */
+    for (i = 0u; i < POINT_COUNT; i++) {
+        const double jitter = ((i % 2u) == 0u) ? 0.92 : 1.08;
+
+        if (x[i] <= 32768u) {
+            latency[i] = 2.0 * jitter;
+        } else if (x[i] <= 262144u) {
+            latency[i] = 9.0 * jitter;
+        } else {
+            latency[i] = 68.0 * jitter;
+        }
+    }
+    check_true(stats_detect_steps(x, latency, POINT_COUNT, &steps) == LB_STATUS_OK &&
+                   steps.count == 2u && steps.items[0].x == 32768u && steps.items[1].x == 262144u,
+               "noisy RISC-V two-level curve recovers L1 and L2 cleanly");
+}
+
 static void test_detect_validation(void)
 {
     const size_t x[4] = {1u, 2u, 2u, 4u};
@@ -660,6 +728,7 @@ int main(void)
     test_detect_flat_plateau();
     test_detect_noisy_first_point_flat();
     test_detect_noisy_first_point_with_real_steps();
+    test_detect_regression_curves();
     test_detect_validation();
     test_series();
     test_series_summary();

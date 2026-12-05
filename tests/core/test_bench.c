@@ -151,6 +151,14 @@ static void test_mem_l1i_estimator(void)
         1.00, 1.00, 1.00, 1.00, 1.00, 1.40, 1.40, 1.40, 1.40,
         1.40, 1.40, 1.40, 1.40, 1.40, 1.40, 1.40, 1.40,
     };
+    static const double INTEL_UOP_12K_PLUS_L2[17] = {
+        1.00, 1.00, 1.00, 1.00, 1.00, 1.35, 1.35, 1.35, 1.35,
+        1.35, 1.35, 2.50, 2.50, 2.50, 2.50, 2.50, 2.50,
+    };
+    static const double MACOS_FLAT_L1I[17] = {
+        0.45, 0.45, 0.46, 0.45, 0.46, 0.47, 0.46, 0.47, 0.47,
+        0.48, 0.48, 0.48, 0.48, 0.49, 0.49, 0.49, 0.49,
+    };
     static const double RYZEN_FLAT[17] = {
         1.159, 1.157, 1.160, 1.158, 1.161, 1.159, 1.162, 1.160, 1.158,
         1.285, 1.283, 1.284, 1.282, 1.244, 1.246, 1.243, 1.244,
@@ -184,6 +192,12 @@ static void test_mem_l1i_estimator(void)
     check_true(!mem_l1i_detect(BYTES, INTEL_UOP_ONLY_12K, 17u, &uop, &l1i, &l1i_ns) &&
                    uop == 12288u && l1i == 0u,
                "mem_l1i does not publish a lone 12 KiB uop-cache step as L1i");
+    check_true(!mem_l1i_detect(BYTES, INTEL_UOP_12K_PLUS_L2, 17u, &uop, &l1i, &l1i_ns) &&
+                   uop == 12288u && l1i == 0u,
+               "mem_l1i does not publish 12 KiB uop-cache when paired with >64 KiB L2");
+    check_true(!mem_l1i_detect(BYTES, MACOS_FLAT_L1I, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 0u,
+               "mem_l1i reports no threshold on gentle macOS-style flat drift");
     check_true(mem_l1i_detect(BYTES, LUCKFOX_AUTO, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
                    l1i == 24576u,
                "mem_l1i keeps Cortex-A7 L1i at 24 KiB despite the 64 KiB L2 step");
@@ -256,6 +270,10 @@ static void test_core_rob_estimator(void)
         65.0,  65.4,  64.8,  89.2,  123.5, 170.1, 236.4, 239.0,
         241.2, 238.5, 242.0, 240.1, 243.3, 239.7, 242.8, 244.0,
     };
+    static const double CACHE_CLIFF[16] = {
+        10.0, 10.1, 10.0, 10.2, 10.1, 10.0, 22.0, 22.5,
+        22.3, 22.6, 22.4, 22.8, 22.5, 22.7, 22.9, 23.0,
+    };
     size_t rob = 0u;
 
     check_true(core_rob_detect(OPS, SKYLAKE, 16u, &rob) && rob == 236u,
@@ -274,6 +292,8 @@ static void test_core_rob_estimator(void)
                "core_rob ignores transient prefetcher spikes before real ROB cliff");
     check_true(!core_rob_detect(OPS, NOISY_SLOPE, 16u, &rob),
                "core_rob rejects a noisy 1.35x-1.40x VM slope");
+    check_true(!core_rob_detect(OPS, CACHE_CLIFF, 16u, &rob),
+               "core_rob rejects a cache-resident (< 20 ns) latency cliff");
     check_true(!core_rob_detect(OPS, FLAT, 16u, &rob), "core_rob rejects flat curve");
     check_true(!core_rob_detect(NULL, FLAT, 16u, &rob), "core_rob rejects NULL ops");
     check_true(!core_rob_detect(OPS, NULL, 16u, &rob), "core_rob rejects NULL latencies");
