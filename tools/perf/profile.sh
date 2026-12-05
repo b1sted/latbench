@@ -34,6 +34,7 @@ RDIR="${RDIR:-results/perf-$HOST_TAG}"
 PROFILE_DIR="$RDIR/profiles"
 PROF_BIN="./build/bin/latbench-prof"
 FAILS=0
+SKIPS=0
 DO_PERF=0
 DO_STAT=0
 DO_MASSIF=0
@@ -119,20 +120,26 @@ make prof
 
 run_perf_record() {
     local data="$PROFILE_DIR/perf.data"
+    local err_file="$PROFILE_DIR/perf-record.err"
 
     if ! command -v perf >/dev/null 2>&1; then
         skip "perf not found"
-        return 1
+        printf 'SKIP: perf not found\n' >"$PROFILE_DIR/perf-report.txt"
+        return 2
     fi
     rm -f "$data"
     log "perf record -> $data"
     if ! perf record --call-graph fp -o "$data" -- \
         "$PROF_BIN" "${TARGET[@]}" \
-        >"$PROFILE_DIR/perf-record.out" 2>"$PROFILE_DIR/perf-record.err"; then
-        log "perf record failed; see $PROFILE_DIR/perf-record.err"
-        if grep -qiE 'permission|paranoid|not permitted' "$PROFILE_DIR/perf-record.err"; then
+        >"$PROFILE_DIR/perf-record.out" 2>"$err_file"; then
+        if grep -qiE 'permission|paranoid|not permitted|not supported|no PMU|sys_perf_event_open' \
+            "$err_file"; then
             log "hint: check kernel.perf_event_paranoid (try 1) or run with more privileges"
+            printf 'SKIP: perf record unavailable on this host\n' \
+                >"$PROFILE_DIR/perf-report.txt"
+            return 2
         fi
+        log "perf record failed; see $err_file"
         return 1
     fi
     perf report --stdio --no-children -i "$data" \
@@ -145,7 +152,8 @@ run_perf_stat() {
 
     if ! command -v perf >/dev/null 2>&1; then
         skip "perf not found"
-        return 1
+        printf 'SKIP: perf not found\n' >"$out"
+        return 2
     fi
     log "perf stat -> $out"
     if ! perf stat -d -- "$PROF_BIN" "${TARGET[@]}" \
@@ -153,6 +161,17 @@ run_perf_stat() {
         log "perf stat -d failed, retrying without -d"
         if ! perf stat -- "$PROF_BIN" "${TARGET[@]}" \
             >/dev/null 2>"$out"; then
+            if grep -qiE 'permission|paranoid|not permitted|not supported|access to performance monitoring|no PMU|sys_perf_event_open' \
+                "$out"; then
+                local tmp="$out.tmp"
+                {
+                    echo "SKIP: perf stat unavailable on this host"
+                    cat "$out"
+                } >"$tmp"
+                mv "$tmp" "$out"
+                skip "perf stat unavailable (PMU/permissions)"
+                return 2
+            fi
             log "perf stat failed; see $out"
             return 1
         fi
@@ -165,7 +184,8 @@ run_massif() {
 
     if ! command -v valgrind >/dev/null 2>&1; then
         skip "valgrind not found"
-        return 1
+        printf 'SKIP: valgrind not found\n' >"$PROFILE_DIR/massif.txt"
+        return 2
     fi
     rm -f "$data"
     log "massif -> $data"
@@ -185,16 +205,34 @@ run_massif() {
 
 if [ "$DO_PERF" -eq 1 ]; then
     step "Sampling profile"
-    run_perf_record || FAILS=$((FAILS + 1))
+    rc=0
+    run_perf_record || rc=$?
+    case "$rc" in
+    0) ;;
+    2) SKIPS=$((SKIPS + 1)) ;;
+    *) FAILS=$((FAILS + 1)) ;;
+    esac
 fi
 if [ "$DO_STAT" -eq 1 ]; then
     step "Hardware counters"
-    run_perf_stat || FAILS=$((FAILS + 1))
+    rc=0
+    run_perf_stat || rc=$?
+    case "$rc" in
+    0) ;;
+    2) SKIPS=$((SKIPS + 1)) ;;
+    *) FAILS=$((FAILS + 1)) ;;
+    esac
 fi
 if [ "$DO_MASSIF" -eq 1 ]; then
     step "Heap profile"
-    run_massif || FAILS=$((FAILS + 1))
+    rc=0
+    run_massif || rc=$?
+    case "$rc" in
+    0) ;;
+    2) SKIPS=$((SKIPS + 1)) ;;
+    *) FAILS=$((FAILS + 1)) ;;
+    esac
 fi
 
-log "Profiling finished: $FAILS failure(s); reports in $PROFILE_DIR"
+log "Profiling finished: $FAILS failure(s), $SKIPS skipped; reports in $PROFILE_DIR"
 [ "$FAILS" -eq 0 ]
