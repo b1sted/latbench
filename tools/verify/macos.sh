@@ -692,7 +692,7 @@ run_smoke_auto_formats() {
 # 4b. Full auto formats, QoS requests, and edge flags.
 run_auto_formats() {
     step "Auto calibration output"
-    "$BIN" auto --out-dir "$RDIR" --emit text,csv,json --no-color \
+    "$BIN" auto --repeat 3 --out-dir "$RDIR" --emit text,csv,json --no-color \
         >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV" 5 "auto"

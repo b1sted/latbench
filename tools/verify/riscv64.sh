@@ -453,7 +453,7 @@ run_auto_profiles() {
     local qos_warns
     "$BIN" -V | tee "$RDIR/version.txt"
 
-    "$BIN" auto --out-dir "$RDIR" --emit text,csv,json --no-color \
+    "$BIN" auto --repeat 3 --out-dir "$RDIR" --emit text,csv,json --no-color \
         >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
     rm -f "$RDIR/auto-stdout.txt"
 
