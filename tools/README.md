@@ -6,28 +6,84 @@ Reports are written under `results/`, which is git-ignored.
 
 ## Host verification
 
+Both host harnesses accept an optional profile as the first positional
+argument and default to `full` for backwards compatibility.
+
 ### `verify/linux.sh`
 
-Runs the complete Linux verification matrix on the current machine:
-
-- machine and topology report (CPU caches, hybrid clusters, THP, NUMA, swap)
-- style checks, formatting, linting, `-O3` and `STATIC=1` builds
-- Clang and GCC strict builds plus unit tests
-- AddressSanitizer and UndefinedBehaviorSanitizer runs
-- CLI contract checks (exit codes, stdout/stderr routing, PTY color)
-- `auto` in text, CSV, and JSON form
-- every benchmark probe in text, CSV, and JSON form
-- heterogeneous CPU cluster, `taskset`, and multi-node NUMA checks
-- resource budgets: binary size, stack usage, `auto` RSS/runtime, DRAM workers
-
 ```sh
-tools/verify/linux.sh
-RUN_BUDGET=0 tools/verify/linux.sh   # skip the budget stage
+tools/verify/linux.sh                 # full profile (default)
+tools/verify/linux.sh smoke           # fast gate, roughly 1-3 minutes
+tools/verify/linux.sh full --rdir results/linux-custom
+RUN_LEAKS=0 RUN_BUDGET=0 RUN_PERF=0 tools/verify/linux.sh full
 ```
 
+`smoke` runs:
+
+- the host environment report (`env.txt`)
+- `make style-check` and `make format-check` when `clang-format` is installed
+- a strict dev build (`-Werror`, honouring `${CC:-cc}`), the release build, and
+  all native unit tests plus `selftest`
+- a compact CLI contract for all 11 modules, including `ipc`, `io`, and
+  `--io-dir` (exit 0 and exit 2 cases)
+- `auto --batch-ms 1 --max-mem 4` in text (`auto.txt`), CSV (`auto.csv`), and
+  JSON (`auto.json`), with JSON/NaN/Inf/ANSI validation
+- the key probes `sys info`, `ipc sync`, `ipc msg`, `io read`, and `io fsync`,
+  both on the default directory and through `--io-dir` inside the build tree
+
+`full` adds the complete diagnostics and profiling matrix:
+
+- style, formatting, and lint; `-O3`, `STATIC=1`, Clang, and GCC builds
+- `make leaks` plus `latbench-asan` runs of `selftest`, `auto`, `ipc sync/msg`,
+  and `io read/fsync`
+- the full CLI contract and PTY `script` checks
+- `auto` in all formats plus edge flags; CPU clusters; every probe in text form
+- the JSON/CSV matrix over every subtest, including `--io-dir`
+- boundary flags (`--max-mem 1`, `--batch-ms 0`) and `taskset`/NUMA checks
+- a 100x `ipc sync` and 20x `ipc msg` race stress test with a Python timeout
+- a `$TMPDIR` versus real-disk I/O comparison (`io-comparison.txt`)
+- `perf-probes.csv` (`probe,rc,wall_seconds,maxrss_kib`)
+- `perf-stability.csv` (`probe,metric,min,p50,max,unit`, five runs)
+- a best-effort `tools/perf/profile.sh --stat` report (`perf-stat.txt`); a
+  restricted PMU or `kernel.perf_event_paranoid` is reported as `SKIP`
+- `tools/perf/budget.sh`, `summary.log`, and a residual-file check for
+  `.latbench-io-*` / `test_*_capture.*`
+
+Options: `--rdir <dir>`, `-h`/`--help`. Environment: `RDIR`, `RUN_LEAKS`,
+`RUN_BUDGET`, `RUN_PERF`. Reports go to `results/linux-<host>-<arch>/`.
+
 Requirements: Linux, GNU `make`, Python 3. Clang, `clang-format`,
-`clang-tidy`, `cppcheck`, `numactl`, and `script` are used when available.
-Reports go to `results/linux-<hostname>-<arch>/`.
+`clang-tidy`, `cppcheck`, `numactl`, `taskset`, and `script` are used when
+available.
+
+### `verify/macos.sh`
+
+```sh
+tools/verify/macos.sh                 # full profile (default)
+tools/verify/macos.sh smoke
+tools/verify/macos.sh full --rdir results/macos-custom
+RUN_LEAKS=0 RUN_BUDGET=0 tools/verify/macos.sh full
+```
+
+The macOS harness mirrors `verify/linux.sh` for Darwin and uses only built-in
+tools (`clang`, `make`, `python3`, `script`); Homebrew is not required.
+
+`smoke` runs style checks, a strict `CC=clang make dev`, the release build and
+unit tests, a compact CLI contract (all 11 modules plus `--io-dir`), `auto` in
+text/CSV/JSON form, and quick `ipc sync/msg` and `io read/fsync` probes.
+
+`full` adds the `-O3` selftest, the Clang/release test matrix, `make leaks`
+with ASan+UBSan (LeakSanitizer is unavailable on macOS), the full CLI contract
+with BSD `script -q /dev/null ...` PTY checks, `auto` with `--qos perf/bg` and
+edge flags, every probe in text/CSV/JSON form, and macOS-specific assertions
+for `os_unfair_lock`, `dispatch_sem`, `F_NOCACHE`, and `fsync`/`F_FULLFSYNC`.
+It also runs 50x `ipc sync` and 15x `ipc msg` stress tests, writes
+`perf-probes.csv` and `perf-stability.csv` (with `ru_maxrss` converted from
+bytes to KiB), runs `tools/perf/budget.sh`, and ends with `summary.log` and a
+residual-file check. `STATIC=1` and `taskset` are never attempted on macOS.
+
+Options: `--rdir <dir>`, `-h`/`--help`. Environment: `RDIR`, `RUN_LEAKS`,
+`RUN_BUDGET`, `RUN_PERF`. Reports go to `results/macos-<host>-<arch>/`.
 
 ## Fake NUMA
 
@@ -56,7 +112,10 @@ the harness compiles into the initramfs.
 
 ### `verify/riscv64.sh`
 
-Runs the profiles used by the manual RISC-V workflows:
+Runs the standalone RISC-V 64 verification profiles (the old dedicated
+`riscv64*.yml` workflows were replaced by `tests.yml` and
+`full-diagnostics.yml`, which cover RISC-V through the reusable `b1sted/ci`
+workflows):
 
 - `smoke` — style, strict build, release build, unit tests, and a quick
   CLI/auto smoke matrix.

@@ -410,56 +410,42 @@ the git-ignored `results/` directory:
 
 | Harness | Purpose |
 | --- | --- |
-| `tools/verify/linux.sh` | Full Linux build/test matrix, CLI contract, every probe, CPU clusters, NUMA checks, and resource budgets. |
+| `tools/verify/linux.sh` | `smoke`/`full` Linux verification: build/test matrix, CLI contract, every probe, CPU clusters, NUMA checks, IPC stress, I/O comparison, perf probes/stability, and resource budgets. |
+| `tools/verify/macos.sh` | `smoke`/`full` macOS (Apple Silicon) verification with BSD `script` PTY checks, ASan+UBSan, macOS IPC/I/O assertions, stress, perf probes/stability, and resource budgets. |
 | `tools/perf/budget.sh` | Deterministic resource ceilings: binary size, stack usage, `auto` RSS/runtime, and DRAM workers. |
 | `tools/perf/profile.sh` | Developer-only `perf`/`stat`/Massif profiles for the `-O2 -g` profiling binary. |
 | `tools/verify/fake-numa.sh` | Synthetic 2- and 4-node NUMA topologies under QEMU, including seccomp and single-node pinning edges. |
-| `tools/verify/riscv64.sh` | Smoke, live-calibration, and full-verification profiles used by the manual RISC-V workflows. |
+| `tools/verify/riscv64.sh` | Standalone smoke, live-calibration, and full-verification profiles for RISC-V hosts. |
 | `tools/luckfox/build.sh` | Static ARMv7/uClibc cross-build bundle for the Luckfox Pico Plus. |
 | `tools/luckfox/run-remote.sh` | Upload the bundle and run the complete suite on the board over SSH. |
 
 See [`tools/README.md`](tools/README.md) for requirements and usage.
 
-The manual `RISC-V 64 Live Calibration` workflow (`riscv64.yml`) runs the same
-strict build and tests on RISE RISC-V Runners (`ubuntu-24.04-riscv`). It can
-optionally execute `make leaks`, a live `auto` calibration (human-readable and
-CSV), and standalone `mem line`, `dram lat`, `dram bw`, `topo pingpong`, and
-`os swap` probes, then uploads the host environment, passport CSV, and text
-logs as build artifacts.
+CI is split into two workflows that delegate to the reusable `b1sted/ci`
+workflows:
 
-### Dispatching RISC-V workflows
+- `Tests and Linters` (`.github/workflows/tests.yml`) runs on push, pull
+  request, and manual dispatch. It covers native Linux amd64, Linux arm64,
+  Linux riscv64, and macOS arm64 runners (macOS Intel is disabled), plus QEMU
+  cross-tests. Each platform runs the fast `smoke` profile.
+- `Full Diagnostics` (`.github/workflows/full-diagnostics.yml`) is a manual
+  `workflow_dispatch` workflow with per-platform boolean inputs and a
+  `timeout_minutes` input (default 45). Each platform runs the `full` profile,
+  and `c-verify.yml` publishes `env.txt`, `auto.txt`, `perf-probes.csv`,
+  `perf-stability.csv`, and `summary.log` to the job summary and uploads the
+  report directory as an artifact.
 
-The `RISC-V 64 Smoke Test` (`riscv64-smoke.yml`) is the fast check: a strict
-build, unit tests, a small CLI contract, and one `auto` run in text, CSV, and
-JSON form. The `RISC-V 64 Full Verification & Benchmarks` workflow
-(`riscv64-full.yml`) runs the complete build/test matrix, ASan/UBSan, every
-probe with text, CSV, and JSON output, the `taskset` edge matrices, and uploads
-the reports. Its `run_clang`, `run_leaks`, and `run_all_probes` boolean inputs
-default to `true`.
-
-All three workflows delegate their checks to `tools/verify/riscv64.sh`, so the
-same `smoke`, `live`, and `full` profiles can be run locally on a RISC-V host.
-
-GitHub only registers a `workflow_dispatch` workflow from the default branch
-(`main`), so commit the workflow files there before the first dispatch. The
-console can then run the version from any branch with `--ref`:
+Both workflows call the same scripts that can be run locally:
 
 ```bash
-gh workflow run riscv64-smoke.yml --ref v0.3
-gh workflow run riscv64-full.yml --ref v0.3 \
-  -f run_clang=true \
-  -f run_leaks=true \
-  -f run_all_probes=true
+tools/verify/linux.sh smoke
+tools/verify/linux.sh full
+tools/verify/macos.sh smoke
+tools/verify/macos.sh full
 ```
 
-Omitting `--ref` runs the `main` version. Inspect the queue and collect the
-artifacts with:
-
-```bash
-gh run list --workflow=riscv64-full.yml --limit 5
-gh run watch <run-id> --exit-status
-gh run download <run-id>
-```
+The `tools/verify/riscv64.sh` script remains available for local RISC-V
+verification.
 
 ## License
 
