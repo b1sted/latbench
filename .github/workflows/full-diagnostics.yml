@@ -27,7 +27,7 @@ on:
         description: Per-platform job timeout in minutes
         required: false
         type: number
-        default: 45
+        default: 120
 
 permissions:
   contents: read

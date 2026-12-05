@@ -384,7 +384,7 @@ expected_csv_cols() {
     "ipc sync") printf '6\n' ;;
     "ipc msg") printf '7\n' ;;
     "io read" | "io fsync") printf '5\n' ;;
-    *) printf '-\n' ;;
+    *) printf '%s\n' '-' ;;
     esac
 }
 
