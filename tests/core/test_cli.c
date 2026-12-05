@@ -77,6 +77,7 @@ static void test_valid_flags(void)
     const char *const emit_args[] = {"latbench", "auto",   "--out-dir",
                                      "/tmp",     "--emit", "text,csv,json"};
     const char *const out_dir_default[] = {"latbench", "auto", "--out-dir", "/tmp"};
+    const char *const dram_scale_args[] = {"latbench", "auto", "--dram-scale", "6"};
     const char *const quiet_args[] = {"latbench", "auto", "--quiet"};
     const char *const ctx_args[] = {"latbench", "os", "ctx", "--mode", "proc"};
     const char *const io_args[] = {"latbench", "io", "read", "--io-dir", "/tmp"};
@@ -120,6 +121,12 @@ static void test_valid_flags(void)
                "auto --out-dir without --emit succeeds");
     check_true(cfg.auto_emit_mask == (LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON),
                "--out-dir defaults to all formats");
+
+    check_true(parse_list(dram_scale_args,
+                          (int)(sizeof(dram_scale_args) / sizeof(dram_scale_args[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "auto --dram-scale 6 succeeds");
+    check_true(cfg.dram_scale == 6u, "--dram-scale stores multiplier");
 
     check_true(parse_list(quiet_args, (int)(sizeof(quiet_args) / sizeof(quiet_args[0])), &cfg,
                           &res) == LB_STATUS_OK,
@@ -196,6 +203,8 @@ static void test_invalid_flags(void)
                                             "/tmp",     "--emit", "xml"};
     const char *const bad_out_dir_scope[] = {"latbench", "sys", "info", "--out-dir", "/tmp"};
     const char *const bad_out_dir_empty[] = {"latbench", "auto", "--out-dir", ""};
+    const char *const bad_dram_scale_zero[] = {"latbench", "auto", "--dram-scale", "0"};
+    const char *const bad_dram_scale_scope[] = {"latbench", "sys", "info", "--dram-scale", "4"};
     char dummy_arg[] = "latbench";
     char *dummy_argv[1] = {NULL};
     FILE *err_file = NULL;
@@ -247,6 +256,10 @@ static void test_invalid_flags(void)
                "--out-dir outside auto is rejected");
     check_true(parse_list(bad_out_dir_empty, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "--out-dir with empty path is rejected");
+    check_true(parse_list(bad_dram_scale_zero, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--dram-scale 0 is rejected");
+    check_true(parse_list(bad_dram_scale_scope, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--dram-scale outside auto/dram is rejected");
 
     check_true(lb_cli_parse(1, NULL, &cfg, &res) == LB_STATUS_INVALID_ARG, "NULL argv is rejected");
     check_true(lb_cli_parse(1, dummy_argv, NULL, &res) == LB_STATUS_INVALID_ARG,
