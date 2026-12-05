@@ -449,12 +449,15 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
      */
     sample_count = MEM_SIZE_SAMPLES;
     batch_ms = lb_bench_batch_ms(cfg, MEM_FAST_BATCH_MS);
-    size_limit = cfg->fast ? MEM_FAST_MAX_BYTES
-                           : ((cfg->max_mem_mb == 0u) ? MEM_SIZE_AUTO_MAX_BYTES : UINT64_MAX);
+    size_limit = cfg->fast ? MEM_FAST_MAX_BYTES : MEM_SIZE_AUTO_MAX_BYTES;
 
     lb_bench_apply_runtime(cfg);
 
-    arena_bytes = lb_bench_arena_cap(cfg, size_limit, true);
+    /*
+     * Target at least 3x L3 so the 1.5x grid places >= 3 points past the L3
+     * step, which stats_detect_steps() requires to report an upper plateau.
+     */
+    arena_bytes = lb_bench_working_set_bytes(cfg, size_limit, 3u, true);
     arena_bytes = (arena_bytes / MEM_NODE_BYTES) * MEM_NODE_BYTES;
     if (arena_bytes < MEM_SIZE_MIN_BYTES) {
         tty_err("memory budget is too small for mem size");

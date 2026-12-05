@@ -51,6 +51,8 @@
 #define DRAM_BW_FAST_REPEATS 2u
 #define DRAM_ROW_FAST_ACCESSES UINT64_C(262144)
 #define DRAM_ROW_FAST_REPEATS 2u
+#define DRAM_ROW_MAX_ACCESSES UINT64_C(1048576)
+#define DRAM_LAT_MAX_ACCESSES UINT64_C(1048576)
 
 /* dram lat: randomized pointer chase above L3, with and without huge pages. */
 #define DRAM_LAT_NODE_BYTES 64u
@@ -431,6 +433,7 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     double mt_read_gibs = 0.0;
     double mt_write_gibs = 0.0;
     double mt_copy_gibs = 0.0;
+    uint32_t dram_scale = LB_BENCH_DEFAULT_DRAM_SCALE;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
     double drift = 0.0;
@@ -441,14 +444,17 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
         return LB_STATUS_INVALID_ARG;
     }
     repeats = cfg->fast ? DRAM_BW_FAST_REPEATS : DRAM_BW_REPEATS;
+    if (cfg->dram_scale > 0u) {
+        dram_scale = cfg->dram_scale;
+    }
     if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
 
     lb_bench_apply_runtime(cfg);
 
-    arena_bytes =
-        lb_bench_arena_cap(cfg, cfg->fast ? DRAM_FAST_MAX_BYTES : DRAM_BW_MAX_BYTES, false);
+    arena_bytes = lb_bench_working_set_bytes(
+        cfg, cfg->fast ? DRAM_FAST_MAX_BYTES : DRAM_BW_MAX_BYTES, dram_scale, false);
     arena_bytes = (arena_bytes / page_size) * page_size;
     if (arena_bytes < DRAM_BW_MIN_BYTES) {
         tty_err("memory budget is too small for dram bw");
@@ -687,11 +693,13 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     lb_bench_apply_runtime(cfg);
 
     /*
-     * Fill the whole arena with 4 KiB rows even when the OS page is 16 KiB.
-     * Dividing by page_size here would leave three quarters of the arena
-     * unused on Apple Silicon and shrink the working set into L2/SLC.
+     * Fill the whole arena with 4 KiB rows even when the OS page is 16 KiB,
+     * and scale to 3x L3 so rounding stays above the 2x L3 validity boundary.
      */
-    arena_bytes = lb_bench_arena_cap(cfg, DRAM_ROW_MAX_BYTES, true);
+    {
+        const uint32_t row_scale = (cfg->dram_scale > 0u) ? cfg->dram_scale : 3u;
+        arena_bytes = lb_bench_working_set_bytes(cfg, DRAM_ROW_MAX_BYTES, row_scale, true);
+    }
     arena_bytes = (arena_bytes / page_size) * page_size;
     row_count = arena_bytes / DRAM_ROW_BYTES;
     if (row_count < DRAM_ROW_MIN_ROWS) {
@@ -701,8 +709,11 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     node_count = row_count * (size_t)DRAM_ROW_NODES_PER_ROW;
     arena_bytes = row_count * DRAM_ROW_BYTES;
     lb_passport_mutable()->measurement.dram_row_arena_bytes = (uint64_t)arena_bytes;
-    if (accesses < (uint64_t)node_count) {
+    if (!cfg->fast && accesses < (uint64_t)node_count) {
         accesses = (uint64_t)node_count;
+        if (accesses > DRAM_ROW_MAX_ACCESSES) {
+            accesses = DRAM_ROW_MAX_ACCESSES;
+        }
     }
 
     arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
@@ -853,10 +864,12 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     size_t arena_bytes = 0u;
     size_t node_count = 0u;
     uint64_t accesses = 0u;
+    uint64_t effective_accesses = 0u;
     uint64_t warmup = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
     double drift = 0.0;
+    uint32_t dram_scale = LB_BENCH_DEFAULT_DRAM_SCALE;
     double thp_ns = 0.0;
     double no_thp_ns = 0.0;
     double delta_ns = 0.0;
@@ -872,21 +885,17 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     accesses = cfg->fast ? DRAM_LAT_FAST_ACCESSES : DRAM_LAT_ACCESSES;
     warmup = cfg->fast ? DRAM_LAT_FAST_WARMUP : DRAM_LAT_WARMUP;
     repeats = cfg->fast ? DRAM_LAT_FAST_REPEATS : DRAM_LAT_REPEATS;
+    if (cfg->dram_scale > 0u) {
+        dram_scale = cfg->dram_scale;
+    }
     if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
 
     lb_bench_apply_runtime(cfg);
 
-    /* Fast and full mode share the same 256 MiB ceiling for large L3 caches. */
-    {
-        uint64_t lat_limit = DRAM_LAT_MAX_BYTES;
-
-        if (cfg->fast) {
-            lat_limit = DRAM_LAT_FAST_MAX_BYTES;
-        }
-        arena_bytes = lb_bench_arena_cap(cfg, lat_limit, true);
-    }
+    arena_bytes = lb_bench_working_set_bytes(
+        cfg, cfg->fast ? DRAM_LAT_FAST_MAX_BYTES : DRAM_LAT_MAX_BYTES, dram_scale, true);
     arena_bytes = (arena_bytes / page_size) * page_size;
     node_count = arena_bytes / DRAM_LAT_NODE_BYTES;
     if (node_count < DRAM_LAT_MIN_NODES) {
@@ -895,8 +904,16 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     }
     arena_bytes = node_count * DRAM_LAT_NODE_BYTES;
     lb_passport_mutable()->measurement.dram_lat_arena_bytes = (uint64_t)arena_bytes;
-    const uint64_t effective_accesses =
-        (accesses < (uint64_t)node_count) ? (uint64_t)node_count : accesses;
+    /*
+     * Link-init touches every node in the arena; keep timed hops bounded so a
+     * multi-GiB working set on a large-L3 host does not stall auto for tens
+     * of seconds.
+     */
+    effective_accesses = accesses;
+    if (!cfg->fast && effective_accesses < (uint64_t)node_count &&
+        (uint64_t)node_count <= DRAM_LAT_MAX_ACCESSES) {
+        effective_accesses = (uint64_t)node_count;
+    }
 
     order = malloc(node_count * sizeof(*order));
     if (order == NULL) {
