@@ -219,7 +219,8 @@ static void mem_publish_cache_steps(const stats_steps_t *steps)
 /*
  * Publish the validity flag for one mem-size level. The L3 flag additionally
  * checks the sysfs hint and the 8 MiB no-hint floor; L1d/L2 only care about a
- * detected step, a boundary clipped by the arena, and DVFS drift.
+ * detected step, plateau quality, a boundary clipped by the arena, DVFS drift,
+ * and a >2x mismatch against the advisory hint (flagged as suspect).
  */
 static void mem_publish_step_quality(lb_metric_quality_t *q, uint64_t metric_bytes,
                                      const stats_steps_t *steps, size_t index, size_t arena_bytes,
@@ -228,6 +229,8 @@ static void mem_publish_step_quality(lb_metric_quality_t *q, uint64_t metric_byt
     char arena_buf[32] = {0};
     char hint_buf[32] = {0};
     char reason[LB_LINE_MAX] = {0};
+    const stats_step_t *step =
+        (steps != NULL && steps->count > index) ? &steps->items[index] : NULL;
 
     (void)tty_format_bytes((uint64_t)arena_bytes, arena_buf, sizeof(arena_buf));
 
@@ -237,8 +240,12 @@ static void mem_publish_step_quality(lb_metric_quality_t *q, uint64_t metric_byt
         lb_passport_set_quality(q, LB_QUALITY_BELOW_L3, reason);
         return;
     }
-    if (steps != NULL && steps->count > index && steps->items[index].x_upper >= arena_bytes) {
+    if (step != NULL && step->x_upper >= arena_bytes) {
         lb_passport_set_quality(q, LB_QUALITY_ARENA_TOO_SMALL, "step_at_arena_boundary");
+        return;
+    }
+    if (is_l3 && step != NULL && step->upper_count < 3u) {
+        lb_passport_set_quality(q, LB_QUALITY_ARENA_TOO_SMALL, "no_upper_plateau");
         return;
     }
     if (metric_bytes == 0u) {
@@ -249,6 +256,24 @@ static void mem_publish_step_quality(lb_metric_quality_t *q, uint64_t metric_byt
         } else {
             lb_passport_set_quality(q, LB_QUALITY_NOT_DETECTED, "not_detected");
         }
+        return;
+    }
+    if (is_l3 && step != NULL && step->upper_spread > 1.50 && step->ratio < 1.80) {
+        lb_passport_set_quality(q, LB_QUALITY_NOISY, "unstable_upper_plateau");
+        return;
+    }
+    if (index == 1u && l2_hint > 0u &&
+        ((metric_bytes * UINT64_C(2) < l2_hint) || (metric_bytes > l2_hint * UINT64_C(2)))) {
+        (void)tty_format_bytes(l2_hint, hint_buf, sizeof(hint_buf));
+        (void)snprintf(reason, sizeof(reason), "differs_gt_2x_L2_hint_%s", hint_buf);
+        lb_passport_set_quality(q, LB_QUALITY_SUSPECT, reason);
+        return;
+    }
+    if (is_l3 && l3_hint > 0u &&
+        ((metric_bytes * UINT64_C(2) < l3_hint) || (metric_bytes > l3_hint * UINT64_C(2)))) {
+        (void)tty_format_bytes(l3_hint, hint_buf, sizeof(hint_buf));
+        (void)snprintf(reason, sizeof(reason), "differs_gt_2x_L3_hint_%s", hint_buf);
+        lb_passport_set_quality(q, LB_QUALITY_SUSPECT, reason);
         return;
     }
     lb_passport_set_quality(q, (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
