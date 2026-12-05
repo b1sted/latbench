@@ -135,6 +135,12 @@ The optional stages can also be controlled with `--clang`/`--no-clang`,
 `--auto`/`--no-auto`, and `--extra`/`--no-extra`. Reports go to
 `results/riscv64-<profile>/`.
 
+`smoke` and `full` run `auto` once with `--out-dir` and validate the resulting
+`auto.txt`, `auto.csv`, and `auto.json`. `live` keeps its combined calibration
+log in `live-info.txt`, writes the same three auto files, and preserves
+`passport.csv` as a copy of `auto.csv`. `summary.log` records `PASS`/`SKIP`
+lines and a `quality:` summary when Python 3 is available.
+
 ## Luckfox Pico Plus
 
 ### `luckfox/build.sh`

@@ -392,10 +392,12 @@ expected_csv_cols() {
 run_smoke_build() {
     step "Style checks and formatting"
     make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
     if command -v clang-format >/dev/null 2>&1; then
         make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
     else
-        log "NOTE: clang-format not installed, skipping format-check"
+        log "SKIP: format-check (clang-format not installed)"
     fi
 
     step "Strict Clang dev build and tests"
@@ -410,18 +412,21 @@ run_smoke_build() {
 run_build_matrix() {
     step "Style checks and linters"
     make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
 
     if command -v clang-format >/dev/null 2>&1; then
         make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
     else
-        log "NOTE: clang-format not installed, skipping format-check"
+        log "SKIP: format-check (clang-format not installed)"
     fi
 
     if command -v clang-format >/dev/null 2>&1 &&
         { command -v clang-tidy >/dev/null 2>&1 || command -v cppcheck >/dev/null 2>&1; }; then
         make lint 2>&1 | tee "$RDIR/lint.txt"
+        log "PASS: lint"
     else
-        log "NOTE: lint needs clang-format plus clang-tidy or cppcheck, skipping"
+        log "SKIP: lint (clang-format plus clang-tidy or cppcheck required)"
     fi
 
     step "Optimized -O3 sanity build"
@@ -442,7 +447,7 @@ run_build_matrix() {
     make 2>&1 | tee "$RDIR/test-release.txt"
     make test 2>&1 | tee -a "$RDIR/test-release.txt"
 
-    log "NOTE: STATIC=1 is not supported on macOS; skipping the static build"
+    log "SKIP: STATIC=1 (unsupported on macOS)"
 
     if [ "${RUN_LEAKS:-1}" = "0" ]; then
         log "NOTE: RUN_LEAKS=0, skipping ASan/UBSan"
@@ -642,30 +647,57 @@ run_cli_contract() {
     rm -f "$RDIR/cli.err"
 }
 
+summarize_auto_quality() {
+    local json_file=$1
+
+    [ -s "$json_file" ] || return 0
+    if ! python3 - "$json_file" <<'PY' | tee -a "$RDIR/summary.log"
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+
+quality = data.get("quality", {})
+issues = [
+    "%s=%s" % (k, v.get("status", "unknown"))
+    for k, v in quality.items()
+    if isinstance(v, dict) and v.get("status") not in (None, "ok", "unset")
+]
+m = data.get("measurement", {})
+drift_warns = int(m.get("drift_warnings", 0))
+if issues:
+    print("quality: %s (drift_warnings=%d)" % (", ".join(issues), drift_warns))
+else:
+    print("quality: all ok (drift_warnings=%d)" % (drift_warns,))
+PY
+    then
+        log "quality: unavailable (invalid auto JSON)"
+    fi
+}
+
 # 4a. Smoke auto formats.
 run_smoke_auto_formats() {
     step "Auto calibration output (smoke)"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --no-color >"$RDIR/auto.txt" 2>&1
-    "$BIN" auto --batch-ms 1 --max-mem 4 --csv \
-        >"$RDIR/auto.csv" 2>"$RDIR/auto-csv.err"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --json \
-        >"$RDIR/auto.json" 2>"$RDIR/auto-json.err"
+    "$BIN" auto --batch-ms 1 --max-mem 4 --out-dir "$RDIR" --emit text,csv,json \
+        --no-color --quiet 2>"$RDIR/auto.err"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV" 5 "auto"
     if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
         rec_fail "prose leaked in auto CSV/JSON"
     fi
-    rm -f "$RDIR/auto-csv.err" "$RDIR/auto-json.err"
+    summarize_auto_quality "$RDIR/auto.json"
 }
 
 # 4b. Full auto formats, QoS requests, and edge flags.
 run_auto_formats() {
     step "Auto calibration output"
-    "$BIN" auto --no-color >"$RDIR/auto.txt" 2>"$RDIR/auto.err"
-    "$BIN" auto --csv >"$RDIR/auto.csv" 2>"$RDIR/auto-csv.err"
-    "$BIN" auto --json >"$RDIR/auto.json" 2>"$RDIR/auto-json.err"
+    "$BIN" auto --out-dir "$RDIR" --emit text,csv,json --no-color \
+        >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV" 5 "auto"
+    summarize_auto_quality "$RDIR/auto.json"
+    rm -f "$RDIR/auto-stdout.txt"
 
     "$BIN" auto --qos perf --batch-ms 1 --max-mem 4 --json \
         >"$RDIR/auto-qos-perf.json" 2>"$RDIR/auto-qos-perf.err"
@@ -1161,7 +1193,7 @@ PY
 
 run_perf_diagnostics() {
     if [ "${RUN_PERF:-1}" = "0" ]; then
-        log "NOTE: RUN_PERF=0, skipping perf probes and stability"
+        log "SKIP: perf probes and stability (RUN_PERF=0)"
         return
     fi
 

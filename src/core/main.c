@@ -624,6 +624,7 @@ static void print_module_options(const lb_cfg_t *cfg, const lb_module_t *module)
 
     help_line(cfg, "--csv", "emit CSV to stdout; diagnostics to stderr");
     help_line(cfg, "--json", "emit JSON to stdout; diagnostics to stderr");
+    help_line(cfg, "--quiet", "suppress informational output");
     help_line(cfg, "--no-color", "disable color output");
     help_line(cfg, "-h, --help", "display this help and exit");
     help_line(cfg, "-V, --version", "output version information and exit");
@@ -658,9 +659,12 @@ static void print_help(const lb_cfg_t *cfg)
     help_line(cfg, "--mode <mode>", "handoff/switch mode (cas|flag, thread|proc)");
     help_line(cfg, "--threads <n>", "worker threads for dram/numa bw (default: auto)");
     help_line(cfg, "--io-dir <path>", "probe directory for io read/fsync (default: TMPDIR)");
+    help_line(cfg, "--out-dir <dir>", "write auto.txt/csv/json into <dir> from one auto run");
+    help_line(cfg, "--emit <list>", "auto --out-dir formats: text,csv,json,all");
     help_line(cfg, "--no-timing", "skip selftest ratio thresholds (for emulators)");
     help_line(cfg, "--csv", "emit CSV to stdout; diagnostics to stderr");
     help_line(cfg, "--json", "emit JSON to stdout; diagnostics to stderr");
+    help_line(cfg, "--quiet", "suppress informational output");
     help_line(cfg, "--no-color", "disable color output");
     help_line(cfg, "-h, --help", "display this help and exit");
     help_line(cfg, "-V, --version", "output version information and exit");
@@ -713,6 +717,8 @@ static void print_command_help(const lb_cfg_t *cfg, const char *command)
     help_line(cfg, "--cpu <id>", "pin worker to logical CPU <id>");
     if (is_auto) {
         help_line(cfg, "--qos <perf|bg>", "request perf or bg QoS");
+        help_line(cfg, "--out-dir <dir>", "write auto.txt/csv/json into <dir> from one run");
+        help_line(cfg, "--emit <list>", "formats for --out-dir: text,csv,json,all");
     } else {
         help_line(cfg, "--no-timing", "skip hardware ratio thresholds (for emulators)");
     }
@@ -722,6 +728,7 @@ static void print_command_help(const lb_cfg_t *cfg, const char *command)
     help_line(cfg, "--no-thp / --thp", "avoid or allow transparent huge pages (default: no-thp)");
     help_line(cfg, "--csv", "emit CSV to stdout; diagnostics to stderr");
     help_line(cfg, "--json", "emit JSON to stdout; diagnostics to stderr");
+    help_line(cfg, "--quiet", "suppress informational output");
     help_line(cfg, "--no-color", "disable color output");
     help_line(cfg, "-h, --help", "display this help and exit");
     help_line(cfg, "-V, --version", "output version information and exit");

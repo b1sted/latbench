@@ -601,11 +601,87 @@ static void auto_publish_json(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_json_printf(cfg, "}}\n");
 }
 
+static FILE *auto_open_out_file(const char *dir, const char *filename)
+{
+    char path[LB_PATH_MAX] = {0};
+    const int written = snprintf(path, sizeof(path), "%s/%s", dir, filename);
+
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        tty_err("auto: output path too long for '%s/%s'", dir, filename);
+        return NULL;
+    }
+    {
+        FILE *file = fopen(path, "w");
+
+        if (file == NULL) {
+            tty_err("auto: cannot open '%s' for writing", path);
+        }
+        return file;
+    }
+}
+
+static lb_status_t auto_emit_files(const lb_cfg_t *cfg, const lb_passport_t *p)
+{
+    const uint32_t mask = (cfg->auto_emit_mask != 0u) ? cfg->auto_emit_mask
+                                                      : (LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON);
+    lb_cfg_t render = *cfg;
+    FILE *file = NULL;
+
+    render.auto_mode = false;
+    render.quiet = false;
+    render.no_color = true;
+
+    if ((mask & LB_EMIT_TEXT) != 0u) {
+        file = auto_open_out_file(cfg->auto_out_dir, "auto.txt");
+        if (file == NULL) {
+            return LB_STATUS_IO;
+        }
+        render.csv = false;
+        render.json = false;
+        tty_set_out_stream(file);
+        auto_print_passport(&render, p);
+        tty_set_out_stream(NULL);
+        if (fclose(file) != 0) {
+            return LB_STATUS_IO;
+        }
+    }
+    if ((mask & LB_EMIT_CSV) != 0u) {
+        file = auto_open_out_file(cfg->auto_out_dir, "auto.csv");
+        if (file == NULL) {
+            return LB_STATUS_IO;
+        }
+        render.csv = true;
+        render.json = false;
+        tty_set_out_stream(file);
+        auto_publish_csv(&render, p);
+        tty_set_out_stream(NULL);
+        if (fclose(file) != 0) {
+            return LB_STATUS_IO;
+        }
+    }
+    if ((mask & LB_EMIT_JSON) != 0u) {
+        file = auto_open_out_file(cfg->auto_out_dir, "auto.json");
+        if (file == NULL) {
+            return LB_STATUS_IO;
+        }
+        render.csv = false;
+        render.json = true;
+        tty_set_out_stream(file);
+        auto_publish_json(&render, p);
+        tty_set_out_stream(NULL);
+        if (fclose(file) != 0) {
+            return LB_STATUS_IO;
+        }
+    }
+    return LB_STATUS_OK;
+}
+
 lb_status_t lb_auto_run(const lb_cfg_t *cfg)
 {
     lb_cfg_t run = {0};
     lb_cfg_t render = {0};
     lb_passport_t *passport = NULL;
+    lb_status_t emit_status = LB_STATUS_OK;
     uint32_t failures = 0u;
     uint64_t begin = 0u;
     uint64_t end = 0u;
@@ -699,6 +775,13 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
     tty_progress(&run, "auto: %zu probes in %.2f s (%" PRIu32 " failed)",
                  LB_ARRAY_SIZE(AUTO_PROBES), (double)(end - begin) / 1.0e9, failures);
     (void)fflush(stderr);
+
+    if (cfg->auto_out_dir != NULL) {
+        emit_status = auto_emit_files(cfg, passport);
+        if (emit_status != LB_STATUS_OK) {
+            return emit_status;
+        }
+    }
 
     if (cfg->csv) {
         /*

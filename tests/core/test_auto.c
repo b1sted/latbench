@@ -375,9 +375,65 @@ static int test_auto_json(void)
     return failures;
 }
 
+static int test_auto_emit_dir(void)
+{
+    lb_cfg_t cfg = {0};
+    lb_status_t status = LB_STATUS_ERROR;
+    char txt[TEST_CAPTURE_SIZE] = {0};
+    char csv[TEST_CAPTURE_SIZE] = {0};
+    char json[TEST_CAPTURE_SIZE] = {0};
+    const char *dir = ".";
+    int failures = 0;
+
+    cfg.cpu_id = -1;
+    cfg.batch_ms = 1u;
+    cfg.max_mem_mb = 4u;
+    cfg.no_thp = true;
+    cfg.quiet = true;
+    cfg.suppress_drift_warn = true;
+    cfg.os_ctx_mode = LB_OS_CTX_BOTH;
+    cfg.auto_out_dir = dir;
+    cfg.auto_emit_mask = LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON;
+
+    status = lb_auto_run(&cfg);
+    if (status != LB_STATUS_OK) {
+        fprintf(stderr, "FAIL: lb_auto_run(--out-dir) returned status %d\n", (int)status);
+        failures++;
+    }
+
+    (void)test_capture_read("auto.txt", txt, sizeof(txt), false);
+    (void)test_capture_read("auto.csv", csv, sizeof(csv), false);
+    (void)test_capture_read("auto.json", json, sizeof(json), false);
+
+    if (strstr(txt, "Passport:") == NULL || strstr(txt, "\x1b") != NULL) {
+        fprintf(stderr, "FAIL: auto.txt missing Passport or contains ANSI escapes\n");
+        failures++;
+    }
+    if (strstr(csv, TEST_CSV_HEADER) != csv || !csv_rows_are_passport(csv)) {
+        fprintf(stderr, "FAIL: auto.csv invalid in --out-dir mode\n");
+        failures++;
+    }
+    if (json[0] != '{' || strstr(json, "\"measurement\":{") == NULL ||
+        strstr(json, "\"quality\":{") == NULL) {
+        fprintf(stderr, "FAIL: auto.json invalid in --out-dir mode\n");
+        failures++;
+    }
+    if (strstr(json, lb_passport_get()->measurement.run_id) == NULL ||
+        strstr(csv, lb_passport_get()->measurement.run_id) == NULL) {
+        fprintf(stderr, "FAIL: auto.csv and auto.json do not share run_id\n");
+        failures++;
+    }
+
+    (void)remove("auto.txt");
+    (void)remove("auto.csv");
+    (void)remove("auto.json");
+    return failures;
+}
+
 int main(void)
 {
-    const int failures = test_auto_csv() + test_auto_tty() + test_auto_json();
+    const int failures =
+        test_auto_csv() + test_auto_tty() + test_auto_json() + test_auto_emit_dir();
     fprintf(stderr, "test_auto: %s\n", (failures == 0) ? "ok" : "FAILED");
     return (failures == 0) ? 0 : 1;
 }

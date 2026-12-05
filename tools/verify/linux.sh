@@ -273,10 +273,12 @@ validate_csv_file() {
 run_smoke_build() {
     step "Style checks and formatting"
     make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
     if command -v clang-format >/dev/null 2>&1; then
         make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
     else
-        log "NOTE: clang-format not installed, skipping format-check"
+        log "SKIP: format-check (clang-format not installed)"
     fi
 
     step "Strict dev build and tests"
@@ -291,19 +293,21 @@ run_smoke_build() {
 run_build_matrix() {
     step "Style checks and linters"
     make style-check | tee "$RDIR/build.txt"
+    log "PASS: style-check"
 
     if command -v clang-format >/dev/null 2>&1; then
         make format-check | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
     else
-        echo "format-check: clang-format not installed, skipping" | tee -a "$RDIR/build.txt"
+        log "SKIP: format-check (clang-format not installed)"
     fi
 
     if command -v clang-format >/dev/null 2>&1 &&
         { command -v clang-tidy >/dev/null 2>&1 || command -v cppcheck >/dev/null 2>&1; }; then
         make lint 2>&1 | tee "$RDIR/lint.txt"
+        log "PASS: lint"
     else
-        echo "lint: clang-format plus clang-tidy or cppcheck required, skipping" |
-            tee -a "$RDIR/build.txt"
+        log "SKIP: lint (clang-format plus clang-tidy or cppcheck required)"
     fi
 
     step "Optimized -O3 sanity build"
@@ -509,34 +513,60 @@ run_cli_contract() {
     rm -f "$RDIR/cli.err"
 }
 
+summarize_auto_quality() {
+    local json_file=$1
+
+    [ -s "$json_file" ] || return 0
+    if ! python3 - "$json_file" <<'PY' | tee -a "$RDIR/summary.log"
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+
+quality = data.get("quality", {})
+issues = [
+    "%s=%s" % (k, v.get("status", "unknown"))
+    for k, v in quality.items()
+    if isinstance(v, dict) and v.get("status") not in (None, "ok", "unset")
+]
+m = data.get("measurement", {})
+drift_warns = int(m.get("drift_warnings", 0))
+if issues:
+    print("quality: %s (drift_warnings=%d)" % (", ".join(issues), drift_warns))
+else:
+    print("quality: all ok (drift_warnings=%d)" % (drift_warns,))
+PY
+    then
+        log "quality: unavailable (invalid auto JSON)"
+    fi
+}
+
 # 4a. Smoke auto formats: text, CSV, and JSON with structural validation.
 run_smoke_auto_formats() {
     step "Auto calibration output (smoke)"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --no-color \
-        >"$RDIR/auto.txt" 2>&1
-    "$BIN" auto --batch-ms 1 --max-mem 4 --csv \
-        >"$RDIR/auto.csv" 2>"$RDIR/auto-csv.err"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --json \
-        >"$RDIR/auto.json" 2>"$RDIR/auto-json.err"
+    "$BIN" auto --batch-ms 1 --max-mem 4 --out-dir "$RDIR" --emit text,csv,json \
+        --no-color --quiet 2>"$RDIR/auto.err"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV"
     if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
         rec_fail "prose leaked in auto CSV/JSON"
     fi
-    rm -f "$RDIR/auto-csv.err" "$RDIR/auto-json.err"
+    summarize_auto_quality "$RDIR/auto.json"
 }
 
 # 4b. Full auto formats and warning/edge flags.
 run_auto_formats() {
     step "Auto calibration output"
-    "$BIN" auto --no-color 2>&1 | tee "$RDIR/auto.txt"
-    "$BIN" auto --csv >"$RDIR/auto.csv" 2>"$RDIR/auto-csv.err"
-    "$BIN" auto --json >"$RDIR/auto.json" 2>"$RDIR/auto-json.err"
+    "$BIN" auto --out-dir "$RDIR" --emit text,csv,json --no-color 2>"$RDIR/auto.err" |
+        tee "$RDIR/auto-stdout.txt"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV"
     if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
         rec_fail "prose leaked in auto CSV/JSON"
     fi
+    summarize_auto_quality "$RDIR/auto.json"
+    rm -f "$RDIR/auto-stdout.txt"
 
     # A QoS request must produce exactly one warning on stderr.
     "$BIN" auto --qos perf --batch-ms 1 --max-mem 4 --json >/dev/null 2>"$RDIR/auto-qos.err"
@@ -926,25 +956,25 @@ run_io_case() {
     local tag=$2
     local rc=0
 
-    echo "--- $tag: io read ---"
-    rc=0
-    "$BIN" io read --batch-ms 1 --io-dir "$dir" --no-color 2>&1 || rc=$?
-    [ "$rc" -eq 0 ] || rec_fail "io read $tag exit=$rc"
-
-    echo "--- $tag: io fsync ---"
-    rc=0
-    "$BIN" io fsync --batch-ms 1 --io-dir "$dir" --no-color 2>&1 || rc=$?
-    [ "$rc" -eq 0 ] || rec_fail "io fsync $tag exit=$rc"
-
     rc=0
     "$BIN" io read --batch-ms 1 --io-dir "$dir" --json \
         >"$RDIR/io-read-$tag.json" 2>"$RDIR/io-read-$tag.err" || rc=$?
     [ "$rc" -eq 0 ] || rec_fail "io read $tag JSON exit=$rc"
+    echo "--- $tag: io read (JSON) ---"
+    cat "$RDIR/io-read-$tag.json"
+    if [ -s "$RDIR/io-read-$tag.err" ]; then
+        cat "$RDIR/io-read-$tag.err"
+    fi
 
     rc=0
     "$BIN" io fsync --batch-ms 1 --io-dir "$dir" --json \
         >"$RDIR/io-fsync-$tag.json" 2>"$RDIR/io-fsync-$tag.err" || rc=$?
     [ "$rc" -eq 0 ] || rec_fail "io fsync $tag JSON exit=$rc"
+    echo "--- $tag: io fsync (JSON) ---"
+    cat "$RDIR/io-fsync-$tag.json"
+    if [ -s "$RDIR/io-fsync-$tag.err" ]; then
+        cat "$RDIR/io-fsync-$tag.err"
+    fi
 }
 
 print_io_summary() {
@@ -1112,7 +1142,7 @@ PY
 
 run_perf_diagnostics() {
     if [ "${RUN_PERF:-1}" = "0" ]; then
-        log "NOTE: RUN_PERF=0, skipping perf probes and stability"
+        log "SKIP: perf probes and stability (RUN_PERF=0)"
         return
     fi
 
@@ -1144,7 +1174,7 @@ run_perf_diagnostics() {
 #     PMU access; that is reported as SKIP and never fails the harness.
 run_profile_stat() {
     if [ "${RUN_PERF:-1}" = "0" ]; then
-        log "NOTE: RUN_PERF=0, skipping perf stat"
+        log "perf counters: skipped (RUN_PERF=0)"
         return
     fi
 
@@ -1155,7 +1185,7 @@ run_profile_stat() {
     : >"$out"
     if ! command -v perf >/dev/null 2>&1; then
         echo "SKIP: perf not installed" >"$out"
-        log "SKIP: perf not installed"
+        log "perf counters: unavailable (perf not installed)"
         return
     fi
 
@@ -1163,18 +1193,18 @@ run_profile_stat() {
         >"$log_file" 2>&1; then
         if [ -s "$RDIR/profiles/perf-stat.txt" ]; then
             cp "$RDIR/profiles/perf-stat.txt" "$out"
+            if grep -q '^SKIP:' "$out"; then
+                log "perf counters: unavailable (see $out)"
+            else
+                log "perf stat report written to $out"
+            fi
         else
             echo "SKIP: perf stat produced no report" >"$out"
+            log "perf counters: unavailable (empty report)"
         fi
-        log "perf stat report written to $out"
     else
-        {
-            echo "SKIP: perf stat unavailable on this host"
-            echo "(kernel.perf_event_paranoid or virtualized PMU restrictions)"
-            echo "--- profile.sh output ---"
-            cat "$log_file" 2>/dev/null || true
-        } >"$out"
-        log "SKIP: perf stat unavailable (see $out)"
+        cat "$log_file" >"$out" 2>/dev/null || true
+        rec_fail "perf stat failed (see $out)"
     fi
     rm -f "$log_file"
 }
