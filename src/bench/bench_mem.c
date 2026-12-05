@@ -1704,6 +1704,16 @@ static bool mem_l1i_classify_steps(const stats_steps_t *steps, size_t *uop_bytes
         uop_bytes = steps->items[0].x;
         l1i_bytes = steps->items[1].x;
         l1i_ns = steps->items[1].lower_ns;
+    } else if (steps->count == 1u && steps->items[0].x <= (size_t)12288u &&
+               steps->items[0].ratio <= 1.50) {
+        /*
+         * A single moderate step at 12 KiB is the Intel uop-cache exit before
+         * the L1i->L2 transition was resolved, not an L1i capacity of 12 KiB.
+         * Report only the uop-cache hint and leave L1i undetected.
+         */
+        uop_bytes = steps->items[0].x;
+        l1i_bytes = 0u;
+        l1i_ns = 0.0;
     } else {
         l1i_bytes = steps->items[0].x;
         l1i_ns = steps->items[0].lower_ns;
@@ -1718,7 +1728,7 @@ static bool mem_l1i_classify_steps(const stats_steps_t *steps, size_t *uop_bytes
     if (l1i_ns_out != NULL) {
         *l1i_ns_out = l1i_ns;
     }
-    return true;
+    return l1i_bytes > 0u;
 }
 
 static double mem_l1i_median3(const double *values)
