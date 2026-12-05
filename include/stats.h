@@ -47,12 +47,16 @@ typedef struct stats_point_summary_t {
  * of the lower plateau and the first point of the upper plateau.
  */
 typedef struct stats_step_t {
-    size_t x;        /* estimated threshold */
-    size_t x_lower;  /* working-set size of the last lower-plateau point */
-    size_t x_upper;  /* working-set size of the first upper-plateau point */
-    double lower_ns; /* median latency on the lower plateau */
-    double upper_ns; /* median latency on the upper plateau */
-    double ratio;    /* upper_ns / lower_ns */
+    size_t x;            /* estimated threshold */
+    size_t x_lower;      /* working-set size of the last lower-plateau point */
+    size_t x_upper;      /* working-set size of the first upper-plateau point */
+    double lower_ns;     /* median latency on the lower plateau */
+    double upper_ns;     /* median latency on the upper plateau */
+    double ratio;        /* upper_ns / lower_ns */
+    double lower_spread; /* max/min spread on the lower plateau window */
+    double upper_spread; /* max/min spread on the upper plateau window */
+    size_t lower_count;  /* points in the lower plateau window */
+    size_t upper_count;  /* points in the upper plateau window */
 } stats_step_t;
 
 /* Fixed-capacity list of detected steps. */
