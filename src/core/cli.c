@@ -237,8 +237,13 @@ static lb_status_t parse_emit_option(const char *text, uint32_t *mask_out)
     }
 
     for (;;) {
-        const char *comma = strchr(cursor, ',');
-        const size_t len = (comma != NULL) ? (size_t)(comma - cursor) : strlen(cursor);
+        const char *scan = cursor;
+        size_t len = 0u;
+
+        while (*scan != '\0' && *scan != ',') {
+            scan++;
+        }
+        len = (size_t)(scan - cursor);
 
         if (len == 0u) {
             tty_err("invalid value for --emit: '%s'", text);
@@ -256,10 +261,10 @@ static lb_status_t parse_emit_option(const char *text, uint32_t *mask_out)
             tty_err("invalid value for --emit: '%s' (expected text, csv, json, or all)", text);
             return LB_STATUS_INVALID_ARG;
         }
-        if (comma == NULL) {
+        if (*scan == '\0') {
             break;
         }
-        cursor = comma + 1;
+        cursor = scan + 1;
     }
     *mask_out = mask;
     return LB_STATUS_OK;
