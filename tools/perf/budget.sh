@@ -301,7 +301,7 @@ if [ "$FULL" -eq 1 ]; then
             ram_cap_kib="$(python3 - "$RDIR/auto-full.json" <<'PY'
 import json, sys
 ram_bytes = int(json.load(open(sys.argv[1])).get("passport", {}).get("cpu_os", {}).get("ram_bytes", 0))
-print((ram_bytes // 4 + 262144) // 1024 if ram_bytes > 0 else 0)
+print((ram_bytes // 4 + 67108864) // 1024 if ram_bytes > 0 else 0)
 PY
 )"
             if [ "$ram_cap_kib" -gt 0 ]; then

@@ -23,6 +23,8 @@
 #define TEST_MEASUREMENT_PREFIX_LEN 17u
 #define TEST_QUALITY_PREFIX "auto,quality,"
 #define TEST_QUALITY_PREFIX_LEN 13u
+#define TEST_UNCERTAINTY_PREFIX "auto,uncertainty,"
+#define TEST_UNCERTAINTY_PREFIX_LEN 17u
 
 static bool csv_rows_are_passport(const char *text)
 {
@@ -40,7 +42,8 @@ static bool csv_rows_are_passport(const char *text)
     while (*line != '\0') {
         if (strncmp(line, TEST_PASSPORT_PREFIX, TEST_PASSPORT_PREFIX_LEN) != 0 &&
             strncmp(line, TEST_MEASUREMENT_PREFIX, TEST_MEASUREMENT_PREFIX_LEN) != 0 &&
-            strncmp(line, TEST_QUALITY_PREFIX, TEST_QUALITY_PREFIX_LEN) != 0) {
+            strncmp(line, TEST_QUALITY_PREFIX, TEST_QUALITY_PREFIX_LEN) != 0 &&
+            strncmp(line, TEST_UNCERTAINTY_PREFIX, TEST_UNCERTAINTY_PREFIX_LEN) != 0) {
             return false;
         }
         line = strchr(line, '\n');
@@ -430,10 +433,69 @@ static int test_auto_emit_dir(void)
     return failures;
 }
 
+static int test_auto_repeat(void)
+{
+    static char json[TEST_CAPTURE_SIZE * 2u];
+    static char csv[TEST_CAPTURE_SIZE * 2u];
+    static char raw[TEST_CAPTURE_SIZE * 2u];
+    lb_cfg_t cfg = {0};
+    lb_status_t status = LB_STATUS_ERROR;
+    int failures = 0;
+
+    json[0] = '\0';
+    csv[0] = '\0';
+    raw[0] = '\0';
+
+    cfg.cpu_id = -1;
+    cfg.batch_ms = 1u;
+    cfg.max_mem_mb = 4u;
+    cfg.no_thp = true;
+    cfg.quiet = true;
+    cfg.suppress_drift_warn = true;
+    cfg.os_ctx_mode = LB_OS_CTX_BOTH;
+    cfg.repeat = 2u;
+    cfg.auto_out_dir = ".";
+    cfg.auto_emit_mask = LB_EMIT_CSV | LB_EMIT_JSON;
+    cfg.raw_samples = "test_auto_raw.csv";
+
+    status = lb_auto_run(&cfg);
+    if (status != LB_STATUS_OK) {
+        fprintf(stderr, "FAIL: lb_auto_run(--repeat 2) returned status %d\n", (int)status);
+        failures++;
+    }
+
+    (void)test_capture_read("auto.csv", csv, sizeof(csv), false);
+    (void)test_capture_read("auto.json", json, sizeof(json), false);
+    (void)test_capture_read("test_auto_raw.csv", raw, sizeof(raw), false);
+
+    if (lb_passport_get()->measurement.repeats != 2u) {
+        fprintf(stderr, "FAIL: repeats was not published as 2\n");
+        failures++;
+    }
+    if (strstr(json, "\"repeats\":2") == NULL || strstr(json, "\"uncertainty\":{") == NULL) {
+        fprintf(stderr, "FAIL: auto JSON missing repeats=2 or uncertainty\n");
+        failures++;
+    }
+    if (!test_csv_has_columns(csv, TEST_CSV_COLUMNS) ||
+        strstr(csv, "auto,uncertainty,freq_ghz_p50,") == NULL) {
+        fprintf(stderr, "FAIL: auto CSV missing 5-column uncertainty rows\n");
+        failures++;
+    }
+    if (strstr(raw, "run,metric,value,unit,valid\n") != raw || strstr(raw, "2,freq_ghz,") == NULL) {
+        fprintf(stderr, "FAIL: raw-samples CSV missing expected repeat rows\n");
+        failures++;
+    }
+
+    (void)remove("auto.csv");
+    (void)remove("auto.json");
+    (void)remove("test_auto_raw.csv");
+    return failures;
+}
+
 int main(void)
 {
-    const int failures =
-        test_auto_csv() + test_auto_tty() + test_auto_json() + test_auto_emit_dir();
+    const int failures = test_auto_csv() + test_auto_tty() + test_auto_json() +
+                         test_auto_emit_dir() + test_auto_repeat();
     fprintf(stderr, "test_auto: %s\n", (failures == 0) ? "ok" : "FAILED");
     return (failures == 0) ? 0 : 1;
 }

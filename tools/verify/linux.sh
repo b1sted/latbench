@@ -558,7 +558,7 @@ run_smoke_auto_formats() {
 # 4b. Full auto formats and warning/edge flags.
 run_auto_formats() {
     step "Auto calibration output"
-    "$BIN" auto --out-dir "$RDIR" --emit text,csv,json --no-color 2>"$RDIR/auto.err" |
+    "$BIN" auto --repeat 3 --out-dir "$RDIR" --emit text,csv,json --no-color 2>"$RDIR/auto.err" |
         tee "$RDIR/auto-stdout.txt"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV"
