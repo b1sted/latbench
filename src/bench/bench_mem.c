@@ -126,7 +126,7 @@ static const size_t MEM_SIZE_GRID_KIB[] = {
  * of direct calls, which keeps the linear instruction prefetcher from hiding
  * the L1i-to-L2 transition.
  */
-#define MEM_L1I_POINTS 17u
+#define MEM_L1I_POINTS 18u
 #define MEM_L1I_SAMPLES 5u
 #define MEM_L1I_OPS_PER_LINE 15u
 #define MEM_L1I_TARGET_CHUNK_OPS UINT64_C(524288)
@@ -1365,7 +1365,7 @@ cleanup:
     } while (0)
 
 /*
- * A row is 16 chunks of 256 B, i.e. 4 KiB, and 96 rows cover the 384 KiB
+ * A row is 16 chunks of 256 B, i.e. 4 KiB, and 128 rows cover the 512 KiB
  * sweep. The unique (row, col) salt in the final mixing keeps -fipa-icf from
  * folding two chunks into one. It is a compile-time 31-bit constant, so on
  * x86_64 it is encoded directly in xor rax, imm32 without a register.
@@ -1390,8 +1390,8 @@ cleanup:
     m(row, 0) m(row, 1) m(row, 2) m(row, 3) m(row, 4) m(row, 5) m(row, 6) m(row, 7)                \
     m(row, 8) m(row, 9) m(row, 10) m(row, 11) m(row, 12) m(row, 13) m(row, 14) m(row, 15)
 
-/* 96 rows of 16 chunks: all 1536 chunk functions of the 384 KiB sweep. */
-#define MEM_L1I_ALL_96(m)                                                                          \
+/* 128 rows of 16 chunks: all 2048 chunk functions of the 512 KiB sweep. */
+#define MEM_L1I_ALL_128(m)                                                                         \
     MEM_L1I_SEQ_16(m, 0) MEM_L1I_SEQ_16(m, 1) MEM_L1I_SEQ_16(m, 2) MEM_L1I_SEQ_16(m, 3)            \
     MEM_L1I_SEQ_16(m, 4) MEM_L1I_SEQ_16(m, 5) MEM_L1I_SEQ_16(m, 6) MEM_L1I_SEQ_16(m, 7)            \
     MEM_L1I_SEQ_16(m, 8) MEM_L1I_SEQ_16(m, 9) MEM_L1I_SEQ_16(m, 10) MEM_L1I_SEQ_16(m, 11)          \
@@ -1415,9 +1415,17 @@ cleanup:
     MEM_L1I_SEQ_16(m, 80) MEM_L1I_SEQ_16(m, 81) MEM_L1I_SEQ_16(m, 82) MEM_L1I_SEQ_16(m, 83)        \
     MEM_L1I_SEQ_16(m, 84) MEM_L1I_SEQ_16(m, 85) MEM_L1I_SEQ_16(m, 86) MEM_L1I_SEQ_16(m, 87)        \
     MEM_L1I_SEQ_16(m, 88) MEM_L1I_SEQ_16(m, 89) MEM_L1I_SEQ_16(m, 90) MEM_L1I_SEQ_16(m, 91)        \
-    MEM_L1I_SEQ_16(m, 92) MEM_L1I_SEQ_16(m, 93) MEM_L1I_SEQ_16(m, 94) MEM_L1I_SEQ_16(m, 95)
+    MEM_L1I_SEQ_16(m, 92) MEM_L1I_SEQ_16(m, 93) MEM_L1I_SEQ_16(m, 94) MEM_L1I_SEQ_16(m, 95)        \
+    MEM_L1I_SEQ_16(m, 96) MEM_L1I_SEQ_16(m, 97) MEM_L1I_SEQ_16(m, 98) MEM_L1I_SEQ_16(m, 99)        \
+    MEM_L1I_SEQ_16(m, 100) MEM_L1I_SEQ_16(m, 101) MEM_L1I_SEQ_16(m, 102) MEM_L1I_SEQ_16(m, 103)    \
+    MEM_L1I_SEQ_16(m, 104) MEM_L1I_SEQ_16(m, 105) MEM_L1I_SEQ_16(m, 106) MEM_L1I_SEQ_16(m, 107)    \
+    MEM_L1I_SEQ_16(m, 108) MEM_L1I_SEQ_16(m, 109) MEM_L1I_SEQ_16(m, 110) MEM_L1I_SEQ_16(m, 111)    \
+    MEM_L1I_SEQ_16(m, 112) MEM_L1I_SEQ_16(m, 113) MEM_L1I_SEQ_16(m, 114) MEM_L1I_SEQ_16(m, 115)    \
+    MEM_L1I_SEQ_16(m, 116) MEM_L1I_SEQ_16(m, 117) MEM_L1I_SEQ_16(m, 118) MEM_L1I_SEQ_16(m, 119)    \
+    MEM_L1I_SEQ_16(m, 120) MEM_L1I_SEQ_16(m, 121) MEM_L1I_SEQ_16(m, 122) MEM_L1I_SEQ_16(m, 123)    \
+    MEM_L1I_SEQ_16(m, 124) MEM_L1I_SEQ_16(m, 125) MEM_L1I_SEQ_16(m, 126) MEM_L1I_SEQ_16(m, 127)
 
-MEM_L1I_ALL_96(MEM_L1I_CHUNK)
+MEM_L1I_ALL_128(MEM_L1I_CHUNK)
 
 /* One direct call to chunk (row, col). */
 #define MEM_L1I_TAP_1(c, r0)                                                                       \
@@ -1638,6 +1646,40 @@ MEM_L1I_DRV(384k,
             MEM_L1I_CALL_4ROWS(22, 46, 70, 94)
             MEM_L1I_CALL_4ROWS(23, 47, 71, 95))
 
+MEM_L1I_DRV(512k,
+            MEM_L1I_CALL_4ROWS(0, 32, 64, 96)
+            MEM_L1I_CALL_4ROWS(1, 33, 65, 97)
+            MEM_L1I_CALL_4ROWS(2, 34, 66, 98)
+            MEM_L1I_CALL_4ROWS(3, 35, 67, 99)
+            MEM_L1I_CALL_4ROWS(4, 36, 68, 100)
+            MEM_L1I_CALL_4ROWS(5, 37, 69, 101)
+            MEM_L1I_CALL_4ROWS(6, 38, 70, 102)
+            MEM_L1I_CALL_4ROWS(7, 39, 71, 103)
+            MEM_L1I_CALL_4ROWS(8, 40, 72, 104)
+            MEM_L1I_CALL_4ROWS(9, 41, 73, 105)
+            MEM_L1I_CALL_4ROWS(10, 42, 74, 106)
+            MEM_L1I_CALL_4ROWS(11, 43, 75, 107)
+            MEM_L1I_CALL_4ROWS(12, 44, 76, 108)
+            MEM_L1I_CALL_4ROWS(13, 45, 77, 109)
+            MEM_L1I_CALL_4ROWS(14, 46, 78, 110)
+            MEM_L1I_CALL_4ROWS(15, 47, 79, 111)
+            MEM_L1I_CALL_4ROWS(16, 48, 80, 112)
+            MEM_L1I_CALL_4ROWS(17, 49, 81, 113)
+            MEM_L1I_CALL_4ROWS(18, 50, 82, 114)
+            MEM_L1I_CALL_4ROWS(19, 51, 83, 115)
+            MEM_L1I_CALL_4ROWS(20, 52, 84, 116)
+            MEM_L1I_CALL_4ROWS(21, 53, 85, 117)
+            MEM_L1I_CALL_4ROWS(22, 54, 86, 118)
+            MEM_L1I_CALL_4ROWS(23, 55, 87, 119)
+            MEM_L1I_CALL_4ROWS(24, 56, 88, 120)
+            MEM_L1I_CALL_4ROWS(25, 57, 89, 121)
+            MEM_L1I_CALL_4ROWS(26, 58, 90, 122)
+            MEM_L1I_CALL_4ROWS(27, 59, 91, 123)
+            MEM_L1I_CALL_4ROWS(28, 60, 92, 124)
+            MEM_L1I_CALL_4ROWS(29, 61, 93, 125)
+            MEM_L1I_CALL_4ROWS(30, 62, 94, 126)
+            MEM_L1I_CALL_4ROWS(31, 63, 95, 127))
+
 /* clang-format on */
 
 typedef uint64_t (*mem_l1i_fn_t)(uint64_t iters);
@@ -1657,7 +1699,7 @@ static const mem_l1i_case_t MEM_L1I_CASES[MEM_L1I_POINTS] = {
     {65536u, UINT64_C(15360), mem_l1i_drv_64k},   {98304u, UINT64_C(23040), mem_l1i_drv_96k},
     {131072u, UINT64_C(30720), mem_l1i_drv_128k}, {196608u, UINT64_C(46080), mem_l1i_drv_192k},
     {262144u, UINT64_C(61440), mem_l1i_drv_256k}, {327680u, UINT64_C(76800), mem_l1i_drv_320k},
-    {393216u, UINT64_C(92160), mem_l1i_drv_384k},
+    {393216u, UINT64_C(92160), mem_l1i_drv_384k}, {524288u, UINT64_C(122880), mem_l1i_drv_512k},
 };
 
 static double mem_l1i_sample(mem_l1i_fn_t fn, uint64_t ops_per_iter, uint32_t batch_ms)
@@ -1942,7 +1984,7 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
     }
 
     tty_section(cfg, "Instruction cache");
-    tty_kv(cfg, "Code footprint", "1 KiB .. 384 KiB (permuted, 6 chains)");
+    tty_kv(cfg, "Code footprint", "1 KiB .. 512 KiB (permuted, 6 chains)");
     tty_kv(cfg, "Metric", "ns per 64 B line (15 ops)");
     tty_kv(cfg, "Batch / samples", "%" PRIu32 " ms / %u", batch_ms, MEM_L1I_SAMPLES);
     tty_blank(cfg);
