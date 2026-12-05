@@ -1095,6 +1095,8 @@ static lb_status_t auto_aggregate_runs(lb_passport_t *out, const lb_passport_t *
                            &out->uncertainty.rsb_frames, true);
     auto_aggregate_quality(&out->quality.btb, runs, repeats, offsetof(lb_passport_quality_t, btb),
                            &out->uncertainty.btb_targets, true);
+    out->rsb_beyond = (out->quality.rsb.status == LB_QUALITY_NO_SIGNAL);
+    out->btb_beyond = (out->quality.btb.status == LB_QUALITY_NO_SIGNAL);
 
     free(samples);
     return LB_STATUS_OK;
