@@ -1174,7 +1174,7 @@ run_perf_diagnostics() {
 #     PMU access; that is reported as SKIP and never fails the harness.
 run_profile_stat() {
     if [ "${RUN_PERF:-1}" = "0" ]; then
-        log "NOTE: RUN_PERF=0, skipping perf stat"
+        log "perf counters: skipped (RUN_PERF=0)"
         return
     fi
 
@@ -1185,7 +1185,7 @@ run_profile_stat() {
     : >"$out"
     if ! command -v perf >/dev/null 2>&1; then
         echo "SKIP: perf not installed" >"$out"
-        log "SKIP: perf not installed"
+        log "perf counters: unavailable (perf not installed)"
         return
     fi
 
@@ -1193,18 +1193,18 @@ run_profile_stat() {
         >"$log_file" 2>&1; then
         if [ -s "$RDIR/profiles/perf-stat.txt" ]; then
             cp "$RDIR/profiles/perf-stat.txt" "$out"
+            if grep -q '^SKIP:' "$out"; then
+                log "perf counters: unavailable (see $out)"
+            else
+                log "perf stat report written to $out"
+            fi
         else
             echo "SKIP: perf stat produced no report" >"$out"
+            log "perf counters: unavailable (empty report)"
         fi
-        log "perf stat report written to $out"
     else
-        {
-            echo "SKIP: perf stat unavailable on this host"
-            echo "(kernel.perf_event_paranoid or virtualized PMU restrictions)"
-            echo "--- profile.sh output ---"
-            cat "$log_file" 2>/dev/null || true
-        } >"$out"
-        log "SKIP: perf stat unavailable (see $out)"
+        cat "$log_file" >"$out" 2>/dev/null || true
+        rec_fail "perf stat failed (see $out)"
     fi
     rm -f "$log_file"
 }
