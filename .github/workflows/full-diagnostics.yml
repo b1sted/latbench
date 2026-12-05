@@ -50,4 +50,4 @@ jobs:
       linux_cmd: ./tools/verify/linux.sh full
       macos_cmd: ./tools/verify/macos.sh full
       results_path: results
-      timeout_minutes: ${{ inputs.timeout_minutes }}
+      timeout_minutes: ${{ fromJSON(inputs.timeout_minutes) }}
