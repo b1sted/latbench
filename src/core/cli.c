@@ -237,8 +237,13 @@ static lb_status_t parse_emit_option(const char *text, uint32_t *mask_out)
     }
 
     for (;;) {
-        const char *comma = strchr(cursor, ',');
-        const size_t len = (comma != NULL) ? (size_t)(comma - cursor) : strlen(cursor);
+        const char *scan = cursor;
+        size_t len = 0u;
+
+        while (*scan != '\0' && *scan != ',') {
+            scan++;
+        }
+        len = (size_t)(scan - cursor);
 
         if (len == 0u) {
             tty_err("invalid value for --emit: '%s'", text);
@@ -256,10 +261,10 @@ static lb_status_t parse_emit_option(const char *text, uint32_t *mask_out)
             tty_err("invalid value for --emit: '%s' (expected text, csv, json, or all)", text);
             return LB_STATUS_INVALID_ARG;
         }
-        if (comma == NULL) {
+        if (*scan == '\0') {
             break;
         }
-        cursor = comma + 1;
+        cursor = scan + 1;
     }
     *mask_out = mask;
     return LB_STATUS_OK;
@@ -274,6 +279,7 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
     bool io_dir_set = false;
     bool out_dir_set = false;
     bool emit_set = false;
+    bool dram_scale_set = false;
 
     if (cfg == NULL || out == NULL || argc < 0 || (argc > 0 && argv == NULL)) {
         return LB_STATUS_INVALID_ARG;
@@ -370,9 +376,9 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
 
         if (strcmp(arg, "--cpu") == 0 || strcmp(arg, "--qos") == 0 ||
             strcmp(arg, "--max-mem") == 0 || strcmp(arg, "--batch-ms") == 0 ||
-            strcmp(arg, "--cool-ms") == 0 || strcmp(arg, "--threads") == 0 ||
-            strcmp(arg, "--io-dir") == 0 || strcmp(arg, "--out-dir") == 0 ||
-            strcmp(arg, "--emit") == 0) {
+            strcmp(arg, "--cool-ms") == 0 || strcmp(arg, "--dram-scale") == 0 ||
+            strcmp(arg, "--threads") == 0 || strcmp(arg, "--io-dir") == 0 ||
+            strcmp(arg, "--out-dir") == 0 || strcmp(arg, "--emit") == 0) {
             const char *value = NULL;
 
             if (i + 1 >= argc || argv[i + 1] == NULL) {
@@ -398,6 +404,15 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
                 if (parse_u32_option(arg, value, &cfg->batch_ms) != LB_STATUS_OK) {
                     return LB_STATUS_INVALID_ARG;
                 }
+            } else if (strcmp(arg, "--dram-scale") == 0) {
+                if (parse_u32_option(arg, value, &cfg->dram_scale) != LB_STATUS_OK) {
+                    return LB_STATUS_INVALID_ARG;
+                }
+                if (cfg->dram_scale == 0u) {
+                    tty_err("invalid value for --dram-scale: '%s' (must be >= 1)", value);
+                    return LB_STATUS_INVALID_ARG;
+                }
+                dram_scale_set = true;
             } else if (strcmp(arg, "--threads") == 0) {
                 if (parse_u32_option(arg, value, &cfg->threads) != LB_STATUS_OK) {
                     return LB_STATUS_INVALID_ARG;
@@ -491,6 +506,16 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
         }
         if (out_dir_set && !emit_set) {
             cfg->auto_emit_mask = LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON;
+        }
+    }
+
+    if (dram_scale_set && !out->show_help) {
+        const bool valid_target = (positionals[0] != NULL && (strcmp(positionals[0], "auto") == 0 ||
+                                                              strcmp(positionals[0], "dram") == 0));
+
+        if (!valid_target) {
+            tty_err("--dram-scale is only valid for 'auto' and 'dram'");
+            return LB_STATUS_INVALID_ARG;
         }
     }
     return LB_STATUS_OK;

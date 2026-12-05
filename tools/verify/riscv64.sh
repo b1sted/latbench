@@ -289,11 +289,11 @@ run_cli_contract() {
     local log_file="$RDIR/cli-checks.txt"
     local cli_err="$RDIR/cli.err"
     : >"$log_file"
-    FAILS=0
+    local cli_fails=0
 
     record_fail() {
         echo "FAIL: $*" | tee -a "$log_file"
-        FAILS=$((FAILS + 1))
+        cli_fails=$((cli_fails + 1))
     }
 
     check_ok0() {
@@ -407,8 +407,9 @@ run_cli_contract() {
         echo "script not installed, skipping PTY checks" | tee -a "$log_file"
     fi
 
-    if [ "$FAILS" -ne 0 ]; then
-        echo "error: CLI contract failed ($FAILS checks)" >&2
+    if [ "$cli_fails" -ne 0 ]; then
+        echo "error: CLI contract failed ($cli_fails checks)" >&2
+        FAILS=$((FAILS + cli_fails))
         exit 1
     fi
     echo "CLI contract: ALL OK" | tee -a "$log_file"
@@ -572,7 +573,7 @@ run_probes() {
 
     : >"$RDIR/probes.txt"
     : >"$RDIR/edge-matrix.txt"
-    FAILS=0
+    local probe_fails=0
     avail_cpus="$(nproc 2>/dev/null || echo 1)"
 
     for probe in "${probes[@]}"; do
@@ -589,7 +590,7 @@ run_probes() {
         fi
         if [ "$rc" -ne 0 ]; then
             echo "FAIL (exit $rc): $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
     done
 
@@ -604,14 +605,14 @@ run_probes() {
         "$BIN" $probe $extra --json >"$RDIR/p.json" 2>"$RDIR/p.err" || rc=$?
         if [ "$rc" -ne 0 ]; then
             echo "FAIL JSON exit=$rc: $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         elif ! python3 -c 'import json, math, sys; json.load(open(sys.argv[1]), parse_constant=lambda c: sys.exit("non-finite: " + c), parse_float=lambda s: float(s) if math.isfinite(float(s)) else sys.exit("non-finite: " + s))' "$RDIR/p.json" 2>>"$RDIR/edge-matrix.txt"; then
             echo "FAIL JSON invalid: $probe" | tee -a "$RDIR/edge-matrix.txt"
             cat "$RDIR/p.json" >>"$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         elif grep -q "$ESC" "$RDIR/p.json"; then
             echo "FAIL JSON ANSI leak: $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
 
         rc=0
@@ -619,7 +620,7 @@ run_probes() {
         "$BIN" $probe $extra --csv >"$RDIR/p.csv" 2>"$RDIR/p.err" || rc=$?
         if [ "$rc" -ne 0 ]; then
             echo "FAIL CSV exit=$rc: $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         elif [ ! -s "$RDIR/p.csv" ]; then
             if [ "$avail_cpus" -lt 2 ]; then
                 case "$probe" in
@@ -628,16 +629,16 @@ run_probes() {
                     ;;
                 *)
                     echo "FAIL CSV empty: $probe" | tee -a "$RDIR/edge-matrix.txt"
-                    FAILS=$((FAILS + 1))
+                    probe_fails=$((probe_fails + 1))
                     ;;
                 esac
             else
                 echo "FAIL CSV empty: $probe" | tee -a "$RDIR/edge-matrix.txt"
-                FAILS=$((FAILS + 1))
+                probe_fails=$((probe_fails + 1))
             fi
         elif grep -q "$ESC" "$RDIR/p.csv"; then
             echo "FAIL CSV ANSI leak: $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
     done
 
@@ -648,7 +649,7 @@ run_probes() {
         echo "max-mem=1 rc=$rc: $probe" >>"$RDIR/edge-matrix.txt"
         if [ "$rc" -ne 0 ]; then
             cat "$RDIR/p.err" >>"$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
     done
 
@@ -659,7 +660,7 @@ run_probes() {
         echo "batch-ms=0 rc=$rc: $probe" >>"$RDIR/edge-matrix.txt"
         if [ "$rc" -ne 0 ]; then
             cat "$RDIR/p.err" >>"$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
     done
 
@@ -685,15 +686,16 @@ run_probes() {
             fi
         } >"$RDIR/taskset.txt" 2>&1 || {
             echo "FAIL taskset edge checks" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         }
     else
         echo "taskset not installed, skipping cpuset checks" | tee -a "$RDIR/edge-matrix.txt"
     fi
 
     rm -f "$RDIR/p.out" "$RDIR/p.err" "$RDIR/p.json" "$RDIR/p.csv"
-    echo "Edge matrix failures: $FAILS" | tee -a "$RDIR/edge-matrix.txt"
-    [ "$FAILS" -eq 0 ] || exit 1
+    echo "Edge matrix failures: $probe_fails" | tee -a "$RDIR/edge-matrix.txt"
+    FAILS=$((FAILS + probe_fails))
+    [ "$probe_fails" -eq 0 ] || exit 1
 }
 
 run_smoke() {
@@ -847,4 +849,5 @@ full)
     ;;
 esac
 
-log "RISC-V $PROFILE verification finished; reports in $RDIR"
+log "RISC-V $PROFILE verification finished ($PROFILE): $FAILS failure(s); reports in $RDIR"
+[ "$FAILS" -eq 0 ]

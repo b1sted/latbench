@@ -95,6 +95,40 @@ size_t lb_bench_arena_cap(const lb_cfg_t *cfg, uint64_t limit_bytes, bool reserv
     return (size_t)budget;
 }
 
+size_t lb_bench_working_set_bytes(const lb_cfg_t *cfg, uint64_t default_cap_bytes,
+                                  uint32_t llc_mult, bool reserve_indices)
+{
+    uint64_t limit = default_cap_bytes;
+
+    if (cfg == NULL) {
+        return 0u;
+    }
+
+    if (cfg->max_mem_mb > 0u) {
+        const uint64_t requested = (uint64_t)cfg->max_mem_mb * UINT64_C(1024) * UINT64_C(1024);
+
+        if (requested > limit) {
+            limit = requested;
+        }
+    } else if (llc_mult > 0u) {
+        const uint64_t l3_hint = pal_l3_cache_bytes_hint(cfg->cpu_id);
+        const uint64_t l2_hint = pal_l2_cache_bytes_hint(cfg->cpu_id);
+        const uint64_t hint = (l3_hint > 0u) ? l3_hint : l2_hint;
+
+        if (hint > 0u) {
+            uint64_t scaled = UINT64_MAX;
+
+            if (hint <= (UINT64_MAX / (uint64_t)llc_mult)) {
+                scaled = hint * (uint64_t)llc_mult;
+            }
+            if (scaled > limit) {
+                limit = scaled;
+            }
+        }
+    }
+    return lb_bench_arena_cap(cfg, limit, reserve_indices);
+}
+
 uint32_t lb_bench_arena_flags(const lb_cfg_t *cfg)
 {
     if (cfg == NULL) {

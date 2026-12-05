@@ -46,6 +46,7 @@ typedef struct lb_cfg_t {
     uint32_t max_mem_mb;
     uint32_t batch_ms;
     uint32_t cool_ms;
+    uint32_t dram_scale; /* 0 = default (4x LLC hint), >= 1 = explicit --dram-scale */
     bool no_thp;
     bool thp_set;             /* true when --thp or --no-thp was given explicitly */
     uint32_t threads;         /* 0 = auto, >= 1 = explicit */
@@ -113,6 +114,7 @@ typedef struct lb_measurement_t {
     uint32_t max_mem_mb;
     uint32_t batch_ms;
     uint32_t cool_ms;
+    uint32_t dram_scale;
     bool no_thp;
     int32_t cpu_id;
     const char *qos;

@@ -614,6 +614,7 @@ static void print_module_options(const lb_cfg_t *cfg, const lb_module_t *module)
     }
     if (strcmp(module->name, "dram") == 0) {
         help_line(cfg, "--threads <n>", "worker threads for dram bw (default: auto)");
+        help_line(cfg, "--dram-scale <n>", "LLC hint multiplier for arena size (default: 4)");
     }
     if (strcmp(module->name, "numa") == 0) {
         help_line(cfg, "--threads <n>", "worker threads for numa bw (default: auto)");
@@ -654,6 +655,7 @@ static void print_help(const lb_cfg_t *cfg)
     help_line(cfg, "--batch-ms <ms>", "measurement batch duration (default: 20)");
     help_line(cfg, "--cool-ms <ms>", "cool-down between batches (default: 0)");
     help_line(cfg, "--no-thp / --thp", "avoid or allow transparent huge pages (default: no-thp)");
+    help_line(cfg, "--dram-scale <n>", "LLC hint multiplier for auto/dram (default: 4)");
     help_line(cfg, "--write", "modify words during mem size walk (dirty write-back)");
     help_line(cfg, "--long", "extend sys throttle duration to 10 seconds");
     help_line(cfg, "--mode <mode>", "handoff/switch mode (cas|flag, thread|proc)");
@@ -717,6 +719,7 @@ static void print_command_help(const lb_cfg_t *cfg, const char *command)
     help_line(cfg, "--cpu <id>", "pin worker to logical CPU <id>");
     if (is_auto) {
         help_line(cfg, "--qos <perf|bg>", "request perf or bg QoS");
+        help_line(cfg, "--dram-scale <n>", "LLC hint multiplier for DRAM arenas (default: 4)");
         help_line(cfg, "--out-dir <dir>", "write auto.txt/csv/json into <dir> from one run");
         help_line(cfg, "--emit <list>", "formats for --out-dir: text,csv,json,all");
     } else {

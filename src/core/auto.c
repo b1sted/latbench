@@ -467,6 +467,8 @@ static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_csv_row(cfg, "auto,measurement,profile,%s,text", auto_text(p->measurement.profile, "auto"));
     tty_csv_row(cfg, "auto,measurement,fast,%d,bool", p->measurement.fast ? 1 : 0);
     tty_csv_row(cfg, "auto,measurement,max_mem_mb,%" PRIu32 ",mib", p->measurement.max_mem_mb);
+    tty_csv_row(cfg, "auto,measurement,dram_scale,%" PRIu32 ",x",
+                (p->measurement.dram_scale > 0u) ? p->measurement.dram_scale : 4u);
     tty_csv_row(cfg, "auto,measurement,batch_ms,%" PRIu32 ",ms", p->measurement.batch_ms);
     tty_csv_row(cfg, "auto,measurement,cool_ms,%" PRIu32 ",ms", p->measurement.cool_ms);
     tty_csv_row(cfg, "auto,measurement,no_thp,%d,bool", p->measurement.no_thp ? 1 : 0);
@@ -565,12 +567,13 @@ static void auto_publish_json(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_json_string(cfg, auto_text(p->measurement.host, "unknown"));
     tty_json_printf(cfg, ",\"profile\":");
     tty_json_string(cfg, auto_text(p->measurement.profile, "auto"));
-    tty_json_printf(cfg,
-                    ",\"fast\":%s,\"max_mem_mb\":%" PRIu32 ",\"batch_ms\":%" PRIu32
-                    ",\"cool_ms\":%" PRIu32 ",\"no_thp\":%s,\"cpu_id\":%" PRId32 ",\"qos\":",
-                    p->measurement.fast ? "true" : "false", p->measurement.max_mem_mb,
-                    p->measurement.batch_ms, p->measurement.cool_ms,
-                    p->measurement.no_thp ? "true" : "false", p->measurement.cpu_id);
+    tty_json_printf(
+        cfg,
+        ",\"fast\":%s,\"max_mem_mb\":%" PRIu32 ",\"dram_scale\":%" PRIu32 ",\"batch_ms\":%" PRIu32
+        ",\"cool_ms\":%" PRIu32 ",\"no_thp\":%s,\"cpu_id\":%" PRId32 ",\"qos\":",
+        p->measurement.fast ? "true" : "false", p->measurement.max_mem_mb,
+        (p->measurement.dram_scale > 0u) ? p->measurement.dram_scale : 4u, p->measurement.batch_ms,
+        p->measurement.cool_ms, p->measurement.no_thp ? "true" : "false", p->measurement.cpu_id);
     tty_json_string(cfg, auto_text(p->measurement.qos, "default"));
     tty_json_printf(cfg,
                     ",\"l2_hint_bytes\":%" PRIu64 ",\"l3_hint_bytes\":%" PRIu64
@@ -729,6 +732,7 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
     passport->measurement.profile = "auto";
     passport->measurement.fast = run.fast;
     passport->measurement.max_mem_mb = run.max_mem_mb;
+    passport->measurement.dram_scale = run.dram_scale;
     passport->measurement.batch_ms = run.batch_ms;
     passport->measurement.cool_ms = run.cool_ms;
     passport->measurement.no_thp = run.no_thp;

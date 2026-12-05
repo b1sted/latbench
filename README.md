@@ -378,6 +378,7 @@ The full option list:
 | `--batch-ms <ms>` | Measurement batch duration (default: 20). |
 | `--cool-ms <ms>` | Cool-down between batches (default: 0). |
 | `--no-thp` / `--thp` | Avoid or allow transparent huge pages. The standalone default is `--no-thp`; `auto` enables THP when the kernel reports `always` or `madvise` and neither flag was given explicitly. |
+| `--dram-scale <n>` | Working-set multiplier over the advisory LLC hint for `dram` and `auto` (default: `4`). |
 | `--threads <n>` | Worker threads for `dram bw` and `numa bw` (default: auto, one per available CPU; capped at 64 and by the minimum slice size). |
 | `--io-dir <path>` | Directory used for the `io read` and `io fsync` probe files (default: `TMPDIR`, then `/tmp`). |
 | `--out-dir <dir>` | `auto` only: write `auto.txt`, `auto.csv`, and `auto.json` from one run into `<dir>`. |
