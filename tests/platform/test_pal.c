@@ -849,6 +849,38 @@ static void test_numa(void)
                "pal_numa_current_node succeeds or reports unsupported");
 }
 
+static void test_run_metadata_and_hints(void)
+{
+    char host[LB_NAME_MAX] = {0};
+    char stamp[LB_NAME_MAX] = {0};
+    char run_id[LB_NAME_MAX] = {0};
+    uint64_t l2 = 0u;
+    uint64_t l3 = 0u;
+
+    pal_hostname(host, sizeof(host));
+    check_true(host[0] != '\0', "pal_hostname returns a non-empty host name");
+
+    pal_timestamp_utc(stamp, sizeof(stamp));
+    check_true(strcmp(stamp, "unknown") == 0 ||
+                   (strlen(stamp) == 20u && stamp[4] == '-' && stamp[7] == '-' &&
+                    stamp[10] == 'T' && stamp[13] == ':' && stamp[16] == ':' && stamp[19] == 'Z'),
+               "pal_timestamp_utc returns an ISO-8601 UTC timestamp");
+
+    pal_run_id(run_id, sizeof(run_id));
+    check_true(run_id[0] != '\0' && strchr(run_id, '-') != NULL,
+               "pal_run_id returns a non-empty identifier");
+
+    l2 = pal_l2_cache_bytes_hint(-1);
+    l3 = pal_l3_cache_bytes_hint(0);
+    check_true(l2 == 0u || l2 >= 1024u, "pal_l2_cache_bytes_hint is sane or unavailable");
+    check_true(l3 == 0u || l3 >= 1024u, "pal_l3_cache_bytes_hint is sane or unavailable");
+
+    /* Zero capacity and NULL buffers must be harmless no-ops. */
+    pal_hostname(NULL, 0u);
+    pal_timestamp_utc(NULL, 0u);
+    pal_run_id(NULL, 0u);
+}
+
 static void test_compiler_primitives(void)
 {
     const uint32_t values[4] = {1u, 2u, 3u, 4u};
@@ -907,6 +939,7 @@ int main(void)
     test_os_sleep();
     test_os_swap();
     test_numa();
+    test_run_metadata_and_hints();
     test_compiler_primitives();
 
     printf("test_pal: %d checks, %d failures\n", g_checks, g_failures);

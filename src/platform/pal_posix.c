@@ -3117,3 +3117,65 @@ lb_status_t pal_platform_ipc_eventfd_msg(uint32_t round_trips, size_t bytes, uin
 }
 
 #endif /* !__linux__ && !__APPLE__ */
+
+void pal_hostname(char *out, size_t capacity)
+{
+    if (out == NULL || capacity == 0u) {
+        return;
+    }
+    if (gethostname(out, capacity) != 0) {
+        (void)snprintf(out, capacity, "unknown");
+        return;
+    }
+    out[capacity - 1u] = '\0';
+    if (out[0] == '\0') {
+        (void)snprintf(out, capacity, "unknown");
+    }
+}
+
+void pal_timestamp_utc(char *out, size_t capacity)
+{
+    struct timespec ts = {0, 0};
+    struct tm utc_tm = {0};
+    time_t sec = 0;
+
+    if (out == NULL || capacity == 0u) {
+        return;
+    }
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        (void)snprintf(out, capacity, "unknown");
+        return;
+    }
+    sec = ts.tv_sec;
+    if (gmtime_r(&sec, &utc_tm) == NULL ||
+        strftime(out, capacity, "%Y-%m-%dT%H:%M:%SZ", &utc_tm) == 0u) {
+        (void)snprintf(out, capacity, "unknown");
+    }
+}
+
+void pal_run_id(char *out, size_t capacity)
+{
+    struct timespec ts = {0, 0};
+    uint64_t mono = pal_now_ns();
+
+    if (out == NULL || capacity == 0u) {
+        return;
+    }
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    (void)snprintf(out, capacity, "%lld-%ld-%06lx", (long long)ts.tv_sec, (long)getpid(),
+                   (unsigned long)(mono & UINT64_C(0xffffff)));
+}
+
+#if !defined(__linux__) && !defined(__APPLE__)
+uint64_t pal_l2_cache_bytes_hint(int32_t cpu_id)
+{
+    (void)cpu_id;
+    return 0u;
+}
+
+uint64_t pal_l3_cache_bytes_hint(int32_t cpu_id)
+{
+    (void)cpu_id;
+    return 0u;
+}
+#endif
