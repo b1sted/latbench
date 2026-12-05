@@ -902,7 +902,7 @@ static lb_status_t auto_write_raw_samples(const char *path, const lb_passport_t 
 {
     FILE *file = NULL;
     uint32_t r = 0u;
-    size_t m = 0u;
+    size_t m;
 
     if (path == NULL) {
         return LB_STATUS_OK;
