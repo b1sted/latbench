@@ -588,3 +588,41 @@ lb_status_t pal_platform_ipc_eventfd_msg(uint32_t round_trips, size_t bytes, uin
     }
     return LB_STATUS_UNSUPPORTED;
 }
+
+static uint64_t pal_macos_sysctl_u64(const char *name)
+{
+    uint64_t v64 = 0u;
+    uint32_t v32 = 0u;
+    size_t len = 0u;
+
+    if (sysctlbyname(name, NULL, &len, NULL, 0) != 0) {
+        return 0u;
+    }
+    if (len == sizeof(v64)) {
+        if (sysctlbyname(name, &v64, &len, NULL, 0) == 0) {
+            return v64;
+        }
+    } else if (len == sizeof(v32)) {
+        if (sysctlbyname(name, &v32, &len, NULL, 0) == 0) {
+            return (uint64_t)v32;
+        }
+    }
+    return 0u;
+}
+
+uint64_t pal_l2_cache_bytes_hint(int32_t cpu_id)
+{
+    uint64_t value = pal_macos_sysctl_u64("hw.perflevel0.l2cachesize");
+
+    (void)cpu_id;
+    if (value > 0u) {
+        return value;
+    }
+    return pal_macos_sysctl_u64("hw.l2cachesize");
+}
+
+uint64_t pal_l3_cache_bytes_hint(int32_t cpu_id)
+{
+    (void)cpu_id;
+    return pal_macos_sysctl_u64("hw.l3cachesize");
+}

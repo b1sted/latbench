@@ -1245,7 +1245,6 @@ run_full() {
     run_edge_flags
     run_stress
     run_perf_diagnostics
-    run_residue_check
     run_budget
     run_residue_check
 }

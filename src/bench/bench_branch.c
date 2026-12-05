@@ -400,6 +400,7 @@ lb_status_t br_rsb_run(const lb_cfg_t *cfg)
     uint64_t iterations = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t index = 0u;
 
     if (cfg == NULL) {
@@ -484,7 +485,15 @@ lb_status_t br_rsb_run(const lb_cfg_t *cfg)
     tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (threshold_found) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.rsb,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    } else {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.rsb, LB_QUALITY_NO_SIGNAL,
+                                "beyond_96_frames");
+    }
     return LB_STATUS_OK;
 }
 
@@ -810,6 +819,7 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
     uint64_t calls = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t index = 0u;
 
     if (cfg == NULL) {
@@ -974,6 +984,14 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
                                          : BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u]);
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (threshold_found) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.btb,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    } else {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.btb, LB_QUALITY_NO_SIGNAL,
+                                "beyond_4096_targets");
+    }
     return LB_STATUS_OK;
 }

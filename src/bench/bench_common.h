@@ -48,6 +48,22 @@ void lb_bench_cool(const lb_cfg_t *cfg);
  */
 void lb_bench_canary_finish(const lb_cfg_t *cfg, uint64_t baseline, bool warn_drift);
 
+/*
+ * Finish the canary, fold the drift into the passport measurement statistics,
+ * and return the measured drift percentage. warn_drift has the same meaning as
+ * in lb_bench_canary_finish().
+ */
+double lb_bench_canary_finish_drift(const lb_cfg_t *cfg, uint64_t baseline, bool warn_drift);
+
+/*
+ * Validate that arena_bytes clears mult * L3/L2 hints (or an 8 MiB floor when
+ * no hint is available). On failure q_out receives the invalid status and a
+ * non-empty reason; on success q_out is left untouched. Returns true when the
+ * arena clears the hints.
+ */
+bool lb_bench_check_above_llc(const lb_cfg_t *cfg, size_t arena_bytes, uint32_t mult,
+                              lb_metric_quality_t *q_out);
+
 /* Convert a [begin, end] clock interval into ns/op, clamping zero-tick spans. */
 static inline double lb_bench_ns_per_op(uint64_t begin, uint64_t end, uint64_t ops)
 {

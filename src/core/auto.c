@@ -94,6 +94,48 @@ static void auto_apply_runtime(lb_cfg_t *cfg)
     cfg->runtime_applied = true;
 }
 
+static const char *auto_quality_note(const lb_metric_quality_t *q, char *buf, size_t capacity)
+{
+    const char *tag = NULL;
+
+    if (buf == NULL || capacity == 0u) {
+        return "";
+    }
+    buf[0] = '\0';
+    if (q == NULL || q->status == LB_QUALITY_UNSET || q->status == LB_QUALITY_OK) {
+        return buf;
+    }
+    tag = (q->status == LB_QUALITY_NOISY) ? "noisy" : "invalid";
+    (void)snprintf(buf, capacity, " [%s: %s (%s)]", tag, lb_quality_status_name(q->status),
+                   (q->reason[0] != '\0') ? q->reason : lb_quality_status_name(q->status));
+    return buf;
+}
+
+static const char *auto_quality_reason(const lb_metric_quality_t *q)
+{
+    if (q == NULL) {
+        return "unset";
+    }
+    return (q->reason[0] != '\0') ? q->reason : lb_quality_status_name(q->status);
+}
+
+static void auto_publish_quality_csv(const lb_cfg_t *cfg, const char *metric,
+                                     const lb_metric_quality_t *q)
+{
+    tty_csv_row(cfg, "auto,quality,%s,%s,%s", metric, lb_quality_status_name(q->status),
+                auto_quality_reason(q));
+}
+
+static void auto_publish_quality_json(const lb_cfg_t *cfg, const char *name,
+                                      const lb_metric_quality_t *q, bool first)
+{
+    tty_json_printf(cfg, "%s\"%s\":{\"status\":", first ? "" : ",", name);
+    tty_json_string(cfg, lb_quality_status_name(q->status));
+    tty_json_printf(cfg, ",\"reason\":");
+    tty_json_string(cfg, auto_quality_reason(q));
+    tty_json_printf(cfg, "}");
+}
+
 static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
 {
     char page[LB_NAME_MAX] = {0};
@@ -101,11 +143,58 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     char l1[LB_NAME_MAX] = {0};
     char l2[LB_NAME_MAX] = {0};
     char l3[LB_NAME_MAX] = {0};
-    char cache[LB_LINE_MAX * 3u] = {0};
+    char cache[LB_LINE_MAX * 4u] = {0};
+    char max_mem[LB_NAME_MAX] = {0};
+    char drift_text[LB_NAME_MAX] = {0};
+    char hint[LB_NAME_MAX] = {0};
+    char runline[LB_LINE_MAX * 2u] = {0};
+    char note_l1d[LB_LINE_MAX] = {0};
+    char note_l1i[LB_LINE_MAX] = {0};
+    char note_l2[LB_LINE_MAX] = {0};
+    char note_l3[LB_LINE_MAX] = {0};
+    char note_rob[LB_LINE_MAX] = {0};
+    char note_rsb[LB_LINE_MAX] = {0};
+    char note_btb[LB_LINE_MAX] = {0};
+    char note_bw[LB_LINE_MAX] = {0};
+    char note_ram[LB_LINE_MAX] = {0};
+    char note_row[LB_LINE_MAX] = {0};
+
+    (void)auto_quality_note(&p->quality.l1d, note_l1d, sizeof(note_l1d));
+    (void)auto_quality_note(&p->quality.l1i, note_l1i, sizeof(note_l1i));
+    (void)auto_quality_note(&p->quality.l2, note_l2, sizeof(note_l2));
+    (void)auto_quality_note(&p->quality.l3, note_l3, sizeof(note_l3));
+    (void)auto_quality_note(&p->quality.rob, note_rob, sizeof(note_rob));
+    (void)auto_quality_note(&p->quality.rsb, note_rsb, sizeof(note_rsb));
+    (void)auto_quality_note(&p->quality.btb, note_btb, sizeof(note_btb));
+    (void)auto_quality_note(&p->quality.dram_bw, note_bw, sizeof(note_bw));
+    (void)auto_quality_note(&p->quality.ram, note_ram, sizeof(note_ram));
+    (void)auto_quality_note(&p->quality.dram_row, note_row, sizeof(note_row));
+
+    if (p->measurement.max_mem_mb == 0u) {
+        (void)snprintf(max_mem, sizeof(max_mem), "auto");
+    } else {
+        (void)snprintf(max_mem, sizeof(max_mem), "%" PRIu32 " MiB", p->measurement.max_mem_mb);
+    }
+    if (p->measurement.have_drift) {
+        (void)snprintf(drift_text, sizeof(drift_text), "%+.1f%%..%+.1f%%",
+                       p->measurement.drift_min_pct, p->measurement.drift_max_pct);
+    } else {
+        (void)snprintf(drift_text, sizeof(drift_text), "n/a");
+    }
+    (void)snprintf(runline, sizeof(runline), "max_mem=%s, batch=%" PRIu32 " ms, thp=%s, drift=%s",
+                   max_mem, p->measurement.batch_ms, p->measurement.no_thp ? "off" : "on",
+                   drift_text);
 
     tty_section(cfg, "Passport");
 
     tty_header(cfg, "  CPU/OS");
+    tty_kv(cfg, "Run", "%s", runline);
+    if (p->measurement.l3_hint_bytes > 0u) {
+        (void)tty_format_bytes(p->measurement.l3_hint_bytes, hint, sizeof(hint));
+        tty_kv(cfg, "L3 hint", "%s (sysfs/sysctl, advisory only)", hint);
+    } else {
+        tty_kv(cfg, "L3 hint", "unavailable");
+    }
     tty_kv(cfg, "Arch", "%s", auto_text(p->arch, "unknown"));
     if (p->page_size > 0u) {
         (void)tty_format_bytes((uint64_t)p->page_size, page, sizeof(page));
@@ -130,22 +219,22 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     if (p->l1d_bytes > 0u) {
         (void)tty_format_bytes(p->l1d_bytes, l1, sizeof(l1));
         if (p->l1d_ns > 0.0) {
-            tty_kv(cfg, "L1d est.", "~%s (%.2f ns)", l1, p->l1d_ns);
+            tty_kv(cfg, "L1d est.", "~%s (%.2f ns)%s", l1, p->l1d_ns, note_l1d);
         } else {
-            tty_kv(cfg, "L1d est.", "~%s", l1);
+            tty_kv(cfg, "L1d est.", "~%s%s", l1, note_l1d);
         }
     } else {
-        tty_kv(cfg, "L1d est.", "not detected");
+        tty_kv(cfg, "L1d est.", "not detected%s", note_l1d);
     }
     if (p->l1i_bytes > 0u) {
         (void)tty_format_bytes(p->l1i_bytes, l1, sizeof(l1));
         if (p->l1i_ns > 0.0) {
-            tty_kv(cfg, "L1i est.", "~%s (%.2f ns)", l1, p->l1i_ns);
+            tty_kv(cfg, "L1i est.", "~%s (%.2f ns)%s", l1, p->l1i_ns, note_l1i);
         } else {
-            tty_kv(cfg, "L1i est.", "~%s", l1);
+            tty_kv(cfg, "L1i est.", "~%s%s", l1, note_l1i);
         }
     } else {
-        tty_kv(cfg, "L1i est.", "not detected");
+        tty_kv(cfg, "L1i est.", "not detected%s", note_l1i);
     }
     if (p->l1d_ways > 0u) {
         tty_kv(cfg, "L1d ways", "%" PRIu32, p->l1d_ways);
@@ -176,7 +265,7 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
         } else {
             (void)snprintf(l3_part, sizeof(l3_part), "not detected");
         }
-        (void)snprintf(cache, sizeof(cache), "%s / %s", l2_part, l3_part);
+        (void)snprintf(cache, sizeof(cache), "%s / %s%s%s", l2_part, l3_part, note_l2, note_l3);
     }
     tty_kv(cfg, "L2/L3 est.", "%s", cache);
     if (p->coherence_line_bytes > 0u) {
@@ -212,9 +301,9 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
         tty_kv(cfg, "L1 load-to-use", "not detected");
     }
     if (p->rob_entries > 0u) {
-        tty_kv(cfg, "ROB est.", "~%" PRIu32 " entries", p->rob_entries);
+        tty_kv(cfg, "ROB est.", "~%" PRIu32 " entries%s", p->rob_entries, note_rob);
     } else {
-        tty_kv(cfg, "ROB est.", "not detected");
+        tty_kv(cfg, "ROB est.", "not detected%s", note_rob);
     }
     if (p->stlf_stall_ns > 0.0) {
         tty_kv(cfg, "STLF stall", "%.2f ns (%s)", p->stlf_stall_ns,
@@ -223,14 +312,16 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
         tty_kv(cfg, "STLF stall", "not detected");
     }
     if (p->rsb_frames > 0u) {
-        tty_kv(cfg, "RSB est.", "%s%" PRIu64 " frames", p->rsb_beyond ? ">" : "~", p->rsb_frames);
+        tty_kv(cfg, "RSB est.", "%s%" PRIu64 " frames%s", p->rsb_beyond ? ">" : "~", p->rsb_frames,
+               note_rsb);
     } else {
-        tty_kv(cfg, "RSB est.", "not detected");
+        tty_kv(cfg, "RSB est.", "not detected%s", note_rsb);
     }
     if (p->btb_targets > 0u) {
-        tty_kv(cfg, "BTB est.", "%s%" PRIu64 " targets", p->btb_beyond ? ">" : "~", p->btb_targets);
+        tty_kv(cfg, "BTB est.", "%s%" PRIu64 " targets%s", p->btb_beyond ? ">" : "~",
+               p->btb_targets, note_btb);
     } else {
-        tty_kv(cfg, "BTB est.", "not detected");
+        tty_kv(cfg, "BTB est.", "not detected%s", note_btb);
     }
     if (p->mispredict_ns > 0.0) {
         tty_kv(cfg, "Branch mispredict", "~%.2f ns", p->mispredict_ns);
@@ -240,19 +331,21 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
 
     tty_header(cfg, "  DRAM/Topo");
     if (p->dram_read_gibs > 0.0 || p->dram_write_gibs > 0.0) {
-        tty_kv(cfg, "Read/Write BW", "%.2f / %.2f GiB/s", p->dram_read_gibs, p->dram_write_gibs);
+        tty_kv(cfg, "Read/Write BW", "%.2f / %.2f GiB/s%s", p->dram_read_gibs, p->dram_write_gibs,
+               note_bw);
     } else {
-        tty_kv(cfg, "Read/Write BW", "not detected");
+        tty_kv(cfg, "Read/Write BW", "not detected%s", note_bw);
     }
     if (p->ram_ns > 0.0) {
-        tty_kv(cfg, "RAM lat", "%.2f ns", p->ram_ns);
+        tty_kv(cfg, "RAM lat", "%.2f ns%s", p->ram_ns, note_ram);
     } else {
-        tty_kv(cfg, "RAM lat", "not detected");
+        tty_kv(cfg, "RAM lat", "not detected%s", note_ram);
     }
     if (p->row_delta_ns != 0.0 || p->row_delta_pct != 0.0) {
-        tty_kv(cfg, "Row conflict delta", "%+.2f ns (%+.1f%%)", p->row_delta_ns, p->row_delta_pct);
+        tty_kv(cfg, "Row conflict delta", "%+.2f ns (%+.1f%%)%s", p->row_delta_ns, p->row_delta_pct,
+               note_row);
     } else {
-        tty_kv(cfg, "Row conflict delta", "not detected");
+        tty_kv(cfg, "Row conflict delta", "not detected%s", note_row);
     }
     if (p->pp_max_ns > 0u) {
         tty_kv(cfg, "Core-to-core min/med/max", "%" PRIu64 " / %" PRIu64 " / %" PRIu64 " ns",
@@ -365,6 +458,43 @@ static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_csv_row(cfg, "auto,passport,sched_preemptions,%" PRIu64 ",count", p->os_sched_preemptions);
     tty_csv_row(cfg, "auto,passport,sched_p999,%.3f,us", p->os_sched_p999_us);
     tty_csv_row(cfg, "auto,passport,sched_max,%.3f,us", p->os_sched_max_us);
+
+    tty_csv_row(cfg, "auto,measurement,run_id,%s,text",
+                auto_text(p->measurement.run_id, "unknown"));
+    tty_csv_row(cfg, "auto,measurement,started_at,%s,text",
+                auto_text(p->measurement.started_at, "unknown"));
+    tty_csv_row(cfg, "auto,measurement,host,%s,text", auto_text(p->measurement.host, "unknown"));
+    tty_csv_row(cfg, "auto,measurement,profile,%s,text", auto_text(p->measurement.profile, "auto"));
+    tty_csv_row(cfg, "auto,measurement,fast,%d,bool", p->measurement.fast ? 1 : 0);
+    tty_csv_row(cfg, "auto,measurement,max_mem_mb,%" PRIu32 ",mib", p->measurement.max_mem_mb);
+    tty_csv_row(cfg, "auto,measurement,batch_ms,%" PRIu32 ",ms", p->measurement.batch_ms);
+    tty_csv_row(cfg, "auto,measurement,cool_ms,%" PRIu32 ",ms", p->measurement.cool_ms);
+    tty_csv_row(cfg, "auto,measurement,no_thp,%d,bool", p->measurement.no_thp ? 1 : 0);
+    tty_csv_row(cfg, "auto,measurement,cpu_id,%" PRId32 ",index", p->measurement.cpu_id);
+    tty_csv_row(cfg, "auto,measurement,qos,%s,text", auto_text(p->measurement.qos, "default"));
+    tty_csv_row(cfg, "auto,measurement,l2_hint,%" PRIu64 ",bytes", p->measurement.l2_hint_bytes);
+    tty_csv_row(cfg, "auto,measurement,l3_hint,%" PRIu64 ",bytes", p->measurement.l3_hint_bytes);
+    tty_csv_row(cfg, "auto,measurement,probes_total,%" PRIu32 ",count",
+                p->measurement.probes_total);
+    tty_csv_row(cfg, "auto,measurement,probes_failed,%" PRIu32 ",count",
+                p->measurement.probes_failed);
+    tty_csv_row(cfg, "auto,measurement,probes_skipped,%" PRIu32 ",count",
+                p->measurement.probes_skipped);
+    tty_csv_row(cfg, "auto,measurement,drift_min_pct,%.3f,percent", p->measurement.drift_min_pct);
+    tty_csv_row(cfg, "auto,measurement,drift_max_pct,%.3f,percent", p->measurement.drift_max_pct);
+    tty_csv_row(cfg, "auto,measurement,drift_warnings,%" PRIu32 ",count",
+                p->measurement.drift_warnings);
+
+    auto_publish_quality_csv(cfg, "l1d", &p->quality.l1d);
+    auto_publish_quality_csv(cfg, "l1i", &p->quality.l1i);
+    auto_publish_quality_csv(cfg, "l2", &p->quality.l2);
+    auto_publish_quality_csv(cfg, "l3", &p->quality.l3);
+    auto_publish_quality_csv(cfg, "ram", &p->quality.ram);
+    auto_publish_quality_csv(cfg, "dram_bw", &p->quality.dram_bw);
+    auto_publish_quality_csv(cfg, "dram_row", &p->quality.dram_row);
+    auto_publish_quality_csv(cfg, "rob", &p->quality.rob);
+    auto_publish_quality_csv(cfg, "rsb", &p->quality.rsb);
+    auto_publish_quality_csv(cfg, "btb", &p->quality.btb);
 }
 
 static void auto_publish_json(const lb_cfg_t *cfg, const lb_passport_t *p)
@@ -427,6 +557,47 @@ static void auto_publish_json(const lb_cfg_t *cfg, const lb_passport_t *p)
                     tty_json_finite(p->os_sleep_1us_p50_us), p->os_sched_preemptions,
                     tty_json_finite(p->os_sched_p999_us), tty_json_finite(p->os_sched_max_us));
 
+    tty_json_printf(cfg, "},\"measurement\":{\"run_id\":");
+    tty_json_string(cfg, auto_text(p->measurement.run_id, "unknown"));
+    tty_json_printf(cfg, ",\"started_at\":");
+    tty_json_string(cfg, auto_text(p->measurement.started_at, "unknown"));
+    tty_json_printf(cfg, ",\"host\":");
+    tty_json_string(cfg, auto_text(p->measurement.host, "unknown"));
+    tty_json_printf(cfg, ",\"profile\":");
+    tty_json_string(cfg, auto_text(p->measurement.profile, "auto"));
+    tty_json_printf(cfg,
+                    ",\"fast\":%s,\"max_mem_mb\":%" PRIu32 ",\"batch_ms\":%" PRIu32
+                    ",\"cool_ms\":%" PRIu32 ",\"no_thp\":%s,\"cpu_id\":%" PRId32 ",\"qos\":",
+                    p->measurement.fast ? "true" : "false", p->measurement.max_mem_mb,
+                    p->measurement.batch_ms, p->measurement.cool_ms,
+                    p->measurement.no_thp ? "true" : "false", p->measurement.cpu_id);
+    tty_json_string(cfg, auto_text(p->measurement.qos, "default"));
+    tty_json_printf(cfg,
+                    ",\"l2_hint_bytes\":%" PRIu64 ",\"l3_hint_bytes\":%" PRIu64
+                    ",\"probes_total\":%" PRIu32 ",\"probes_failed\":%" PRIu32
+                    ",\"probes_skipped\":%" PRIu32 ",\"drift_min_pct\":%.3f,\"drift_max_pct\":%.3f"
+                    ",\"drift_warnings\":%" PRIu32 ",\"mem_size_arena_bytes\":%" PRIu64
+                    ",\"dram_lat_arena_bytes\":%" PRIu64 ",\"dram_bw_arena_bytes\":%" PRIu64
+                    ",\"dram_row_arena_bytes\":%" PRIu64 ",\"core_rob_arena_bytes\":%" PRIu64 "}",
+                    p->measurement.l2_hint_bytes, p->measurement.l3_hint_bytes,
+                    p->measurement.probes_total, p->measurement.probes_failed,
+                    p->measurement.probes_skipped, tty_json_finite(p->measurement.drift_min_pct),
+                    tty_json_finite(p->measurement.drift_max_pct), p->measurement.drift_warnings,
+                    p->measurement.mem_size_arena_bytes, p->measurement.dram_lat_arena_bytes,
+                    p->measurement.dram_bw_arena_bytes, p->measurement.dram_row_arena_bytes,
+                    p->measurement.core_rob_arena_bytes);
+
+    tty_json_printf(cfg, ",\"quality\":{");
+    auto_publish_quality_json(cfg, "l1d", &p->quality.l1d, true);
+    auto_publish_quality_json(cfg, "l1i", &p->quality.l1i, false);
+    auto_publish_quality_json(cfg, "l2", &p->quality.l2, false);
+    auto_publish_quality_json(cfg, "l3", &p->quality.l3, false);
+    auto_publish_quality_json(cfg, "ram", &p->quality.ram, false);
+    auto_publish_quality_json(cfg, "dram_bw", &p->quality.dram_bw, false);
+    auto_publish_quality_json(cfg, "dram_row", &p->quality.dram_row, false);
+    auto_publish_quality_json(cfg, "rob", &p->quality.rob, false);
+    auto_publish_quality_json(cfg, "rsb", &p->quality.rsb, false);
+    auto_publish_quality_json(cfg, "btb", &p->quality.btb, false);
     tty_json_printf(cfg, "}}\n");
 }
 
@@ -476,6 +647,21 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
     passport->ram_bytes = pal_total_ram_bytes();
     passport->cpu_count = pal_cpu_count();
 
+    pal_run_id(passport->measurement.run_id, sizeof(passport->measurement.run_id));
+    pal_timestamp_utc(passport->measurement.started_at, sizeof(passport->measurement.started_at));
+    pal_hostname(passport->measurement.host, sizeof(passport->measurement.host));
+    passport->measurement.profile = "auto";
+    passport->measurement.fast = run.fast;
+    passport->measurement.max_mem_mb = run.max_mem_mb;
+    passport->measurement.batch_ms = run.batch_ms;
+    passport->measurement.cool_ms = run.cool_ms;
+    passport->measurement.no_thp = run.no_thp;
+    passport->measurement.cpu_id = run.cpu_id;
+    passport->measurement.qos = cfg->qos_set ? (cfg->qos_perf ? "perf" : "bg") : "default";
+    passport->measurement.l2_hint_bytes = pal_l2_cache_bytes_hint(run.cpu_id);
+    passport->measurement.l3_hint_bytes = pal_l3_cache_bytes_hint(run.cpu_id);
+    passport->measurement.probes_total = (uint32_t)LB_ARRAY_SIZE(AUTO_PROBES);
+
     begin = pal_now_ns();
     for (index = 0u; index < LB_ARRAY_SIZE(AUTO_PROBES); index++) {
         lb_status_t status = LB_STATUS_OK;
@@ -483,6 +669,7 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
         if (strcmp(AUTO_PROBES[index].module, "topo") == 0 && passport->cpu_count < 2u) {
             tty_progress(&run, "auto: %s %s ... skipped (single CPU)", AUTO_PROBES[index].module,
                          AUTO_PROBES[index].name);
+            passport->measurement.probes_skipped++;
             continue;
         }
         /*
@@ -495,6 +682,7 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
             strcmp(AUTO_PROBES[index].name, "line") == 0 && pal_pin_supported()) {
             tty_progress(&run, "auto: %s %s ... skipped (CPU pinning available)",
                          AUTO_PROBES[index].module, AUTO_PROBES[index].name);
+            passport->measurement.probes_skipped++;
             continue;
         }
 
@@ -502,6 +690,7 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
         status = AUTO_PROBES[index].run(&run);
         if (status != LB_STATUS_OK) {
             failures++;
+            passport->measurement.probes_failed++;
             tty_warn("auto: %s %s failed (status %d)", AUTO_PROBES[index].module,
                      AUTO_PROBES[index].name, (int)status);
         }

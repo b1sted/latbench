@@ -146,6 +146,11 @@ static void test_mem_l1i_estimator(void)
         0.748, 0.750, 0.748, 0.863, 0.959, 0.960, 0.968, 1.001, 1.011,
         1.158, 1.180, 1.182, 1.183, 1.182, 1.182, 1.182, 1.186,
     };
+    /* A lone 1.4x step at 12 KiB is a uop-cache exit, not a 12 KiB L1i. */
+    static const double INTEL_UOP_ONLY_12K[17] = {
+        1.00, 1.00, 1.00, 1.00, 1.00, 1.40, 1.40, 1.40, 1.40,
+        1.40, 1.40, 1.40, 1.40, 1.40, 1.40, 1.40, 1.40,
+    };
     static const double RYZEN_FLAT[17] = {
         1.159, 1.157, 1.160, 1.158, 1.161, 1.159, 1.162, 1.160, 1.158,
         1.285, 1.283, 1.284, 1.282, 1.244, 1.246, 1.243, 1.244,
@@ -176,6 +181,9 @@ static void test_mem_l1i_estimator(void)
     check_true(mem_l1i_detect(BYTES, INTEL_REAL, 17u, &uop, &l1i, &l1i_ns) && uop == 4096u &&
                    l1i == 32768u,
                "mem_l1i detects 4 KiB uop-cache exit and 32 KiB L1i on Intel real curve");
+    check_true(!mem_l1i_detect(BYTES, INTEL_UOP_ONLY_12K, 17u, &uop, &l1i, &l1i_ns) &&
+                   uop == 12288u && l1i == 0u,
+               "mem_l1i does not publish a lone 12 KiB uop-cache step as L1i");
     check_true(mem_l1i_detect(BYTES, LUCKFOX_AUTO, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
                    l1i == 24576u,
                "mem_l1i keeps Cortex-A7 L1i at 24 KiB despite the 64 KiB L2 step");

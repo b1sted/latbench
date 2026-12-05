@@ -143,4 +143,20 @@ bool pal_mem_is_thp(const pal_mem_t *mem);
 /* Release an arena. Safe to call with NULL. */
 void pal_mem_free(pal_mem_t *mem);
 
+/*
+ * Advisory L2/L3 cache sizes in bytes for the logical CPU cpu_id (pass -1 for
+ * CPU 0 / process default). Used strictly as sanity hints for validity flags,
+ * never as measured benchmark results. Returns 0 when unavailable.
+ */
+uint64_t pal_l2_cache_bytes_hint(int32_t cpu_id);
+uint64_t pal_l3_cache_bytes_hint(int32_t cpu_id);
+
+/*
+ * Populate out with the host name, a UTC ISO-8601 timestamp ("YYYY-MM-DDTHH:MM:SSZ"),
+ * or a compact per-run identifier. Always NUL-terminates when capacity > 0.
+ */
+void pal_hostname(char *out, size_t capacity);
+void pal_timestamp_utc(char *out, size_t capacity);
+void pal_run_id(char *out, size_t capacity);
+
 #endif /* PAL_PAL_H */

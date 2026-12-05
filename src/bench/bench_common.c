@@ -6,10 +6,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "bench.h"
 #include "pal/compiler.h"
 #include "pal/pal.h"
+#include "passport.h"
 #include "stats.h"
 #include "tty.h"
 #include "types.h"
@@ -108,15 +110,75 @@ void lb_bench_cool(const lb_cfg_t *cfg)
     }
 }
 
-void lb_bench_canary_finish(const lb_cfg_t *cfg, uint64_t baseline, bool warn_drift)
+double lb_bench_canary_finish_drift(const lb_cfg_t *cfg, uint64_t baseline, bool warn_drift)
 {
     const uint64_t after = stats_canary_measure(LB_BENCH_CANARY_MS);
     const double drift = stats_canary_drift_pct(baseline, after);
+    lb_measurement_t *m = &lb_passport_mutable()->measurement;
+
+    if (baseline > 0u) {
+        if (!m->have_drift) {
+            m->have_drift = true;
+            m->drift_min_pct = drift;
+            m->drift_max_pct = drift;
+        } else {
+            if (drift < m->drift_min_pct) {
+                m->drift_min_pct = drift;
+            }
+            if (drift > m->drift_max_pct) {
+                m->drift_max_pct = drift;
+            }
+        }
+    }
 
     if (warn_drift) {
+        if (cfg != NULL && !cfg->suppress_drift_warn && drift < -10.0) {
+            m->drift_warnings++;
+        }
         tty_warn_drift(cfg, drift);
     }
     tty_kv(cfg, "DVFS drift", "%+.1f%%", drift);
+    return drift;
+}
+
+void lb_bench_canary_finish(const lb_cfg_t *cfg, uint64_t baseline, bool warn_drift)
+{
+    (void)lb_bench_canary_finish_drift(cfg, baseline, warn_drift);
+}
+
+bool lb_bench_check_above_llc(const lb_cfg_t *cfg, size_t arena_bytes, uint32_t mult,
+                              lb_metric_quality_t *q_out)
+{
+    const int32_t cpu = (cfg != NULL) ? cfg->cpu_id : -1;
+    const uint64_t l3_hint = pal_l3_cache_bytes_hint(cpu);
+    const uint64_t l2_hint = pal_l2_cache_bytes_hint(cpu);
+    char arena_buf[32] = {0};
+    char hint_buf[32] = {0};
+    char reason[LB_LINE_MAX] = {0};
+
+    (void)tty_format_bytes((uint64_t)arena_bytes, arena_buf, sizeof(arena_buf));
+
+    if (l3_hint > 0u && (uint64_t)arena_bytes <= ((uint64_t)mult * l3_hint)) {
+        (void)tty_format_bytes(l3_hint, hint_buf, sizeof(hint_buf));
+        (void)snprintf(reason, sizeof(reason), "arena %s <= %" PRIu32 "x L3 %s", arena_buf, mult,
+                       hint_buf);
+        lb_passport_set_quality(q_out, LB_QUALITY_BELOW_L3, reason);
+        return false;
+    }
+    if (l2_hint > 0u && (uint64_t)arena_bytes <= ((uint64_t)mult * l2_hint)) {
+        (void)tty_format_bytes(l2_hint, hint_buf, sizeof(hint_buf));
+        (void)snprintf(reason, sizeof(reason), "arena %s <= %" PRIu32 "x L2 %s", arena_buf, mult,
+                       hint_buf);
+        lb_passport_set_quality(q_out, LB_QUALITY_ARENA_TOO_SMALL, reason);
+        return false;
+    }
+    if (l3_hint == 0u && l2_hint == 0u &&
+        (uint64_t)arena_bytes < (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024))) {
+        (void)snprintf(reason, sizeof(reason), "arena %s < 8 MiB floor", arena_buf);
+        lb_passport_set_quality(q_out, LB_QUALITY_ARENA_TOO_SMALL, reason);
+        return false;
+    }
+    return true;
 }
 
 uint32_t lb_bench_batch_ms(const lb_cfg_t *cfg, uint32_t fast_cap_ms)

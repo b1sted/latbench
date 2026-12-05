@@ -1406,3 +1406,111 @@ lb_status_t pal_platform_ipc_dispatch_contended(uint32_t round_trips, uint64_t *
     }
     return LB_STATUS_UNSUPPORTED;
 }
+
+static bool pal_linux_read_line(const char *path, char *out, size_t capacity)
+{
+    FILE *file = NULL;
+    size_t len = 0u;
+
+    if (out == NULL || capacity == 0u) {
+        return false;
+    }
+    out[0] = '\0';
+    file = fopen(path, "r");
+    if (file == NULL) {
+        return false;
+    }
+    if (fgets(out, (int)capacity, file) == NULL) {
+        (void)fclose(file);
+        return false;
+    }
+    (void)fclose(file);
+    len = strlen(out);
+    while (len > 0u && (out[len - 1u] == '\n' || out[len - 1u] == '\r')) {
+        out[--len] = '\0';
+    }
+    return len > 0u;
+}
+
+static uint64_t pal_linux_parse_cache_size(const char *text)
+{
+    char *end = NULL;
+    unsigned long long value = 0ull;
+    uint64_t mult = 1u;
+
+    if (text == NULL || text[0] < '0' || text[0] > '9') {
+        return 0u;
+    }
+    errno = 0;
+    value = strtoull(text, &end, 10);
+    if (errno == ERANGE || end == text) {
+        return 0u;
+    }
+    if (*end == 'K' || *end == 'k') {
+        mult = UINT64_C(1024);
+    } else if (*end == 'M' || *end == 'm') {
+        mult = UINT64_C(1024) * UINT64_C(1024);
+    } else if (*end == 'G' || *end == 'g') {
+        mult = UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
+    } else if (*end != '\0') {
+        return 0u;
+    }
+    if ((uint64_t)value > (UINT64_MAX / mult)) {
+        return 0u;
+    }
+    return (uint64_t)value * mult;
+}
+
+static uint64_t pal_linux_cache_level_hint(int32_t cpu_id, unsigned int target_level)
+{
+    const int32_t target_cpu = (cpu_id >= 0) ? cpu_id : 0;
+    uint64_t best = 0u;
+    size_t idx = 0u;
+
+    for (idx = 0u; idx < 16u; idx++) {
+        char path[160] = {0};
+        char buf[64] = {0};
+        char *end = NULL;
+        unsigned long long level = 0ull;
+
+        (void)snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%zu/level",
+                       (int)target_cpu, idx);
+        if (!pal_linux_read_line(path, buf, sizeof(buf))) {
+            if (idx == 0u && target_cpu != 0) {
+                return pal_linux_cache_level_hint(0, target_level);
+            }
+            break;
+        }
+        level = strtoull(buf, &end, 10);
+        if (end == buf || level != (unsigned long long)target_level) {
+            continue;
+        }
+
+        (void)snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%zu/type",
+                       (int)target_cpu, idx);
+        if (pal_linux_read_line(path, buf, sizeof(buf)) && strcmp(buf, "Instruction") == 0) {
+            continue;
+        }
+
+        (void)snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%zu/size",
+                       (int)target_cpu, idx);
+        if (pal_linux_read_line(path, buf, sizeof(buf))) {
+            const uint64_t bytes = pal_linux_parse_cache_size(buf);
+
+            if (bytes > best) {
+                best = bytes;
+            }
+        }
+    }
+    return best;
+}
+
+uint64_t pal_l2_cache_bytes_hint(int32_t cpu_id)
+{
+    return pal_linux_cache_level_hint(cpu_id, 2u);
+}
+
+uint64_t pal_l3_cache_bytes_hint(int32_t cpu_id)
+{
+    return pal_linux_cache_level_hint(cpu_id, 3u);
+}

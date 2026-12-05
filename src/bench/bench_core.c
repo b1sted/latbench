@@ -1512,6 +1512,7 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
     size_t rob_est = 0u;
     bool detected = false;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t point = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -1542,6 +1543,7 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
     }
     node_count = half * 2u;
     arena_bytes = node_count * CORE_MLP_NODE_BYTES;
+    lb_passport_mutable()->measurement.core_rob_arena_bytes = (uint64_t)arena_bytes;
     if (pairs > (uint64_t)half) {
         pairs = (uint64_t)half;
     }
@@ -1641,7 +1643,25 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
     tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    {
+        lb_passport_t *passport = lb_passport_mutable();
+        const uint64_t l3_hint = pal_l3_cache_bytes_hint(cfg->cpu_id);
+
+        if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &passport->quality.rob)) {
+            if (l3_hint == 0u && lat[0] > 0.0 && lat[0] < 20.0) {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_BELOW_L3,
+                                        "pair_lat_below_20ns");
+            } else if (!detected) {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_NOT_DETECTED,
+                                        "not_detected");
+            } else if (drift < -10.0) {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_NOISY, "dvfs_drift");
+            } else {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_OK, "measured");
+            }
+        }
+    }
     status = LB_STATUS_OK;
 
 cleanup:

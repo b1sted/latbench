@@ -19,6 +19,10 @@
 #define TEST_CSV_HEADER "module,subtest,metric,value,unit\n"
 #define TEST_PASSPORT_PREFIX "auto,passport,"
 #define TEST_PASSPORT_PREFIX_LEN 14u
+#define TEST_MEASUREMENT_PREFIX "auto,measurement,"
+#define TEST_MEASUREMENT_PREFIX_LEN 17u
+#define TEST_QUALITY_PREFIX "auto,quality,"
+#define TEST_QUALITY_PREFIX_LEN 13u
 
 static bool csv_rows_are_passport(const char *text)
 {
@@ -34,7 +38,9 @@ static bool csv_rows_are_passport(const char *text)
     line++;
 
     while (*line != '\0') {
-        if (strncmp(line, TEST_PASSPORT_PREFIX, TEST_PASSPORT_PREFIX_LEN) != 0) {
+        if (strncmp(line, TEST_PASSPORT_PREFIX, TEST_PASSPORT_PREFIX_LEN) != 0 &&
+            strncmp(line, TEST_MEASUREMENT_PREFIX, TEST_MEASUREMENT_PREFIX_LEN) != 0 &&
+            strncmp(line, TEST_QUALITY_PREFIX, TEST_QUALITY_PREFIX_LEN) != 0) {
             return false;
         }
         line = strchr(line, '\n');
@@ -117,6 +123,14 @@ static int test_auto_csv(void)
     }
     if (!(passport->l1_load_ns > 0.0)) {
         fprintf(stderr, "FAIL: auto did not publish L1 load-to-use latency\n");
+        failures++;
+    }
+    if (passport->quality.ram.status == LB_QUALITY_OK) {
+        fprintf(stderr, "FAIL: 4 MiB arena marked a valid RAM latency\n");
+        failures++;
+    }
+    if (passport->quality.ram.reason[0] == '\0') {
+        fprintf(stderr, "FAIL: RAM quality reason is empty\n");
         failures++;
     }
 
@@ -211,6 +225,14 @@ static int test_auto_csv(void)
         }
         if (strstr(output, "auto,passport,numa_remote_ns,") == NULL) {
             fprintf(stderr, "FAIL: auto CSV has no numa_remote_ns row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,measurement,max_mem_mb,4,mib") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no max_mem_mb measurement row\n");
+            failures++;
+        }
+        if (strstr(output, "auto,quality,ram,") == NULL) {
+            fprintf(stderr, "FAIL: auto CSV has no RAM quality row\n");
             failures++;
         }
     }
@@ -321,6 +343,11 @@ static int test_auto_json(void)
         if (strstr(output, "\"mode\":\"auto\"") == NULL ||
             strstr(output, "\"passport\":{") == NULL) {
             fprintf(stderr, "FAIL: auto JSON lacks top-level passport envelope\n");
+            failures++;
+        }
+        if (strstr(output, "\"measurement\":{") == NULL ||
+            strstr(output, "\"quality\":{") == NULL) {
+            fprintf(stderr, "FAIL: auto JSON lacks measurement or quality envelope\n");
             failures++;
         }
         if (strstr(output, "\"cpu_os\":{") == NULL || strstr(output, "\"cache_tlb\":{") == NULL ||
