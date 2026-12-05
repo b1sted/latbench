@@ -77,6 +77,7 @@ static void test_valid_flags(void)
     const char *const emit_args[] = {"latbench", "auto",   "--out-dir",
                                      "/tmp",     "--emit", "text,csv,json"};
     const char *const out_dir_default[] = {"latbench", "auto", "--out-dir", "/tmp"};
+    const char *const quiet_args[] = {"latbench", "auto", "--quiet"};
     const char *const ctx_args[] = {"latbench", "os", "ctx", "--mode", "proc"};
     const char *const io_args[] = {"latbench", "io", "read", "--io-dir", "/tmp"};
     const char *const io_help_args[] = {"latbench", "io", "--io-dir", "/tmp", "--help"};
@@ -119,6 +120,11 @@ static void test_valid_flags(void)
                "auto --out-dir without --emit succeeds");
     check_true(cfg.auto_emit_mask == (LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON),
                "--out-dir defaults to all formats");
+
+    check_true(parse_list(quiet_args, (int)(sizeof(quiet_args) / sizeof(quiet_args[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "auto --quiet succeeds");
+    check_true(cfg.quiet, "--quiet sets the quiet flag");
 
     check_true(parse_list(ctx_args, (int)(sizeof(ctx_args) / sizeof(ctx_args[0])), &cfg, &res) ==
                    LB_STATUS_OK,

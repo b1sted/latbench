@@ -304,6 +304,10 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
             tty_set_no_color(true);
             continue;
         }
+        if (strcmp(arg, "--quiet") == 0) {
+            cfg->quiet = true;
+            continue;
+        }
         if (strcmp(arg, "--csv") == 0) {
             cfg->csv = true;
             continue;

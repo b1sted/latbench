@@ -388,6 +388,7 @@ The full option list:
 | `--mode <mode>` | Handoff/switch mode: `cas`/`flag` for `topo pingpong`, `thread`/`proc` for `os ctx`. |
 | `--csv` | Emit CSV to `stdout`; diagnostics go to `stderr`. |
 | `--json` | Emit JSON to `stdout`; diagnostics go to `stderr` (mutually exclusive with `--csv`). |
+| `--quiet` | Suppress informational output. |
 | `--no-color` | Disable color output. |
 | `-h`, `--help` | Display help and exit. |
 | `-V`, `--version` | Output version information and exit. |

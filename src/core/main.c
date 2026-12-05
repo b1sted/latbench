@@ -624,6 +624,7 @@ static void print_module_options(const lb_cfg_t *cfg, const lb_module_t *module)
 
     help_line(cfg, "--csv", "emit CSV to stdout; diagnostics to stderr");
     help_line(cfg, "--json", "emit JSON to stdout; diagnostics to stderr");
+    help_line(cfg, "--quiet", "suppress informational output");
     help_line(cfg, "--no-color", "disable color output");
     help_line(cfg, "-h, --help", "display this help and exit");
     help_line(cfg, "-V, --version", "output version information and exit");
@@ -663,6 +664,7 @@ static void print_help(const lb_cfg_t *cfg)
     help_line(cfg, "--no-timing", "skip selftest ratio thresholds (for emulators)");
     help_line(cfg, "--csv", "emit CSV to stdout; diagnostics to stderr");
     help_line(cfg, "--json", "emit JSON to stdout; diagnostics to stderr");
+    help_line(cfg, "--quiet", "suppress informational output");
     help_line(cfg, "--no-color", "disable color output");
     help_line(cfg, "-h, --help", "display this help and exit");
     help_line(cfg, "-V, --version", "output version information and exit");
@@ -726,6 +728,7 @@ static void print_command_help(const lb_cfg_t *cfg, const char *command)
     help_line(cfg, "--no-thp / --thp", "avoid or allow transparent huge pages (default: no-thp)");
     help_line(cfg, "--csv", "emit CSV to stdout; diagnostics to stderr");
     help_line(cfg, "--json", "emit JSON to stdout; diagnostics to stderr");
+    help_line(cfg, "--quiet", "suppress informational output");
     help_line(cfg, "--no-color", "disable color output");
     help_line(cfg, "-h, --help", "display this help and exit");
     help_line(cfg, "-V, --version", "output version information and exit");
