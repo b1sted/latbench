@@ -509,34 +509,60 @@ run_cli_contract() {
     rm -f "$RDIR/cli.err"
 }
 
+summarize_auto_quality() {
+    local json_file=$1
+
+    [ -s "$json_file" ] || return 0
+    if ! python3 - "$json_file" <<'PY' | tee -a "$RDIR/summary.log"
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+
+quality = data.get("quality", {})
+issues = [
+    "%s=%s" % (k, v.get("status", "unknown"))
+    for k, v in quality.items()
+    if isinstance(v, dict) and v.get("status") not in (None, "ok", "unset")
+]
+m = data.get("measurement", {})
+drift_warns = int(m.get("drift_warnings", 0))
+if issues:
+    print("quality: %s (drift_warnings=%d)" % (", ".join(issues), drift_warns))
+else:
+    print("quality: all ok (drift_warnings=%d)" % (drift_warns,))
+PY
+    then
+        log "quality: unavailable (invalid auto JSON)"
+    fi
+}
+
 # 4a. Smoke auto formats: text, CSV, and JSON with structural validation.
 run_smoke_auto_formats() {
     step "Auto calibration output (smoke)"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --no-color \
-        >"$RDIR/auto.txt" 2>&1
-    "$BIN" auto --batch-ms 1 --max-mem 4 --csv \
-        >"$RDIR/auto.csv" 2>"$RDIR/auto-csv.err"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --json \
-        >"$RDIR/auto.json" 2>"$RDIR/auto-json.err"
+    "$BIN" auto --batch-ms 1 --max-mem 4 --out-dir "$RDIR" --emit text,csv,json \
+        --no-color --quiet 2>"$RDIR/auto.err"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV"
     if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
         rec_fail "prose leaked in auto CSV/JSON"
     fi
-    rm -f "$RDIR/auto-csv.err" "$RDIR/auto-json.err"
+    summarize_auto_quality "$RDIR/auto.json"
 }
 
 # 4b. Full auto formats and warning/edge flags.
 run_auto_formats() {
     step "Auto calibration output"
-    "$BIN" auto --no-color 2>&1 | tee "$RDIR/auto.txt"
-    "$BIN" auto --csv >"$RDIR/auto.csv" 2>"$RDIR/auto-csv.err"
-    "$BIN" auto --json >"$RDIR/auto.json" 2>"$RDIR/auto-json.err"
+    "$BIN" auto --out-dir "$RDIR" --emit text,csv,json --no-color 2>"$RDIR/auto.err" |
+        tee "$RDIR/auto-stdout.txt"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV"
     if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
         rec_fail "prose leaked in auto CSV/JSON"
     fi
+    summarize_auto_quality "$RDIR/auto.json"
+    rm -f "$RDIR/auto-stdout.txt"
 
     # A QoS request must produce exactly one warning on stderr.
     "$BIN" auto --qos perf --batch-ms 1 --max-mem 4 --json >/dev/null 2>"$RDIR/auto-qos.err"

@@ -170,6 +170,7 @@ EXTRA="${EXTRA:-$(bool_or_default "${RUN_EXTRA:-}" "$default_extra")}"
 RDIR="${RDIR_OPT:-${RDIR:-$default_rdir}}"
 
 mkdir -p "$RDIR"
+: >"$RDIR/summary.log"
 
 require_tools() {
     local tool
@@ -409,24 +410,58 @@ run_cli_contract() {
     echo "CLI contract: ALL OK" | tee -a "$log_file"
 }
 
+summarize_auto_quality() {
+    local json_file=$1
+
+    [ -s "$json_file" ] || return 0
+    if ! command -v python3 >/dev/null 2>&1; then
+        log "quality: unavailable (python3 not installed)"
+        return 0
+    fi
+    if ! python3 - "$json_file" <<'PY' | tee -a "$RDIR/summary.log"
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+
+quality = data.get("quality", {})
+issues = [
+    "%s=%s" % (k, v.get("status", "unknown"))
+    for k, v in quality.items()
+    if isinstance(v, dict) and v.get("status") not in (None, "ok", "unset")
+]
+m = data.get("measurement", {})
+drift_warns = int(m.get("drift_warnings", 0))
+if issues:
+    print("quality: %s (drift_warnings=%d)" % (", ".join(issues), drift_warns))
+else:
+    print("quality: all ok (drift_warnings=%d)" % (drift_warns,))
+PY
+    then
+        log "quality: unavailable (invalid auto JSON)"
+    fi
+}
+
 run_auto_profiles() {
     step "Running auto profiles"
     local qos_warns
     "$BIN" -V | tee "$RDIR/version.txt"
 
-    "$BIN" auto --no-color 2>&1 | tee "$RDIR/auto.txt"
-    "$BIN" auto --csv >"$RDIR/auto.csv" 2>"$RDIR/auto-csv.err"
-    "$BIN" auto --json >"$RDIR/auto.json" 2>"$RDIR/auto-json.err"
+    "$BIN" auto --out-dir "$RDIR" --emit text,csv,json --no-color \
+        >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
+    rm -f "$RDIR/auto-stdout.txt"
 
-    python3 -m json.tool "$RDIR/auto.json" >/dev/null
+    if ! python3 -m json.tool "$RDIR/auto.json" >/dev/null; then
+        rec_fail "auto JSON invalid"
+    fi
     if grep -q "$ESC" "$RDIR/auto.csv" "$RDIR/auto.json"; then
-        echo "error: ANSI escape leaked into auto CSV/JSON stdout" >&2
-        exit 1
+        rec_fail "ANSI escape leaked into auto CSV/JSON stdout"
     fi
     if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
-        echo "error: prose leaked into auto CSV/JSON stdout" >&2
-        exit 1
+        rec_fail "prose leaked into auto CSV/JSON stdout"
     fi
+    summarize_auto_quality "$RDIR/auto.json"
 
     {
         echo "=== auto --qos perf (expect exactly 1 QoS warning on Linux) ==="
@@ -681,18 +716,24 @@ run_smoke() {
 
     "$BIN" sys info --no-color | tee "$RDIR/sys-info.txt"
     "$BIN" sys timer --no-color | tee "$RDIR/sys-timer.txt"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --no-color 2>&1 | tee "$RDIR/auto.txt"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --csv >"$RDIR/auto.csv" 2>"$RDIR/csv.err"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --json >"$RDIR/auto.json" 2>"$RDIR/json.err"
+    "$BIN" auto --batch-ms 1 --max-mem 4 --out-dir "$RDIR" --emit text,csv,json \
+        --no-color --quiet 2>"$RDIR/auto.err"
 
     grep -q '^module,subtest,metric,value,unit$' "$RDIR/auto.csv"
     grep -q '^auto,passport,freq_ghz,' "$RDIR/auto.csv"
+    if grep -q "$ESC" "$RDIR/auto.csv" "$RDIR/auto.json"; then
+        rec_fail "ANSI escape leaked into auto CSV/JSON stdout"
+    fi
+    if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
+        rec_fail "prose leaked into auto CSV/JSON stdout"
+    fi
 
     if command -v python3 >/dev/null 2>&1; then
         python3 -m json.tool "$RDIR/auto.json" >/dev/null
     else
         grep -q '^{.*"mode":"auto","passport":{.*}}$' "$RDIR/auto.json"
     fi
+    summarize_auto_quality "$RDIR/auto.json"
     rm -f "$RDIR/err.txt"
 }
 
@@ -742,9 +783,12 @@ run_live() {
             "$BIN" -V
             "$BIN" sys info --no-color
             "$BIN" sys timer --no-color
-            "$BIN" auto --no-color
-        } >"$RDIR/auto.txt" 2>&1
-        "$BIN" auto --csv >"$RDIR/passport.csv"
+        } >"$RDIR/live-info.txt" 2>&1
+        "$BIN" auto --out-dir "$RDIR" --emit text,csv,json --no-color \
+            >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
+        rm -f "$RDIR/auto-stdout.txt"
+        cp "$RDIR/auto.csv" "$RDIR/passport.csv"
+        summarize_auto_quality "$RDIR/auto.json"
     fi
 
     if [ "$EXTRA" -eq 1 ]; then
