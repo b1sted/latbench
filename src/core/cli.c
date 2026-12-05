@@ -13,6 +13,7 @@
 #include "types.h"
 #include "util.h"
 
+#define LB_AUTO_MAX_REPEATS 64u
 #define LB_DEFAULT_BATCH_MS 20u
 #define LB_DEFAULT_COOL_MS 0u
 
@@ -280,6 +281,8 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
     bool out_dir_set = false;
     bool emit_set = false;
     bool dram_scale_set = false;
+    bool repeat_set = false;
+    bool raw_samples_set = false;
 
     if (cfg == NULL || out == NULL || argc < 0 || (argc > 0 && argv == NULL)) {
         return LB_STATUS_INVALID_ARG;
@@ -377,6 +380,7 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
         if (strcmp(arg, "--cpu") == 0 || strcmp(arg, "--qos") == 0 ||
             strcmp(arg, "--max-mem") == 0 || strcmp(arg, "--batch-ms") == 0 ||
             strcmp(arg, "--cool-ms") == 0 || strcmp(arg, "--dram-scale") == 0 ||
+            strcmp(arg, "--repeat") == 0 || strcmp(arg, "--raw-samples") == 0 ||
             strcmp(arg, "--threads") == 0 || strcmp(arg, "--io-dir") == 0 ||
             strcmp(arg, "--out-dir") == 0 || strcmp(arg, "--emit") == 0) {
             const char *value = NULL;
@@ -413,6 +417,23 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
                     return LB_STATUS_INVALID_ARG;
                 }
                 dram_scale_set = true;
+            } else if (strcmp(arg, "--repeat") == 0) {
+                if (parse_u32_option(arg, value, &cfg->repeat) != LB_STATUS_OK) {
+                    return LB_STATUS_INVALID_ARG;
+                }
+                if (cfg->repeat == 0u || cfg->repeat > LB_AUTO_MAX_REPEATS) {
+                    tty_err("invalid value for --repeat: '%s' (expected 1..%u)", value,
+                            LB_AUTO_MAX_REPEATS);
+                    return LB_STATUS_INVALID_ARG;
+                }
+                repeat_set = true;
+            } else if (strcmp(arg, "--raw-samples") == 0) {
+                if (value[0] == '\0') {
+                    tty_err("invalid value for --raw-samples: path must not be empty");
+                    return LB_STATUS_INVALID_ARG;
+                }
+                cfg->raw_samples = value;
+                raw_samples_set = true;
             } else if (strcmp(arg, "--threads") == 0) {
                 if (parse_u32_option(arg, value, &cfg->threads) != LB_STATUS_OK) {
                     return LB_STATUS_INVALID_ARG;
@@ -506,6 +527,15 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
         }
         if (out_dir_set && !emit_set) {
             cfg->auto_emit_mask = LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON;
+        }
+    }
+
+    if ((repeat_set || raw_samples_set) && !out->show_help) {
+        const bool is_auto = (positionals[0] != NULL && strcmp(positionals[0], "auto") == 0);
+
+        if (!is_auto) {
+            tty_err("--repeat and --raw-samples are only valid for 'auto'");
+            return LB_STATUS_INVALID_ARG;
         }
     }
 

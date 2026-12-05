@@ -663,6 +663,8 @@ static void print_help(const lb_cfg_t *cfg)
     help_line(cfg, "--io-dir <path>", "probe directory for io read/fsync (default: TMPDIR)");
     help_line(cfg, "--out-dir <dir>", "write auto.txt/csv/json into <dir> from one auto run");
     help_line(cfg, "--emit <list>", "auto --out-dir formats: text,csv,json,all");
+    help_line(cfg, "--repeat <n>", "repeat auto n times (1..64) and aggregate median");
+    help_line(cfg, "--raw-samples <p>", "write per-repeat auto values as CSV to <p>");
     help_line(cfg, "--no-timing", "skip selftest ratio thresholds (for emulators)");
     help_line(cfg, "--csv", "emit CSV to stdout; diagnostics to stderr");
     help_line(cfg, "--json", "emit JSON to stdout; diagnostics to stderr");
@@ -722,6 +724,8 @@ static void print_command_help(const lb_cfg_t *cfg, const char *command)
         help_line(cfg, "--dram-scale <n>", "LLC hint multiplier for DRAM arenas (default: 4)");
         help_line(cfg, "--out-dir <dir>", "write auto.txt/csv/json into <dir> from one run");
         help_line(cfg, "--emit <list>", "formats for --out-dir: text,csv,json,all");
+        help_line(cfg, "--repeat <n>", "repeat auto n times (1..64) and aggregate median");
+        help_line(cfg, "--raw-samples <p>", "write per-repeat auto values as CSV to <p>");
     } else {
         help_line(cfg, "--no-timing", "skip hardware ratio thresholds (for emulators)");
     }

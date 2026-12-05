@@ -53,6 +53,8 @@ typedef struct lb_cfg_t {
     const char *io_dir;       /* --io-dir probe directory, NULL selects $TMPDIR or /tmp */
     const char *auto_out_dir; /* --out-dir directory for auto text/csv/json files */
     uint32_t auto_emit_mask;  /* LB_EMIT_* bitmask for auto --out-dir */
+    uint32_t repeat;          /* --repeat <n> for auto (0/1 = single run) */
+    const char *raw_samples;  /* --raw-samples <path> CSV output for auto repeats */
     bool csv;
     bool json;
     bool no_color;
@@ -114,6 +116,7 @@ typedef struct lb_measurement_t {
     uint32_t max_mem_mb;
     uint32_t batch_ms;
     uint32_t cool_ms;
+    uint32_t repeats;
     uint32_t dram_scale;
     bool no_thp;
     int32_t cpu_id;
@@ -133,6 +136,61 @@ typedef struct lb_measurement_t {
     double drift_max_pct;
     uint32_t drift_warnings;
 } lb_measurement_t;
+
+/* Summary distribution across repeated auto runs for one metric. */
+typedef struct lb_uncertainty_stat_t {
+    uint32_t n;
+    double min;
+    double p10;
+    double p50;
+    double p90;
+    double max;
+} lb_uncertainty_stat_t;
+
+/* Per-metric uncertainty bounds populated when auto runs with --repeat > 1. */
+typedef struct lb_passport_uncertainty_t {
+    lb_uncertainty_stat_t freq_ghz;
+    lb_uncertainty_stat_t l1d_bytes;
+    lb_uncertainty_stat_t l1d_ns;
+    lb_uncertainty_stat_t l1i_bytes;
+    lb_uncertainty_stat_t l1i_ns;
+    lb_uncertainty_stat_t l1d_ways;
+    lb_uncertainty_stat_t l2_bytes;
+    lb_uncertainty_stat_t l2_ns;
+    lb_uncertainty_stat_t l3_bytes;
+    lb_uncertainty_stat_t l3_ns;
+    lb_uncertainty_stat_t ram_ns;
+    lb_uncertainty_stat_t coherence_line_bytes;
+    lb_uncertainty_stat_t l1dtlb_entries;
+    lb_uncertainty_stat_t alu_ilp_speedup;
+    lb_uncertainty_stat_t fpu_ilp_speedup;
+    lb_uncertainty_stat_t l1_load_ns;
+    lb_uncertainty_stat_t rob_entries;
+    lb_uncertainty_stat_t stlf_stall_ns;
+    lb_uncertainty_stat_t rsb_frames;
+    lb_uncertainty_stat_t btb_targets;
+    lb_uncertainty_stat_t mispredict_ns;
+    lb_uncertainty_stat_t dram_read_gibs;
+    lb_uncertainty_stat_t dram_write_gibs;
+    lb_uncertainty_stat_t row_delta_ns;
+    lb_uncertainty_stat_t row_delta_pct;
+    lb_uncertainty_stat_t pp_min_ns;
+    lb_uncertainty_stat_t pp_med_ns;
+    lb_uncertainty_stat_t pp_max_ns;
+    lb_uncertainty_stat_t numa_local_ns;
+    lb_uncertainty_stat_t numa_remote_ns;
+    lb_uncertainty_stat_t os_syscall_ns;
+    lb_uncertainty_stat_t os_ctx_thread_us;
+    lb_uncertainty_stat_t os_ctx_proc_us;
+    lb_uncertainty_stat_t os_wakeup_us;
+    lb_uncertainty_stat_t os_shootdown_single_us;
+    lb_uncertainty_stat_t os_shootdown_multi_us;
+    lb_uncertainty_stat_t os_fork_us;
+    lb_uncertainty_stat_t os_sleep_1us_p50_us;
+    lb_uncertainty_stat_t os_sched_preemptions;
+    lb_uncertainty_stat_t os_sched_p999_us;
+    lb_uncertainty_stat_t os_sched_max_us;
+} lb_passport_uncertainty_t;
 
 /*
  * Flat machine passport collected by the "auto" profile. Probes publish their
@@ -198,6 +256,7 @@ typedef struct lb_passport_t {
 
     lb_measurement_t measurement;
     lb_passport_quality_t quality;
+    lb_passport_uncertainty_t uncertainty;
 } lb_passport_t;
 
 /* One measured latency sample. */

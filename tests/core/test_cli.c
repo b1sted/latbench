@@ -78,6 +78,8 @@ static void test_valid_flags(void)
                                      "/tmp",     "--emit", "text,csv,json"};
     const char *const out_dir_default[] = {"latbench", "auto", "--out-dir", "/tmp"};
     const char *const dram_scale_args[] = {"latbench", "auto", "--dram-scale", "6"};
+    const char *const repeat_args[] = {"latbench", "auto",          "--repeat",
+                                       "3",        "--raw-samples", "raw.csv"};
     const char *const quiet_args[] = {"latbench", "auto", "--quiet"};
     const char *const ctx_args[] = {"latbench", "os", "ctx", "--mode", "proc"};
     const char *const io_args[] = {"latbench", "io", "read", "--io-dir", "/tmp"};
@@ -127,6 +129,13 @@ static void test_valid_flags(void)
                           &res) == LB_STATUS_OK,
                "auto --dram-scale 6 succeeds");
     check_true(cfg.dram_scale == 6u, "--dram-scale stores multiplier");
+
+    check_true(parse_list(repeat_args, (int)(sizeof(repeat_args) / sizeof(repeat_args[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "auto --repeat 3 --raw-samples raw.csv succeeds");
+    check_true(cfg.repeat == 3u && cfg.raw_samples != NULL &&
+                   strcmp(cfg.raw_samples, "raw.csv") == 0,
+               "--repeat and --raw-samples populate cfg");
 
     check_true(parse_list(quiet_args, (int)(sizeof(quiet_args) / sizeof(quiet_args[0])), &cfg,
                           &res) == LB_STATUS_OK,
@@ -205,6 +214,10 @@ static void test_invalid_flags(void)
     const char *const bad_out_dir_empty[] = {"latbench", "auto", "--out-dir", ""};
     const char *const bad_dram_scale_zero[] = {"latbench", "auto", "--dram-scale", "0"};
     const char *const bad_dram_scale_scope[] = {"latbench", "sys", "info", "--dram-scale", "4"};
+    const char *const bad_repeat_zero[] = {"latbench", "auto", "--repeat", "0"};
+    const char *const bad_repeat_huge[] = {"latbench", "auto", "--repeat", "65"};
+    const char *const bad_repeat_scope[] = {"latbench", "sys", "info", "--repeat", "3"};
+    const char *const bad_raw_empty[] = {"latbench", "auto", "--raw-samples", ""};
     char dummy_arg[] = "latbench";
     char *dummy_argv[1] = {NULL};
     FILE *err_file = NULL;
@@ -260,6 +273,14 @@ static void test_invalid_flags(void)
                "--dram-scale 0 is rejected");
     check_true(parse_list(bad_dram_scale_scope, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "--dram-scale outside auto/dram is rejected");
+    check_true(parse_list(bad_repeat_zero, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--repeat 0 is rejected");
+    check_true(parse_list(bad_repeat_huge, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--repeat > 64 is rejected");
+    check_true(parse_list(bad_repeat_scope, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--repeat outside auto is rejected");
+    check_true(parse_list(bad_raw_empty, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--raw-samples with empty path is rejected");
 
     check_true(lb_cli_parse(1, NULL, &cfg, &res) == LB_STATUS_INVALID_ARG, "NULL argv is rejected");
     check_true(lb_cli_parse(1, dummy_argv, NULL, &res) == LB_STATUS_INVALID_ARG,
