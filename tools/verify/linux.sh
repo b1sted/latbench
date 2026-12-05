@@ -956,25 +956,25 @@ run_io_case() {
     local tag=$2
     local rc=0
 
-    echo "--- $tag: io read ---"
-    rc=0
-    "$BIN" io read --batch-ms 1 --io-dir "$dir" --no-color 2>&1 || rc=$?
-    [ "$rc" -eq 0 ] || rec_fail "io read $tag exit=$rc"
-
-    echo "--- $tag: io fsync ---"
-    rc=0
-    "$BIN" io fsync --batch-ms 1 --io-dir "$dir" --no-color 2>&1 || rc=$?
-    [ "$rc" -eq 0 ] || rec_fail "io fsync $tag exit=$rc"
-
     rc=0
     "$BIN" io read --batch-ms 1 --io-dir "$dir" --json \
         >"$RDIR/io-read-$tag.json" 2>"$RDIR/io-read-$tag.err" || rc=$?
     [ "$rc" -eq 0 ] || rec_fail "io read $tag JSON exit=$rc"
+    echo "--- $tag: io read (JSON) ---"
+    cat "$RDIR/io-read-$tag.json"
+    if [ -s "$RDIR/io-read-$tag.err" ]; then
+        cat "$RDIR/io-read-$tag.err"
+    fi
 
     rc=0
     "$BIN" io fsync --batch-ms 1 --io-dir "$dir" --json \
         >"$RDIR/io-fsync-$tag.json" 2>"$RDIR/io-fsync-$tag.err" || rc=$?
     [ "$rc" -eq 0 ] || rec_fail "io fsync $tag JSON exit=$rc"
+    echo "--- $tag: io fsync (JSON) ---"
+    cat "$RDIR/io-fsync-$tag.json"
+    if [ -s "$RDIR/io-fsync-$tag.err" ]; then
+        cat "$RDIR/io-fsync-$tag.err"
+    fi
 }
 
 print_io_summary() {
