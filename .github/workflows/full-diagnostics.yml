@@ -1,0 +1,53 @@
+name: Full Diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_linux_amd64:
+        description: Run the Linux amd64 diagnostics
+        required: false
+        type: boolean
+        default: true
+      enable_linux_arm64:
+        description: Run the Linux arm64 diagnostics
+        required: false
+        type: boolean
+        default: true
+      enable_linux_riscv64:
+        description: Run the Linux riscv64 diagnostics
+        required: false
+        type: boolean
+        default: true
+      enable_macos_arm64:
+        description: Run the macOS arm64 diagnostics
+        required: false
+        type: boolean
+        default: true
+      timeout_minutes:
+        description: Per-platform job timeout in minutes
+        required: false
+        type: number
+        default: 45
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-diagnostics-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  diagnostics:
+    uses: b1sted/ci/.github/workflows/c-verify.yml@v1
+    with:
+      enable_linux_amd64: ${{ inputs.enable_linux_amd64 }}
+      enable_linux_arm64: ${{ inputs.enable_linux_arm64 }}
+      enable_linux_riscv64: ${{ inputs.enable_linux_riscv64 }}
+      enable_macos_arm64: ${{ inputs.enable_macos_arm64 }}
+      linux_apt_packages: >-
+        build-essential clang clang-format clang-tidy cppcheck python3
+        util-linux bsdutils file
+      linux_cmd: ./tools/verify/linux.sh full
+      macos_cmd: ./tools/verify/macos.sh full
+      results_path: results
+      timeout_minutes: ${{ inputs.timeout_minutes }}

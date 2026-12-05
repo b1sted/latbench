@@ -23,3 +23,13 @@ jobs:
       enable_cross_tests: true
       bin_path: build/bin/latbench
       cross_test_args: selftest --no-timing
+      enable_dev: true
+      enable_linux_amd64: true
+      enable_linux_arm64: true
+      enable_linux_riscv64: true
+      enable_macos_arm64: true
+      enable_macos_intel: false
+      linux_apt_packages: python3 util-linux bsdutils file
+      linux_verify_cmd: ./tools/verify/linux.sh smoke
+      macos_verify_cmd: ./tools/verify/macos.sh smoke
+      verify_artifacts_path: results
