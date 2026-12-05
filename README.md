@@ -383,6 +383,8 @@ The full option list:
 | `--io-dir <path>` | Directory used for the `io read` and `io fsync` probe files (default: `TMPDIR`, then `/tmp`). |
 | `--out-dir <dir>` | `auto` only: write `auto.txt`, `auto.csv`, and `auto.json` from one run into `<dir>`. |
 | `--emit <list>` | `auto` only with `--out-dir`: comma-separated `text`, `csv`, `json`, or `all` (default: all). |
+| `--repeat <n>` | `auto` only: repeat the full profile `n` times (`1..64`) and aggregate median + min/p10/p50/p90/max uncertainty. |
+| `--raw-samples <path>` | `auto` only: write per-repeat metric values as CSV to `<path>`. |
 | `--no-timing` | Skip the hardware ratio thresholds in `selftest` (for emulators and very noisy hosts). Only valid for `selftest`. |
 | `--write` | Modify words during the memory size walk (dirty write-back). |
 | `--long` | Extend the `sys throttle` duration to 10 seconds. |
