@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "defs.h"
+
 /* Common return codes for public module interfaces. */
 typedef enum lb_status_t {
     LB_STATUS_OK = 0,
@@ -57,6 +59,71 @@ typedef struct lb_cfg_t {
     bool runtime_applied;         /* internal: --cpu/--qos already applied once by "auto" */
     lb_os_ctx_mode_t os_ctx_mode; /* --mode thread|proc: os ctx selection */
 } lb_cfg_t;
+
+/* Validity state for one passport metric. */
+typedef enum lb_quality_status_t {
+    LB_QUALITY_UNSET = 0,
+    LB_QUALITY_OK = 1,
+    LB_QUALITY_NOT_DETECTED = 2,
+    LB_QUALITY_ARENA_TOO_SMALL = 3,
+    LB_QUALITY_BELOW_L3 = 4,
+    LB_QUALITY_NOISY = 5,
+    LB_QUALITY_NO_SIGNAL = 6,
+    LB_QUALITY_UNSUPPORTED = 7,
+    LB_QUALITY_SUSPECT = 8
+} lb_quality_status_t;
+
+/* One metric's validity flag plus a non-empty human-readable reason. */
+typedef struct lb_metric_quality_t {
+    lb_quality_status_t status;
+    char reason[LB_NAME_MAX];
+} lb_metric_quality_t;
+
+/* Validity flags for every metric the auto passport reports. */
+typedef struct lb_passport_quality_t {
+    lb_metric_quality_t l1d;
+    lb_metric_quality_t l1i;
+    lb_metric_quality_t l2;
+    lb_metric_quality_t l3;
+    lb_metric_quality_t ram;
+    lb_metric_quality_t dram_bw;
+    lb_metric_quality_t dram_row;
+    lb_metric_quality_t rob;
+    lb_metric_quality_t rsb;
+    lb_metric_quality_t btb;
+} lb_passport_quality_t;
+
+/*
+ * Run metadata and arena bookkeeping. These describe how the measurement was
+ * taken; they are never substituted for a measured latency or bandwidth.
+ */
+typedef struct lb_measurement_t {
+    char run_id[LB_NAME_MAX];
+    char started_at[LB_NAME_MAX];
+    char host[LB_NAME_MAX];
+    const char *profile;
+    bool fast;
+    uint32_t max_mem_mb;
+    uint32_t batch_ms;
+    uint32_t cool_ms;
+    bool no_thp;
+    int32_t cpu_id;
+    const char *qos;
+    uint32_t probes_total;
+    uint32_t probes_failed;
+    uint32_t probes_skipped;
+    uint64_t l2_hint_bytes;
+    uint64_t l3_hint_bytes;
+    uint64_t mem_size_arena_bytes;
+    uint64_t dram_lat_arena_bytes;
+    uint64_t dram_bw_arena_bytes;
+    uint64_t dram_row_arena_bytes;
+    uint64_t core_rob_arena_bytes;
+    bool have_drift;
+    double drift_min_pct;
+    double drift_max_pct;
+    uint32_t drift_warnings;
+} lb_measurement_t;
 
 /*
  * Flat machine passport collected by the "auto" profile. Probes publish their
@@ -119,6 +186,9 @@ typedef struct lb_passport_t {
     uint32_t numa_nodes;
     double numa_local_ns;
     double numa_remote_ns;
+
+    lb_measurement_t measurement;
+    lb_passport_quality_t quality;
 } lb_passport_t;
 
 /* One measured latency sample. */
