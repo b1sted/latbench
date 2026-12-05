@@ -213,18 +213,21 @@ collect_env() {
 
 run_build_matrix() {
     step "Running style, lint, -O3, static, Clang, and GCC checks"
-    make style-check
+    make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
 
     if command -v clang-format >/dev/null 2>&1; then
-        make format-check
+        make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
     else
-        echo "clang-format not installed, skipping format-check"
+        log "SKIP: format-check (clang-format not installed)"
     fi
     if command -v clang-format >/dev/null 2>&1 &&
         { command -v clang-tidy >/dev/null 2>&1 || command -v cppcheck >/dev/null 2>&1; }; then
-        make lint
+        make lint 2>&1 | tee "$RDIR/lint.txt"
+        log "PASS: lint"
     else
-        echo "clang-format plus clang-tidy or cppcheck required, skipping lint"
+        log "SKIP: lint (clang-format plus clang-tidy or cppcheck required)"
     fi
 
     make clean
@@ -246,8 +249,9 @@ run_build_matrix() {
             make clean
             CC=clang make dev
             CC=clang make test 2>&1 | tee "$RDIR/test-clang.txt"
+            log "PASS: Clang build and tests"
         else
-            echo "warning: clang requested but not installed, skipping Clang matrix" >&2
+            log "SKIP: Clang matrix (clang not installed)"
         fi
     fi
 
@@ -695,10 +699,18 @@ run_probes() {
 run_smoke() {
     step "Building and running unit tests"
     make clean
-    make style-check
-    make dev
-    make
-    make test
+    make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
+    if command -v clang-format >/dev/null 2>&1; then
+        make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
+    else
+        log "SKIP: format-check (clang-format not installed)"
+    fi
+    make dev 2>&1 | tee "$RDIR/test-dev.txt"
+    make 2>&1 | tee -a "$RDIR/test-dev.txt"
+    make test 2>&1 | tee -a "$RDIR/test-dev.txt"
+    log "PASS: dev, release, and unit tests"
 
     step "Running CLI and auto smoke checks"
     "$BIN" -V
@@ -770,7 +782,18 @@ run_live_extra() {
 
 run_live() {
     step "Building and running strict tests"
-    make clean && make style-check && make dev && make test
+    make clean
+    make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
+    if command -v clang-format >/dev/null 2>&1; then
+        make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
+    else
+        log "SKIP: format-check (clang-format not installed)"
+    fi
+    make dev 2>&1 | tee "$RDIR/test-dev.txt"
+    make test 2>&1 | tee -a "$RDIR/test-dev.txt"
+    log "PASS: strict dev build and tests"
     collect_env
 
     if [ "$LEAKS" -eq 1 ]; then

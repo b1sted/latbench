@@ -273,10 +273,12 @@ validate_csv_file() {
 run_smoke_build() {
     step "Style checks and formatting"
     make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
     if command -v clang-format >/dev/null 2>&1; then
         make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
     else
-        log "NOTE: clang-format not installed, skipping format-check"
+        log "SKIP: format-check (clang-format not installed)"
     fi
 
     step "Strict dev build and tests"
@@ -291,19 +293,21 @@ run_smoke_build() {
 run_build_matrix() {
     step "Style checks and linters"
     make style-check | tee "$RDIR/build.txt"
+    log "PASS: style-check"
 
     if command -v clang-format >/dev/null 2>&1; then
         make format-check | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
     else
-        echo "format-check: clang-format not installed, skipping" | tee -a "$RDIR/build.txt"
+        log "SKIP: format-check (clang-format not installed)"
     fi
 
     if command -v clang-format >/dev/null 2>&1 &&
         { command -v clang-tidy >/dev/null 2>&1 || command -v cppcheck >/dev/null 2>&1; }; then
         make lint 2>&1 | tee "$RDIR/lint.txt"
+        log "PASS: lint"
     else
-        echo "lint: clang-format plus clang-tidy or cppcheck required, skipping" |
-            tee -a "$RDIR/build.txt"
+        log "SKIP: lint (clang-format plus clang-tidy or cppcheck required)"
     fi
 
     step "Optimized -O3 sanity build"
@@ -1138,7 +1142,7 @@ PY
 
 run_perf_diagnostics() {
     if [ "${RUN_PERF:-1}" = "0" ]; then
-        log "NOTE: RUN_PERF=0, skipping perf probes and stability"
+        log "SKIP: perf probes and stability (RUN_PERF=0)"
         return
     fi
 
