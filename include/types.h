@@ -33,6 +33,11 @@ typedef enum lb_os_ctx_mode_t {
     LB_OS_CTX_PROC = 2
 } lb_os_ctx_mode_t;
 
+/* Output formats accepted by `auto --emit` when `--out-dir` is given. */
+#define LB_EMIT_TEXT 0x01u
+#define LB_EMIT_CSV 0x02u
+#define LB_EMIT_JSON 0x04u
+
 /* Flat CLI and run configuration. Declared with {0} before use. */
 typedef struct lb_cfg_t {
     int32_t cpu_id; /* -1 means no --cpu request */
@@ -42,9 +47,11 @@ typedef struct lb_cfg_t {
     uint32_t batch_ms;
     uint32_t cool_ms;
     bool no_thp;
-    bool thp_set;       /* true when --thp or --no-thp was given explicitly */
-    uint32_t threads;   /* 0 = auto, >= 1 = explicit */
-    const char *io_dir; /* --io-dir probe directory, NULL selects $TMPDIR or /tmp */
+    bool thp_set;             /* true when --thp or --no-thp was given explicitly */
+    uint32_t threads;         /* 0 = auto, >= 1 = explicit */
+    const char *io_dir;       /* --io-dir probe directory, NULL selects $TMPDIR or /tmp */
+    const char *auto_out_dir; /* --out-dir directory for auto text/csv/json files */
+    uint32_t auto_emit_mask;  /* LB_EMIT_* bitmask for auto --out-dir */
     bool csv;
     bool json;
     bool no_color;
@@ -54,7 +61,7 @@ typedef struct lb_cfg_t {
     bool selftest_no_timing;      /* --no-timing: skip hardware ratio checks in selftest */
     bool fast;                    /* compact probe mode used by "auto" */
     bool auto_mode;               /* internal: collect a passport, hide probe detail */
-    bool quiet;                   /* internal: suppress all informational output */
+    bool quiet;                   /* --quiet: suppress all informational output */
     bool suppress_drift_warn;     /* internal: big.LITTLE migration makes the canary noisy */
     bool runtime_applied;         /* internal: --cpu/--qos already applied once by "auto" */
     lb_os_ctx_mode_t os_ctx_mode; /* --mode thread|proc: os ctx selection */

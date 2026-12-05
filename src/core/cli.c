@@ -226,6 +226,45 @@ static lb_status_t parse_qos_option(const char *text, lb_cfg_t *cfg)
     return LB_STATUS_OK;
 }
 
+static lb_status_t parse_emit_option(const char *text, uint32_t *mask_out)
+{
+    const char *cursor = text;
+    uint32_t mask = 0u;
+
+    if (text == NULL || text[0] == '\0' || mask_out == NULL) {
+        tty_err("invalid value for --emit: format list must not be empty");
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    for (;;) {
+        const char *comma = strchr(cursor, ',');
+        const size_t len = (comma != NULL) ? (size_t)(comma - cursor) : strlen(cursor);
+
+        if (len == 0u) {
+            tty_err("invalid value for --emit: '%s'", text);
+            return LB_STATUS_INVALID_ARG;
+        }
+        if (len == 4u && strncmp(cursor, "text", 4u) == 0) {
+            mask |= LB_EMIT_TEXT;
+        } else if (len == 3u && strncmp(cursor, "csv", 3u) == 0) {
+            mask |= LB_EMIT_CSV;
+        } else if (len == 4u && strncmp(cursor, "json", 4u) == 0) {
+            mask |= LB_EMIT_JSON;
+        } else if (len == 3u && strncmp(cursor, "all", 3u) == 0) {
+            mask |= (LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON);
+        } else {
+            tty_err("invalid value for --emit: '%s' (expected text, csv, json, or all)", text);
+            return LB_STATUS_INVALID_ARG;
+        }
+        if (comma == NULL) {
+            break;
+        }
+        cursor = comma + 1;
+    }
+    *mask_out = mask;
+    return LB_STATUS_OK;
+}
+
 lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_result_t *out)
 {
     const char *positionals[2] = {NULL, NULL};
@@ -233,6 +272,8 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
     int i = 0;
     bool threads_set = false;
     bool io_dir_set = false;
+    bool out_dir_set = false;
+    bool emit_set = false;
 
     if (cfg == NULL || out == NULL || argc < 0 || (argc > 0 && argv == NULL)) {
         return LB_STATUS_INVALID_ARG;
@@ -326,7 +367,8 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
         if (strcmp(arg, "--cpu") == 0 || strcmp(arg, "--qos") == 0 ||
             strcmp(arg, "--max-mem") == 0 || strcmp(arg, "--batch-ms") == 0 ||
             strcmp(arg, "--cool-ms") == 0 || strcmp(arg, "--threads") == 0 ||
-            strcmp(arg, "--io-dir") == 0) {
+            strcmp(arg, "--io-dir") == 0 || strcmp(arg, "--out-dir") == 0 ||
+            strcmp(arg, "--emit") == 0) {
             const char *value = NULL;
 
             if (i + 1 >= argc || argv[i + 1] == NULL) {
@@ -368,6 +410,18 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
                 }
                 cfg->io_dir = value;
                 io_dir_set = true;
+            } else if (strcmp(arg, "--out-dir") == 0) {
+                if (value[0] == '\0') {
+                    tty_err("invalid value for --out-dir: path must not be empty");
+                    return LB_STATUS_INVALID_ARG;
+                }
+                cfg->auto_out_dir = value;
+                out_dir_set = true;
+            } else if (strcmp(arg, "--emit") == 0) {
+                if (parse_emit_option(value, &cfg->auto_emit_mask) != LB_STATUS_OK) {
+                    return LB_STATUS_INVALID_ARG;
+                }
+                emit_set = true;
             } else {
                 if (parse_u32_option(arg, value, &cfg->cool_ms) != LB_STATUS_OK) {
                     return LB_STATUS_INVALID_ARG;
@@ -417,6 +471,22 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
         if (!is_io) {
             tty_err("--io-dir is only valid for the 'io' module");
             return LB_STATUS_INVALID_ARG;
+        }
+    }
+
+    if ((out_dir_set || emit_set) && !out->show_help) {
+        const bool is_auto = (positionals[0] != NULL && strcmp(positionals[0], "auto") == 0);
+
+        if (!is_auto) {
+            tty_err("--out-dir and --emit are only valid for 'auto'");
+            return LB_STATUS_INVALID_ARG;
+        }
+        if (emit_set && !out_dir_set) {
+            tty_err("--emit requires --out-dir");
+            return LB_STATUS_INVALID_ARG;
+        }
+        if (out_dir_set && !emit_set) {
+            cfg->auto_emit_mask = LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON;
         }
     }
     return LB_STATUS_OK;

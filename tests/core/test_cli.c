@@ -74,6 +74,9 @@ static void test_valid_flags(void)
     };
     const char *const numa_args[] = {"latbench", "numa", "bw", "--threads", "4"};
     const char *const json_args[] = {"latbench", "auto", "--json"};
+    const char *const emit_args[] = {"latbench", "auto",   "--out-dir",
+                                     "/tmp",     "--emit", "text,csv,json"};
+    const char *const out_dir_default[] = {"latbench", "auto", "--out-dir", "/tmp"};
     const char *const ctx_args[] = {"latbench", "os", "ctx", "--mode", "proc"};
     const char *const io_args[] = {"latbench", "io", "read", "--io-dir", "/tmp"};
     const char *const io_help_args[] = {"latbench", "io", "--io-dir", "/tmp", "--help"};
@@ -102,6 +105,20 @@ static void test_valid_flags(void)
                    LB_STATUS_OK,
                "auto --json succeeds");
     check_true(cfg.json && !cfg.csv, "--json sets json flag without csv");
+
+    check_true(parse_list(emit_args, (int)(sizeof(emit_args) / sizeof(emit_args[0])), &cfg, &res) ==
+                   LB_STATUS_OK,
+               "auto --out-dir /tmp --emit text,csv,json succeeds");
+    check_true(cfg.auto_out_dir != NULL && strcmp(cfg.auto_out_dir, "/tmp") == 0 &&
+                   cfg.auto_emit_mask == (LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON),
+               "--out-dir and --emit populate cfg");
+
+    check_true(parse_list(out_dir_default,
+                          (int)(sizeof(out_dir_default) / sizeof(out_dir_default[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "auto --out-dir without --emit succeeds");
+    check_true(cfg.auto_emit_mask == (LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON),
+               "--out-dir defaults to all formats");
 
     check_true(parse_list(ctx_args, (int)(sizeof(ctx_args) / sizeof(ctx_args[0])), &cfg, &res) ==
                    LB_STATUS_OK,
@@ -168,6 +185,11 @@ static void test_invalid_flags(void)
     const char *const bad_io_mode[] = {"latbench", "io", "read", "--mode", "cas"};
     const char *const bad_csv_json[] = {"latbench", "auto", "--csv", "--json"};
     const char *const bad_extra_pos[] = {"latbench", "sys", "info", "extra"};
+    const char *const bad_emit_no_dir[] = {"latbench", "auto", "--emit", "csv"};
+    const char *const bad_emit_bad_val[] = {"latbench", "auto",   "--out-dir",
+                                            "/tmp",     "--emit", "xml"};
+    const char *const bad_out_dir_scope[] = {"latbench", "sys", "info", "--out-dir", "/tmp"};
+    const char *const bad_out_dir_empty[] = {"latbench", "auto", "--out-dir", ""};
     char dummy_arg[] = "latbench";
     char *dummy_argv[1] = {NULL};
     FILE *err_file = NULL;
@@ -211,6 +233,14 @@ static void test_invalid_flags(void)
                "--csv and --json together are rejected");
     check_true(parse_list(bad_extra_pos, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "third positional argument is rejected");
+    check_true(parse_list(bad_emit_no_dir, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--emit without --out-dir is rejected");
+    check_true(parse_list(bad_emit_bad_val, 6, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--emit with unknown format is rejected");
+    check_true(parse_list(bad_out_dir_scope, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--out-dir outside auto is rejected");
+    check_true(parse_list(bad_out_dir_empty, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--out-dir with empty path is rejected");
 
     check_true(lb_cli_parse(1, NULL, &cfg, &res) == LB_STATUS_INVALID_ARG, "NULL argv is rejected");
     check_true(lb_cli_parse(1, dummy_argv, NULL, &res) == LB_STATUS_INVALID_ARG,

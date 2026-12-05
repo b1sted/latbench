@@ -19,6 +19,9 @@
  */
 void tty_header(const lb_cfg_t *cfg, const char *fmt, ...) PAL_PRINTF_FORMAT(2, 3);
 
+/* Redirect stdout-bound passport/table/CSV/JSON output to stream (NULL restores stdout). */
+void tty_set_out_stream(FILE *stream);
+
 /* Redirect warnings and errors to stream (NULL restores stderr). */
 void tty_set_err_stream(FILE *stream);
 

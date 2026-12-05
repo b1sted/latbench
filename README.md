@@ -155,7 +155,9 @@ Passport:
 
 Run `latbench <module> <subtest>` for the full per-probe output, or add
 `--csv` or `--json` to `auto` (mutually exclusive) to emit machine-readable
-records on `stdout`. The passport includes `l1d_ns`, `l1i_ns`, `l2_ns`, `l3_ns`, and `ram_ns`
+records on `stdout`. Use `auto --out-dir <dir> [--emit text,csv,json]` to write
+all selected formats from one measurement run; the files share the same
+`run_id`. The passport includes `l1d_ns`, `l1i_ns`, `l2_ns`, `l3_ns`, and `ram_ns`
 alongside the capacity, bandwidth, branch, topology, and OS metrics.
 
 ## Supported Platforms
@@ -378,6 +380,8 @@ The full option list:
 | `--no-thp` / `--thp` | Avoid or allow transparent huge pages. The standalone default is `--no-thp`; `auto` enables THP when the kernel reports `always` or `madvise` and neither flag was given explicitly. |
 | `--threads <n>` | Worker threads for `dram bw` and `numa bw` (default: auto, one per available CPU; capped at 64 and by the minimum slice size). |
 | `--io-dir <path>` | Directory used for the `io read` and `io fsync` probe files (default: `TMPDIR`, then `/tmp`). |
+| `--out-dir <dir>` | `auto` only: write `auto.txt`, `auto.csv`, and `auto.json` from one run into `<dir>`. |
+| `--emit <list>` | `auto` only with `--out-dir`: comma-separated `text`, `csv`, `json`, or `all` (default: all). |
 | `--no-timing` | Skip the hardware ratio thresholds in `selftest` (for emulators and very noisy hosts). Only valid for `selftest`. |
 | `--write` | Modify words during the memory size walk (dirty write-back). |
 | `--long` | Extend the `sys throttle` duration to 10 seconds. |
