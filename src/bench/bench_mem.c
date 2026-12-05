@@ -1745,15 +1745,16 @@ static bool mem_l1i_classify_steps(const stats_steps_t *steps, size_t *uop_bytes
      * cache, so it must become the L1i estimate instead of the uop cache.
      */
     if (steps->count >= 2u && steps->items[0].x <= MEM_L1I_UOP_MAX_BYTES &&
-        steps->items[0].ratio <= MEM_L1I_UOP_MAX_RATIO && steps->items[1].x <= MEM_L1I_MAX_BYTES) {
+        steps->items[0].ratio <= MEM_L1I_UOP_MAX_RATIO &&
+        steps->items[1].x_upper <= MEM_L1I_MAX_BYTES) {
         uop_bytes = steps->items[0].x;
         l1i_bytes = steps->items[1].x;
         l1i_ns = steps->items[1].lower_ns;
-    } else if (steps->count == 1u && steps->items[0].x <= (size_t)12288u &&
-               steps->items[0].ratio <= 1.50) {
+    } else if (steps->items[0].x <= (size_t)12288u && steps->items[0].ratio <= 1.50) {
         /*
-         * A single moderate step at 12 KiB is the Intel uop-cache exit before
-         * the L1i->L2 transition was resolved, not an L1i capacity of 12 KiB.
+         * A moderate step at <= 12 KiB (alone, or paired with an L2 step past
+         * MEM_L1I_MAX_BYTES) is the uop-cache exit before L1i->L2 was
+         * resolved, not an L1i capacity of 8..12 KiB.
          * Report only the uop-cache hint and leave L1i undetected.
          */
         uop_bytes = steps->items[0].x;
