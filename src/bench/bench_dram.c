@@ -433,6 +433,7 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     double mt_copy_gibs = 0.0;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t repeat = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -467,6 +468,7 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     }
     words = arena_bytes / sizeof(uint64_t);
     copy_words = copy_bytes / sizeof(uint64_t);
+    lb_passport_mutable()->measurement.dram_bw_arena_bytes = (uint64_t)arena_bytes;
 
     mt_threads = dram_bw_choose_threads(cfg, copy_bytes);
     mt_enabled = mt_threads >= 2u;
@@ -603,7 +605,12 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
                     tty_json_finite(mt_copy_gibs));
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_bw)) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.dram_bw,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    }
     status = LB_STATUS_OK;
 
 cleanup:
@@ -660,6 +667,7 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     uint64_t accesses = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t repeat = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -692,6 +700,7 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     }
     node_count = row_count * (size_t)DRAM_ROW_NODES_PER_ROW;
     arena_bytes = row_count * DRAM_ROW_BYTES;
+    lb_passport_mutable()->measurement.dram_row_arena_bytes = (uint64_t)arena_bytes;
     if (accesses < (uint64_t)node_count) {
         accesses = (uint64_t)node_count;
     }
@@ -782,7 +791,12 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
                     tty_json_finite(delta_pct));
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_row)) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    }
     status = LB_STATUS_OK;
 
 cleanup:
@@ -842,6 +856,7 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     uint64_t warmup = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     double thp_ns = 0.0;
     double no_thp_ns = 0.0;
     double delta_ns = 0.0;
@@ -879,6 +894,7 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
         return LB_STATUS_NOMEM;
     }
     arena_bytes = node_count * DRAM_LAT_NODE_BYTES;
+    lb_passport_mutable()->measurement.dram_lat_arena_bytes = (uint64_t)arena_bytes;
     const uint64_t effective_accesses =
         (accesses < (uint64_t)node_count) ? (uint64_t)node_count : accesses;
 
@@ -971,7 +987,12 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
                     tty_json_finite(delta_ns));
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.ram)) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.ram,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    }
     status = LB_STATUS_OK;
 
 cleanup:

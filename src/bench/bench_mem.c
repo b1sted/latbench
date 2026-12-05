@@ -216,6 +216,45 @@ static void mem_publish_cache_steps(const stats_steps_t *steps)
     }
 }
 
+/*
+ * Publish the validity flag for one mem-size level. The L3 flag additionally
+ * checks the sysfs hint and the 8 MiB no-hint floor; L1d/L2 only care about a
+ * detected step, a boundary clipped by the arena, and DVFS drift.
+ */
+static void mem_publish_step_quality(lb_metric_quality_t *q, uint64_t metric_bytes,
+                                     const stats_steps_t *steps, size_t index, size_t arena_bytes,
+                                     double drift, uint64_t l2_hint, uint64_t l3_hint, bool is_l3)
+{
+    char arena_buf[32] = {0};
+    char hint_buf[32] = {0};
+    char reason[LB_LINE_MAX] = {0};
+
+    (void)tty_format_bytes((uint64_t)arena_bytes, arena_buf, sizeof(arena_buf));
+
+    if (is_l3 && l3_hint > 0u && (uint64_t)arena_bytes <= l3_hint) {
+        (void)tty_format_bytes(l3_hint, hint_buf, sizeof(hint_buf));
+        (void)snprintf(reason, sizeof(reason), "arena %s <= L3 %s", arena_buf, hint_buf);
+        lb_passport_set_quality(q, LB_QUALITY_BELOW_L3, reason);
+        return;
+    }
+    if (steps != NULL && steps->count > index && steps->items[index].x_upper >= arena_bytes) {
+        lb_passport_set_quality(q, LB_QUALITY_ARENA_TOO_SMALL, "step_at_arena_boundary");
+        return;
+    }
+    if (metric_bytes == 0u) {
+        if (is_l3 && l3_hint == 0u && l2_hint == 0u &&
+            (uint64_t)arena_bytes < (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024))) {
+            (void)snprintf(reason, sizeof(reason), "arena %s < 8 MiB floor", arena_buf);
+            lb_passport_set_quality(q, LB_QUALITY_ARENA_TOO_SMALL, reason);
+        } else {
+            lb_passport_set_quality(q, LB_QUALITY_NOT_DETECTED, "not_detected");
+        }
+        return;
+    }
+    lb_passport_set_quality(q, (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                            (drift < -10.0) ? "dvfs_drift" : "measured");
+}
+
 static lb_status_t mem_build_chain(mem_node_t *nodes, size_t count, size_t *indices, uint64_t seed)
 {
     size_t i = 0u;
@@ -395,6 +434,9 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
     size_t grid_index = 0u;
     size_t points = 0u;
     uint64_t baseline = 0u;
+    uint64_t l2_hint = 0u;
+    uint64_t l3_hint = 0u;
+    double drift = 0.0;
     lb_status_t status = LB_STATUS_NOMEM;
 
     if (cfg == NULL) {
@@ -419,6 +461,9 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
         return LB_STATUS_NOMEM;
     }
     max_nodes = arena_bytes / MEM_NODE_BYTES;
+    l2_hint = pal_l2_cache_bytes_hint(cfg->cpu_id);
+    l3_hint = pal_l3_cache_bytes_hint(cfg->cpu_id);
+    lb_passport_mutable()->measurement.mem_size_arena_bytes = (uint64_t)arena_bytes;
 
     arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
     if (arena == NULL) {
@@ -513,7 +558,17 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
         goto cleanup;
     }
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    {
+        lb_passport_t *passport = lb_passport_mutable();
+
+        mem_publish_step_quality(&passport->quality.l1d, passport->l1d_bytes, &steps, 0u,
+                                 arena_bytes, drift, l2_hint, l3_hint, false);
+        mem_publish_step_quality(&passport->quality.l2, passport->l2_bytes, &steps, 1u, arena_bytes,
+                                 drift, l2_hint, l3_hint, false);
+        mem_publish_step_quality(&passport->quality.l3, passport->l3_bytes, &steps, 2u, arena_bytes,
+                                 drift, l2_hint, l3_hint, true);
+    }
     status = LB_STATUS_OK;
 
 cleanup:
@@ -1857,6 +1912,7 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
     double l1i_ns = 0.0;
     uint32_t batch_ms = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t point = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -1954,7 +2010,19 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
     }
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    {
+        lb_passport_t *passport = lb_passport_mutable();
+
+        if (l1i_bytes > 0u) {
+            lb_passport_set_quality(&passport->quality.l1i,
+                                    (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                    (drift < -10.0) ? "dvfs_drift" : "measured");
+        } else {
+            lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
+                                    (uop_bytes > 0u) ? "only_uop_cache_detected" : "flat_or_noisy");
+        }
+    }
     status = LB_STATUS_OK;
 
 cleanup:
