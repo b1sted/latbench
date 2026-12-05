@@ -1457,7 +1457,11 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
             base_ns = ns_per_pair[i];
         }
     }
-    if (!(base_ns > 0.0)) {
+    /*
+     * Two independent cache-resident hits (< 20 ns/pair) cannot expose a ROB
+     * stall on DRAM misses; reject cache-level cliffs early.
+     */
+    if (!(base_ns >= 20.0)) {
         return false;
     }
 
