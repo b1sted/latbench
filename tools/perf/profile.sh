@@ -132,7 +132,7 @@ run_perf_record() {
     if ! perf record --call-graph fp -o "$data" -- \
         "$PROF_BIN" "${TARGET[@]}" \
         >"$PROFILE_DIR/perf-record.out" 2>"$err_file"; then
-        if grep -qiE 'permission|paranoid|not permitted|not supported|no supported events|unable to find pmu|bad event or pmu|event syntax error|no PMU|sys_perf_event_open' \
+        if grep -qiE 'permission|paranoid|not permitted|not supported|no supported events|unable to find pmu|bad event or pmu|event syntax error|no PMU|sys_perf_event_open|cannot find metric|failure to read' \
             "$err_file"; then
             log "hint: check kernel.perf_event_paranoid (try 1) or run with more privileges"
             printf 'SKIP: perf record unavailable on this host\n' \
