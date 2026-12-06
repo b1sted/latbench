@@ -521,13 +521,20 @@ static void test_io(void)
     uint64_t fsync_samples[8] = {0u};
     uint64_t datasync_samples[8] = {0u};
     uint64_t pwrite_samples[8] = {0u};
-    char dir_template[] = "/tmp/latbench-io-XXXXXX";
-    char *dir = mkdtemp(dir_template);
-    const bool isolated_dir = (dir != NULL);
+    const char *tmp_root = getenv("TMPDIR");
+    char dir_template[512] = {0};
+    char *dir = NULL;
+    bool isolated_dir = false;
     lb_status_t status = LB_STATUS_ERROR;
 
+    if (tmp_root == NULL || tmp_root[0] == '\0') {
+        tmp_root = ".";
+    }
+    (void)snprintf(dir_template, sizeof(dir_template), "%s/latbench-io-XXXXXX", tmp_root);
+    dir = mkdtemp(dir_template);
+    isolated_dir = (dir != NULL);
     if (dir == NULL) {
-        dir = "/tmp";
+        dir = ".";
     }
 
     check_true(pal_io_probe_dir("/nonexistent/latbench-test-dir", &info) == LB_STATUS_IO,
