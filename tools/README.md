@@ -109,6 +109,7 @@ The full profile gates only the stable metrics:
 | --- | --- | --- |
 | amd64 (`x86_64`) | coherence line, `l1d`, `l2`, `ram`, `dram_bw`, `dram_row` | `l1i`, `l3`, `rob`, `rsb`, `btb` |
 | arm64 (`aarch64`) | `ram`, `dram_bw`, `dram_row`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `rob`, `rsb`, `btb` |
+| macOS virtualized (`arm64`) | `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `ram`, `dram_bw`, `dram_row`, `rob`, `rsb`, `btb` |
 | RISC-V 64 | none by default | all metrics |
 
 `noisy`, `suspect`, and `not_detected` are counted for every metric, but only a
@@ -117,9 +118,12 @@ virtual machines are therefore visible without producing false CI failures.
 On a virtualized host, a stable metric that is `noisy` with reason
 `dvfs_drift` is demoted to an advisory `dvfs-demoted` line when the canary
 reported drift; `suspect`, `not_detected`, other noisy reasons, and DVFS drift
-on bare metal still fail. Missing `quality`/`measurement` metadata still fails
-the full profile; `smoke` and `live` print the summary (with stable problems
-labelled `not gated`) without gating it.
+on bare metal still fail. Virtualized macOS additionally reports cache, RAM,
+and DRAM values as advisory because the host memory subsystem is shared and
+outside the guest's control; `syscall` and `ctx` still gate. Missing
+`quality`/`measurement` metadata still fails the full profile; `smoke` and
+`live` print the summary (with stable problems labelled `not gated`) without
+gating it.
 
 The full profile defaults to five `auto` repeats (`AUTO_REPEATS=5`) so macOS
 and RISC-V DVFS drift is either reduced or explicitly reported as `noisy` with

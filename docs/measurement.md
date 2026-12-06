@@ -136,10 +136,17 @@ object, or a missing `drift_warnings` field, fails the full profile.
 | --- | --- | --- |
 | amd64 (`x86_64`) | coherence line, `l1d`, `l2`, `ram`, `dram_bw`, `dram_row` | `l1i`, `l3`, `rob`, `rsb`, `btb` |
 | arm64 (`aarch64`) | `ram`, `dram_bw`, `dram_row`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `rob`, `rsb`, `btb` |
+| macOS virtualized (`arm64`) | `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `ram`, `dram_bw`, `dram_row`, `rob`, `rsb`, `btb` |
 | RISC-V 64 | none by default | all metrics |
 
+A virtualized macOS guest runs on a shared Apple Silicon host. Its memory
+subsystem, memory bandwidth, and frequency scaling are outside the guest's
+control, so cache, RAM, and DRAM values are reported but not gated there. The
+OS-level `syscall` and `ctx` metrics remain stable. Bare-metal macOS keeps the
+normal `arm64` policy.
+
 A stable metric with any status other than `ok` or `unset` fails the full
-profile, with one deliberate exception for virtualized hosts. When the DVFS
+profile, with deliberate exceptions for virtualized hosts. When the DVFS
 canary itself reported drift (`drift_warnings > 0`) and the metric is `noisy`
 with reason `dvfs_drift`, the metric is demoted to an advisory line instead of
 failing the run:
@@ -149,15 +156,18 @@ quality: dvfs-demoted dram_bw=noisy (dvfs_drift)
 quality: stable metrics ok
 ```
 
-The demotion is deliberately narrow. `suspect`, `not_detected`, `noisy` for
-any other reason (for example `high_run_spread` or
+The DVFS demotion is deliberately narrow. `suspect`, `not_detected`, `noisy`
+for any other reason (for example `high_run_spread` or
 `unstable_across_repeats`), and `dvfs_drift` on a non-virtualized host still
-fail. Host frequency scaling is outside the guest's control, so failing CI
+fail wherever the metric is gated. Host frequency scaling is outside the
+guest's control, so failing CI
 would not identify a latbench regression; the advisory line keeps the
-instability visible without turning it into a false failure. An advisory
-`noisy`, `suspect`, or `not_detected` flag is counted and printed, but never
-fails CI. This is the intended distinction between a real regression and an
-honest "the guest cannot expose this counter" result.
+instability visible without turning it into a false failure. The virtualized
+macOS memory exception is similarly explicit: those metrics stay in the
+summary, but they do not gate. An advisory `noisy`, `suspect`, or
+`not_detected` flag is counted and printed, but never fails CI. This is the
+intended distinction between a real regression and an honest "the guest
+cannot control or expose this counter" result.
 
 ### Why L1i, L3, and ROB may be `not_detected`
 

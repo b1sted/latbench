@@ -80,6 +80,18 @@ virtualized_dvfs_high_spread["quality"]["dram_bw"] = {
 }
 write("virtualized-dvfs-high-spread.json", virtualized_dvfs_high_spread)
 
+macos_bare_spread = copy.deepcopy(virtualized_dvfs_high_spread)
+macos_bare_spread["measurement"]["virtualized"] = False
+write("macos-bare-spread.json", macos_bare_spread)
+
+macos_ram_spread = copy.deepcopy(virtualized_dvfs_high_spread)
+macos_ram_spread["quality"]["dram_bw"] = {"status": "ok", "reason": "measured"}
+macos_ram_spread["quality"]["ram"] = {
+    "status": "noisy",
+    "reason": "high_run_spread",
+}
+write("macos-ram-spread.json", macos_ram_spread)
+
 virtualized_not_detected = copy.deepcopy(virtualized_dvfs)
 virtualized_not_detected["quality"]["dram_bw"] = {
     "status": "not_detected",
@@ -142,13 +154,14 @@ run_case() {
     local arch=$3
     local fixture=$4
     local profile=${CASE_PROFILE:-full}
+    local platform=${CASE_PLATFORM:-linux}
     local output=""
     local rc=0
     local pattern
 
     shift 4
     set +e
-    output="$(python3 "$HELPER" --platform linux --arch "$arch" --profile "$profile" \
+    output="$(python3 "$HELPER" --platform "$platform" --arch "$arch" --profile "$profile" \
         "$TMP_ROOT/$fixture" 2>&1)"
     rc=$?
     set -e
@@ -194,7 +207,20 @@ run_case "virtualized x86 DVFS noise is demoted" 0 x86_64 virtualized-x86-dvfs.j
 run_case "virtualized DVFS without a warning still fails" 3 aarch64 virtualized-dvfs-no-warning.json \
     "quality: stable failures dram_bw=noisy (dvfs_drift)"
 
-run_case "virtualized high run spread still fails" 3 aarch64 virtualized-dvfs-high-spread.json \
+run_case "linux virtualized high run spread still fails" 3 aarch64 virtualized-dvfs-high-spread.json \
+    "quality: stable failures dram_bw=noisy (high_run_spread)"
+
+CASE_PLATFORM=macos run_case "virtualized macOS memory noise is advisory" 0 aarch64 virtualized-dvfs-high-spread.json \
+    "quality: policy platform=macos arch=aarch64 profile=full virtualized=yes stable=syscall,ctx" \
+    "dram_bw=noisy (high_run_spread)" \
+    "quality: stable metrics ok"
+
+CASE_PLATFORM=macos run_case "virtualized macOS RAM noise is advisory" 0 aarch64 macos-ram-spread.json \
+    "ram=noisy (high_run_spread)" \
+    "quality: stable metrics ok"
+
+CASE_PLATFORM=macos run_case "bare-metal macOS still gates memory" 3 aarch64 macos-bare-spread.json \
+    "quality: policy platform=macos arch=aarch64 profile=full virtualized=no stable=ram,dram_bw,dram_row,syscall,ctx" \
     "quality: stable failures dram_bw=noisy (high_run_spread)"
 
 run_case "virtualized not-detected still fails" 3 aarch64 virtualized-not-detected.json \

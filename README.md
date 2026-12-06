@@ -437,9 +437,12 @@ latency on arm64. L1i, L3, and ROB are advisory on virtual machines, so an
 honest `not_detected` there does not fail CI. A stable metric that is `noisy`
 only because the DVFS canary detected `dvfs_drift` is also demoted to advisory
 on a virtualized host; other noisy reasons and non-virtualized DVFS drift still
-fail. This is important because hypervisors can hide L1i behind a µop cache,
-report a shared/aggregate L3, turn the ROB cliff into a gradual noisy slope, or
-let host frequency scaling distort a stable metric. See
+fail. Virtualized macOS runners go one step further: because the host memory
+subsystem and frequency scaling are shared, cache/RAM/DRAM values are advisory
+there and only `syscall`/`ctx` gate. This is important because hypervisors can
+hide L1i behind a µop cache, report a shared/aggregate L3, turn the ROB cliff
+into a gradual noisy slope, or let host frequency scaling distort a stable
+metric. See
 [`docs/measurement.md`](docs/measurement.md#ci-policy-stable-vs-advisory) for
 the full status table and thresholds.
 

@@ -8,13 +8,15 @@ the counts still appear in summary.log, but a noisy/suspect/not_detected flag
 does not fail CI.  This is what keeps L1i, L3, and ROB failures on virtualized
 runners from turning an honest quality flag into a false CI failure.
 
-Stable metrics are still gated on virtualized runners, with one narrow
-exception: when the DVFS canary itself reports drift, a ``noisy`` metric with
-the ``dvfs_drift`` reason is demoted to an advisory line.  Host frequency
-scaling is outside the guest's control, so failing the whole run would not say
-anything about latbench.  The demotion is printed explicitly and never hides
-other noisy reasons such as ``high_run_spread`` or
-``unstable_across_repeats``.
+Stable metrics are still gated on virtualized runners, with two narrow
+exceptions.  First, when the DVFS canary itself reports drift, a ``noisy``
+metric with the ``dvfs_drift`` reason is demoted to an advisory line.  Host
+frequency scaling is outside the guest's control, so failing the whole run
+would not say anything about latbench.  Second, virtualized macOS runners
+share the host memory subsystem and gate only the OS-level metrics; cache,
+RAM, and DRAM values are reported as advisory there.  Both demotions are
+printed explicitly and never hide other noisy reasons such as
+``high_run_spread`` or ``unstable_across_repeats``.
 
 Exit codes:
     0  valid JSON and no stable-metric failures
@@ -35,6 +37,12 @@ STABLE_METRICS = {
     "aarch64": frozenset({"ram", "dram_bw", "dram_row", "syscall", "ctx"}),
     "riscv64": frozenset(),
 }
+
+# A virtualized macOS guest runs on a shared Apple Silicon host.  The host
+# memory subsystem, its bandwidth, and its frequency scaling are outside the
+# guest's control, so gating cache/RAM/DRAM values there only produces flaky
+# CI failures.  Keep the OS-level metrics gated; report the rest as advisory.
+MACOS_VIRTUALIZED_STABLE = frozenset({"syscall", "ctx"})
 
 KNOWN_METRICS = (
     "l1d",
@@ -69,6 +77,14 @@ def normalize_arch(arch):
     if value in ("riscv64", "riscv"):
         return "riscv64"
     return value or "unknown"
+
+
+def stable_metrics(platform, arch, virtualized):
+    """Return the metrics that the full profile should gate."""
+    normalized = normalize_arch(arch)
+    if platform == "macos" and virtualized:
+        return MACOS_VIRTUALIZED_STABLE
+    return STABLE_METRICS.get(normalized, frozenset())
 
 
 def as_number(value):
@@ -163,8 +179,10 @@ def main(argv=None):
         print("quality: unavailable (missing metadata)")
         return 2
 
+    drift_warnings = int(as_number(measurement.get("drift_warnings", 0)))
+    virtualized = bool(measurement.get("virtualized", False))
     arch = normalize_arch(args.arch)
-    stable = set(STABLE_METRICS.get(arch, frozenset()))
+    stable = set(stable_metrics(args.platform, arch, virtualized))
     entries = {}
 
     for name, value in quality.items():
@@ -184,8 +202,6 @@ def main(argv=None):
     ordered.extend(name for name in sorted(entries) if name not in ordered)
 
     counts = Counter(entries[name][0] for name in ordered)
-    drift_warnings = int(as_number(measurement.get("drift_warnings", 0)))
-    virtualized = bool(measurement.get("virtualized", False))
 
     print(
         "quality: noisy=%d suspect=%d not_detected=%d ok=%d unset=%d other=%d "
