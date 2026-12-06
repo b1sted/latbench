@@ -193,6 +193,8 @@ test: $(BIN) $(TEST_BINS)
 	@./$(BIN) selftest
 	@echo "RUN ./$(BIN) selftest --no-timing"
 	@./$(BIN) selftest --no-timing
+	@echo "RUN tools/perf/test_profile.sh"
+	@bash tools/perf/test_profile.sh
 
 leaks: $(LEAKS_BIN) $(LEAKS_TEST_BINS)
 	@set -e; \
