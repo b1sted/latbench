@@ -160,6 +160,38 @@ all selected formats from one measurement run; the files share the same
 `run_id`. The passport includes `l1d_ns`, `l1i_ns`, `l2_ns`, `l3_ns`, and `ram_ns`
 alongside the capacity, bandwidth, branch, topology, and OS metrics.
 
+### Measurement caveats on mobile and embedded hosts
+
+Some results depend on the host more than on the code. `latbench` marks such
+values with `invalid:` or `noisy:` reasons instead of silently reporting a
+plausible-looking number, and `auto --json` carries the same flags in its
+`quality` object.
+
+- **Heterogeneous Android (big.LITTLE)**: an unpinned `auto` run can migrate
+  between cores with different cache sizes and DVFS states. The cache sweep
+  then mixes plateaus and may collapse L1d/L2 to a few KiB even on a fast
+  phone. Pin the worker to one core before trusting capacity, bandwidth, or
+  RAM-latency figures:
+
+  ```bash
+  ./latbench auto --cpu 7 --repeat 5
+  ```
+
+  The Android quality policy therefore gates only `syscall` and `ctx`; cache,
+  RAM, and DRAM metrics stay visible as advisory. Use the same `--cpu` for
+  before/after comparisons.
+- **Small embedded boards**: on the Luckfox Pico Plus (33 MiB RAM) the default
+  arena is smaller than the 8 MiB floor required by `L3`, `ROB`, `RAM lat`, and
+  row-conflict probes, so those lines report
+  `invalid: arena_too_small`. L1d/L2, TLB, branch, and OS probes remain valid;
+  topology probes are skipped on single-CPU boards. Raise `--max-mem` only when
+  the board has enough free RAM.
+- **x86 advisory metrics**: `L1i` can be `not detected` when a µop cache or
+  prefetcher hides the L1i plateau (common on Zen 4), `ROB` can report
+  `unsupported (no_rob_cliff)` on cores whose ROB is hard to saturate (for
+  example Raptor Lake), and `BTB` can be noisy. These are advisory; the stable
+  cache, RAM, and DRAM metrics still gate in the verification harnesses.
+
 ## Supported Platforms
 
 `latbench` natively supports the following architectures and operating systems
@@ -172,8 +204,12 @@ out of the box:
 - **Linux**: x86_64, ARM64, ARMv7, and RISC-V 64. Standalone archives are
   statically linked through `STATIC=1` and do not depend on the host glibc
   version.
-- **Android**: Termux on `aarch64`, `armv7`, and `x86_64`.
+- **Android**: Termux on `aarch64`, `armv7`, and `x86_64`. On big.LITTLE
+  phones, pin `auto` with `--cpu` before comparing cache or RAM figures; see
+  [measurement caveats](#measurement-caveats-on-mobile-and-embedded-hosts).
 - **Embedded**: tested on the Luckfox Pico Plus (ARMv7, uClibc, 33 MiB RAM).
+  Probes whose arena floor exceeds the available RAM are reported as invalid
+  instead of returning a guessed value.
 
 ## Installation
 
