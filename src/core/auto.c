@@ -50,11 +50,21 @@ typedef struct auto_metric_desc_t {
     int decimals;
 } auto_metric_desc_t;
 
+/* clang-format off */
+/*
+ * This initializer is a motherfucking landmine for clang-format.
+ *
+ * 18.1.3 keeps this two-line clusterfuck; 23.x wants every field on its own
+ * fucking line. The block is pinned so neither version can fuck it up. Don't
+ * reformat this shit with a newer clang-format; install 18.1.3 or leave the
+ * damn thing alone.
+ */
 #define AUTO_DESC(field, unit_str, kind_val, rule_val, dec)                                        \
     {                                                                                              \
         #field, unit_str, offsetof(lb_passport_t, field),                                          \
             offsetof(lb_passport_uncertainty_t, field), kind_val, rule_val, dec                    \
     }
+/* clang-format on */
 
 static const auto_metric_desc_t AUTO_METRICS[] = {
     AUTO_DESC(freq_ghz, "ghz", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),

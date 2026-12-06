@@ -290,3 +290,22 @@ failures, while unexpected errors still fail.
 
 Mechanical SPDX, include-guard, and forbidden-construct checks that do not need
 Clang tooling. It is invoked by `make style-check`.
+
+### clang-format version
+
+The reference formatter is **clang-format 18.1.3**. `make format-check` and the
+host harnesses use whatever `clang-format` is first in `PATH`, so a newer
+release can change the result without any source change.
+
+This matters for one specific construct: the `AUTO_DESC` initializer in
+`src/core/auto.c`. clang-format 18.x keeps it wrapped as a two-line initializer
+with a continuation indent; 23.x wants to split every field onto its own line.
+The block is pinned with `/* clang-format off */` ... `/* clang-format on */`
+and carries an intentionally blunt comment so nobody "fixes" it by running a
+newer formatter over the tree. With the pin in place, **both 18.1.3 and 23.1.5
+pass `make format-check`**; the reference version remains 18.1.3, and the pin
+exists so future releases cannot silently rewrite the macro.
+
+The same rule applies to CI: pin 18.1.3 there, and keep the `clang-format off`
+block intact. If a future formatter changes another construct, add a targeted
+pin with an explanation rather than reformatting the whole tree.
