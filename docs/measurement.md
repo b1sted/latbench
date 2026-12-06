@@ -138,6 +138,7 @@ object, or a missing `drift_warnings` field, fails the full profile.
 | arm64 bare metal (`aarch64`) | `ram`, `dram_bw`, `dram_row`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `rob`, `rsb`, `btb` |
 | arm64 virtualized (`aarch64`) | `ram`, `dram_bw`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `dram_row`, `rob`, `rsb`, `btb` |
 | macOS virtualized (`arm64`) | `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `ram`, `dram_bw`, `dram_row`, `rob`, `rsb`, `btb` |
+| Android/Termux (`aarch64`, `--platform android`) | `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `ram`, `dram_bw`, `dram_row`, `rob`, `rsb`, `btb` |
 | RISC-V 64 | none by default | all metrics |
 
 A virtualized arm64 guest cannot reliably observe row-buffer locality: the
@@ -150,6 +151,16 @@ subsystem, memory bandwidth, and frequency scaling are outside the guest's
 control, so cache, RAM, and DRAM values are reported but not gated there. The
 OS-level `syscall` and `ctx` metrics remain stable. Bare-metal macOS keeps the
 normal `arm64` policy.
+
+Android/Termux is bare metal, but a phone is not a quiet server. Thermal
+throttling can drop the clock by more than 90% between repeats, and some mobile
+memory controllers hide row-buffer locality almost completely. The explicit
+`--platform android` policy therefore gates only `syscall` and `ctx`; cache,
+RAM, and DRAM values stay visible as advisory. This is opt-in: a bare-metal
+`aarch64` Linux server still uses the stricter `arm64` row above. Both the
+Pixel-class and Snapdragon-class phones in the device matrix completed all
+170 `auto` probes with zero failures while the full gate was red only because
+of `dvfs_drift` (and, on one SoC, `dram_row=small_delta`).
 
 A stable metric with any status other than `ok` or `unset` fails the full
 profile, with deliberate exceptions for virtualized hosts. When the DVFS

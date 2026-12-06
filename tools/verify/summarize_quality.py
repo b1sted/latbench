@@ -14,9 +14,12 @@ metric with the ``dvfs_drift`` reason is demoted to an advisory line.  Host
 frequency scaling is outside the guest's control, so failing the whole run
 would not say anything about latbench.  Second, virtualized macOS runners
 share the host memory subsystem and gate only the OS-level metrics; cache,
-RAM, and DRAM values are reported as advisory there.  Both demotions are
-printed explicitly and never hide other noisy reasons such as
-``high_run_spread`` or ``unstable_across_repeats``.
+RAM, and DRAM values are reported as advisory there.  Android/Termux uses the
+same narrow policy explicitly through ``--platform android`` because phone
+DVFS and thermal throttling make cache/RAM/DRAM values unstable; bare-metal
+arm64 Linux keeps the stricter default.  All demotions are printed explicitly
+and never hide other noisy reasons such as ``high_run_spread`` or
+``unstable_across_repeats``.
 
 Exit codes:
     0  valid JSON and no stable-metric failures
@@ -48,6 +51,15 @@ MACOS_VIRTUALIZED_STABLE = frozenset({"syscall", "ctx"})
 # guest: the host memory controller and page mapping can invert the delta.
 # Keep RAM and bandwidth gated, but report dram_row as advisory there.
 AARCH64_VIRTUALIZED_STABLE = frozenset({"ram", "dram_bw", "syscall", "ctx"})
+
+# Android phones are bare metal, but their DVFS and thermal throttling are
+# outside the benchmark's control. A phone can drop 90% of its clock between
+# repeats, and some mobile memory controllers hide row-buffer locality
+# entirely. Keep only the OS-level metrics gated; cache/RAM/DRAM values stay
+# visible as advisory. This mirrors the virtualized macOS policy and is
+# selected explicitly with --platform android, so bare-metal arm64 servers
+# keep the stricter policy above.
+ANDROID_STABLE = frozenset({"syscall", "ctx"})
 
 KNOWN_METRICS = (
     "l1d",
@@ -87,6 +99,8 @@ def normalize_arch(arch):
 def stable_metrics(platform, arch, virtualized):
     """Return the metrics that the full profile should gate."""
     normalized = normalize_arch(arch)
+    if platform == "android":
+        return ANDROID_STABLE
     if platform == "macos" and virtualized:
         return MACOS_VIRTUALIZED_STABLE
     if normalized == "aarch64" and virtualized:
@@ -162,7 +176,9 @@ def is_virtualized_dvfs_noise(status, reason, virtualized, drift_warnings):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("json_file", help="auto JSON emitted by --out-dir")
-    parser.add_argument("--platform", default="unknown", help="linux, macos, or riscv64")
+    parser.add_argument(
+        "--platform", default="unknown", help="linux, macos, android, or riscv64"
+    )
     parser.add_argument("--arch", default="unknown", help="uname -m value")
     parser.add_argument("--profile", default="full", help="smoke, live, or full")
     args = parser.parse_args(argv)
