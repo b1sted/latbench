@@ -186,6 +186,15 @@ summary, but they do not gate. An advisory `noisy`, `suspect`, or
 intended distinction between a real regression and an honest "the guest
 cannot control or expose this counter" result.
 
+Bare-metal desktops are a separate case. A `powersave` governor, a hybrid
+P/E-core CPU, or a background build can produce a real frequency drop during
+the canary window, so the full gate can fail with `dvfs_drift` on a host that
+is otherwise healthy. Run release validation with the `performance` governor
+and no competing work, and treat a lone `dvfs_drift` flag as an environment
+signal rather than a product regression. Do not blindly set `AUTO_COOL_MS` on
+such a host: sleeping between repeats can let the CPU drop further and make
+the canary drift worse. The default `AUTO_COOL_MS=0` is intentional.
+
 ### Why L1i, L3, and ROB may be `not_detected`
 
 * **L1i** can be hidden by the µop cache, so the instruction footprint never
