@@ -92,6 +92,20 @@ macos_ram_spread["quality"]["ram"] = {
 }
 write("macos-ram-spread.json", macos_ram_spread)
 
+arm64_virtualized_row = copy.deepcopy(base)
+arm64_virtualized_row["quality"]["dram_row"] = {
+    "status": "no_signal",
+    "reason": "non_positive_delta",
+}
+write("arm64-virtualized-row.json", arm64_virtualized_row)
+
+arm64_bare_row = copy.deepcopy(arm64_virtualized_row)
+arm64_bare_row["measurement"]["virtualized"] = False
+write("arm64-bare-row.json", arm64_bare_row)
+
+x86_virtualized_row = copy.deepcopy(arm64_virtualized_row)
+write("x86-virtualized-row.json", x86_virtualized_row)
+
 virtualized_not_detected = copy.deepcopy(virtualized_dvfs)
 virtualized_not_detected["quality"]["dram_bw"] = {
     "status": "not_detected",
@@ -222,6 +236,18 @@ CASE_PLATFORM=macos run_case "virtualized macOS RAM noise is advisory" 0 aarch64
 CASE_PLATFORM=macos run_case "bare-metal macOS still gates memory" 3 aarch64 macos-bare-spread.json \
     "quality: policy platform=macos arch=aarch64 profile=full virtualized=no stable=ram,dram_bw,dram_row,syscall,ctx" \
     "quality: stable failures dram_bw=noisy (high_run_spread)"
+
+run_case "virtualized arm64 row noise is advisory" 0 aarch64 arm64-virtualized-row.json \
+    "quality: policy platform=linux arch=aarch64 profile=full virtualized=yes stable=ram,dram_bw,syscall,ctx" \
+    "dram_row=no_signal (non_positive_delta)" \
+    "quality: stable metrics ok"
+
+run_case "bare-metal arm64 still gates row noise" 3 aarch64 arm64-bare-row.json \
+    "quality: policy platform=linux arch=aarch64 profile=full virtualized=no stable=ram,dram_bw,dram_row,syscall,ctx" \
+    "quality: stable failures dram_row=no_signal (non_positive_delta)"
+
+run_case "virtualized x86 still gates row noise" 3 x86_64 x86-virtualized-row.json \
+    "quality: stable failures dram_row=no_signal (non_positive_delta)"
 
 run_case "virtualized not-detected still fails" 3 aarch64 virtualized-not-detected.json \
     "quality: stable failures dram_bw=not_detected (flat_or_noisy)"

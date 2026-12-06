@@ -437,7 +437,9 @@ latency on arm64. L1i, L3, and ROB are advisory on virtual machines, so an
 honest `not_detected` there does not fail CI. A stable metric that is `noisy`
 only because the DVFS canary detected `dvfs_drift` is also demoted to advisory
 on a virtualized host; other noisy reasons and non-virtualized DVFS drift still
-fail. Virtualized macOS runners go one step further: because the host memory
+fail. On virtualized arm64, `dram_row` is advisory because the host memory
+controller can invert the row-locality delta; `ram` and `dram_bw` still gate.
+Virtualized macOS runners go one step further: because the host memory
 subsystem and frequency scaling are shared, cache/RAM/DRAM values are advisory
 there and only `syscall`/`ctx` gate. This is important because hypervisors can
 hide L1i behind a µop cache, report a shared/aggregate L3, turn the ROB cliff

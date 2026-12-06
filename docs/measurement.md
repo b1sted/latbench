@@ -135,9 +135,15 @@ object, or a missing `drift_warnings` field, fails the full profile.
 | Platform | Stable metrics | Advisory metrics |
 | --- | --- | --- |
 | amd64 (`x86_64`) | coherence line, `l1d`, `l2`, `ram`, `dram_bw`, `dram_row` | `l1i`, `l3`, `rob`, `rsb`, `btb` |
-| arm64 (`aarch64`) | `ram`, `dram_bw`, `dram_row`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `rob`, `rsb`, `btb` |
+| arm64 bare metal (`aarch64`) | `ram`, `dram_bw`, `dram_row`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `rob`, `rsb`, `btb` |
+| arm64 virtualized (`aarch64`) | `ram`, `dram_bw`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `dram_row`, `rob`, `rsb`, `btb` |
 | macOS virtualized (`arm64`) | `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `ram`, `dram_bw`, `dram_row`, `rob`, `rsb`, `btb` |
 | RISC-V 64 | none by default | all metrics |
+
+A virtualized arm64 guest cannot reliably observe row-buffer locality: the
+host memory controller and page mapping can invert the same-row versus
+cross-row delta. `dram_row` is therefore advisory there, while `ram` and
+`dram_bw` remain gated.
 
 A virtualized macOS guest runs on a shared Apple Silicon host. Its memory
 subsystem, memory bandwidth, and frequency scaling are outside the guest's

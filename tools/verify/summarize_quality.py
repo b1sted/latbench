@@ -44,6 +44,11 @@ STABLE_METRICS = {
 # CI failures.  Keep the OS-level metrics gated; report the rest as advisory.
 MACOS_VIRTUALIZED_STABLE = frozenset({"syscall", "ctx"})
 
+# Row-buffer locality is not reliably observable from a virtualized arm64
+# guest: the host memory controller and page mapping can invert the delta.
+# Keep RAM and bandwidth gated, but report dram_row as advisory there.
+AARCH64_VIRTUALIZED_STABLE = frozenset({"ram", "dram_bw", "syscall", "ctx"})
+
 KNOWN_METRICS = (
     "l1d",
     "l1i",
@@ -84,6 +89,8 @@ def stable_metrics(platform, arch, virtualized):
     normalized = normalize_arch(arch)
     if platform == "macos" and virtualized:
         return MACOS_VIRTUALIZED_STABLE
+    if normalized == "aarch64" and virtualized:
+        return AARCH64_VIRTUALIZED_STABLE
     return STABLE_METRICS.get(normalized, frozenset())
 
 
