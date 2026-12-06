@@ -139,9 +139,25 @@ object, or a missing `drift_warnings` field, fails the full profile.
 | RISC-V 64 | none by default | all metrics |
 
 A stable metric with any status other than `ok` or `unset` fails the full
-profile. An advisory `noisy`, `suspect`, or `not_detected` flag is counted and
-printed, but never fails CI. This is the intended distinction between a real
-regression and an honest "the guest cannot expose this counter" result.
+profile, with one deliberate exception for virtualized hosts. When the DVFS
+canary itself reported drift (`drift_warnings > 0`) and the metric is `noisy`
+with reason `dvfs_drift`, the metric is demoted to an advisory line instead of
+failing the run:
+
+```text
+quality: dvfs-demoted dram_bw=noisy (dvfs_drift)
+quality: stable metrics ok
+```
+
+The demotion is deliberately narrow. `suspect`, `not_detected`, `noisy` for
+any other reason (for example `high_run_spread` or
+`unstable_across_repeats`), and `dvfs_drift` on a non-virtualized host still
+fail. Host frequency scaling is outside the guest's control, so failing CI
+would not identify a latbench regression; the advisory line keeps the
+instability visible without turning it into a false failure. An advisory
+`noisy`, `suspect`, or `not_detected` flag is counted and printed, but never
+fails CI. This is the intended distinction between a real regression and an
+honest "the guest cannot expose this counter" result.
 
 ### Why L1i, L3, and ROB may be `not_detected`
 

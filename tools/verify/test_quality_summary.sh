@@ -54,8 +54,57 @@ arm64["quality"]["l2"] = {"status": "suspect", "reason": "differs_gt_2x_L2_hint"
 write("arm64-advisory.json", arm64)
 
 stable_failure = copy.deepcopy(base)
+stable_failure["measurement"]["virtualized"] = False
 stable_failure["quality"]["l1d"] = {"status": "noisy", "reason": "dvfs_drift"}
 write("stable-failure.json", stable_failure)
+
+virtualized_dvfs = copy.deepcopy(base)
+virtualized_dvfs["measurement"]["drift_warnings"] = 1
+virtualized_dvfs["quality"]["dram_bw"] = {
+    "status": "noisy",
+    "reason": "dvfs_drift",
+}
+write("virtualized-dvfs.json", virtualized_dvfs)
+
+virtualized_dvfs_no_warning = copy.deepcopy(base)
+virtualized_dvfs_no_warning["quality"]["dram_bw"] = {
+    "status": "noisy",
+    "reason": "dvfs_drift",
+}
+write("virtualized-dvfs-no-warning.json", virtualized_dvfs_no_warning)
+
+virtualized_dvfs_high_spread = copy.deepcopy(virtualized_dvfs)
+virtualized_dvfs_high_spread["quality"]["dram_bw"] = {
+    "status": "noisy",
+    "reason": "high_run_spread",
+}
+write("virtualized-dvfs-high-spread.json", virtualized_dvfs_high_spread)
+
+virtualized_not_detected = copy.deepcopy(virtualized_dvfs)
+virtualized_not_detected["quality"]["dram_bw"] = {
+    "status": "not_detected",
+    "reason": "flat_or_noisy",
+}
+write("virtualized-not-detected.json", virtualized_not_detected)
+
+virtualized_mixed = copy.deepcopy(virtualized_dvfs)
+virtualized_mixed["quality"]["ram"] = {
+    "status": "noisy",
+    "reason": "high_run_spread",
+}
+write("virtualized-mixed.json", virtualized_mixed)
+
+nonvirtualized_dvfs = copy.deepcopy(virtualized_dvfs)
+nonvirtualized_dvfs["measurement"]["virtualized"] = False
+write("nonvirtualized-dvfs.json", nonvirtualized_dvfs)
+
+virtualized_x86_dvfs = copy.deepcopy(virtualized_dvfs)
+virtualized_x86_dvfs["quality"]["dram_bw"] = {"status": "ok", "reason": "measured"}
+virtualized_x86_dvfs["quality"]["l1d"] = {
+    "status": "noisy",
+    "reason": "dvfs_drift",
+}
+write("virtualized-x86-dvfs.json", virtualized_x86_dvfs)
 
 missing_coherence = copy.deepcopy(base)
 missing_coherence["passport"]["cache_tlb"]["coherence_line_bytes"] = 0
@@ -133,6 +182,30 @@ run_case "arm64 L1d/L2 are advisory" 0 aarch64 arm64-advisory.json \
 
 run_case "stable L1d failure" 3 x86_64 stable-failure.json \
     "quality: stable failures l1d=noisy (dvfs_drift)"
+
+run_case "virtualized DVFS noise is demoted" 0 aarch64 virtualized-dvfs.json \
+    "quality: dvfs-demoted dram_bw=noisy (dvfs_drift)" \
+    "quality: stable metrics ok"
+
+run_case "virtualized x86 DVFS noise is demoted" 0 x86_64 virtualized-x86-dvfs.json \
+    "quality: dvfs-demoted l1d=noisy (dvfs_drift)" \
+    "quality: stable metrics ok"
+
+run_case "virtualized DVFS without a warning still fails" 3 aarch64 virtualized-dvfs-no-warning.json \
+    "quality: stable failures dram_bw=noisy (dvfs_drift)"
+
+run_case "virtualized high run spread still fails" 3 aarch64 virtualized-dvfs-high-spread.json \
+    "quality: stable failures dram_bw=noisy (high_run_spread)"
+
+run_case "virtualized not-detected still fails" 3 aarch64 virtualized-not-detected.json \
+    "quality: stable failures dram_bw=not_detected (flat_or_noisy)"
+
+run_case "nonvirtualized DVFS noise still fails" 3 aarch64 nonvirtualized-dvfs.json \
+    "quality: stable failures dram_bw=noisy (dvfs_drift)"
+
+run_case "DVFS demotion does not hide other stable failures" 3 aarch64 virtualized-mixed.json \
+    "quality: dvfs-demoted dram_bw=noisy (dvfs_drift)" \
+    "quality: stable failures ram=noisy (high_run_spread)"
 
 CASE_PROFILE=smoke run_case "smoke does not gate stable issues" 0 x86_64 stable-failure.json \
     "quality: stable issues (not gated) l1d=noisy (dvfs_drift)"
