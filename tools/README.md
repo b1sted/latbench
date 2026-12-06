@@ -111,6 +111,7 @@ The full profile gates only the stable metrics:
 | arm64 bare metal (`aarch64`) | `ram`, `dram_bw`, `dram_row`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `rob`, `rsb`, `btb` |
 | arm64 virtualized (`aarch64`) | `ram`, `dram_bw`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `dram_row`, `rob`, `rsb`, `btb` |
 | macOS virtualized (`arm64`) | `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `ram`, `dram_bw`, `dram_row`, `rob`, `rsb`, `btb` |
+| Android/Termux (`aarch64`, `--platform android`) | `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `ram`, `dram_bw`, `dram_row`, `rob`, `rsb`, `btb` |
 | RISC-V 64 | none by default | all metrics |
 
 `noisy`, `suspect`, and `not_detected` are counted for every metric, but only a
@@ -123,10 +124,12 @@ on bare metal still fail. Virtualized arm64 reports `dram_row` as advisory
 because the host memory controller can invert the row-locality delta; `ram`
 and `dram_bw` still gate. Virtualized macOS additionally reports cache, RAM,
 and DRAM values as advisory because the host memory subsystem is shared and
-outside the guest's control; `syscall` and `ctx` still gate. Missing
-`quality`/`measurement` metadata still fails the full profile; `smoke` and
-`live` print the summary (with stable problems labelled `not gated`) without
-gating it.
+outside the guest's control; `syscall` and `ctx` still gate. Android/Termux
+uses the same narrow policy explicitly through `--platform android`: phones
+throttle too aggressively for cache/RAM/DRAM values to be stable, while
+`syscall` and `ctx` remain meaningful. Missing `quality`/`measurement`
+metadata still fails the full profile; `smoke` and `live` print the summary
+(with stable problems labelled `not gated`) without gating it.
 
 The full profile defaults to five `auto` repeats (`AUTO_REPEATS=5`) so macOS
 and RISC-V DVFS drift is either reduced or explicitly reported as `noisy` with
@@ -290,3 +293,22 @@ failures, while unexpected errors still fail.
 
 Mechanical SPDX, include-guard, and forbidden-construct checks that do not need
 Clang tooling. It is invoked by `make style-check`.
+
+### clang-format version
+
+The reference formatter is **clang-format 18.1.3**. `make format-check` and the
+host harnesses use whatever `clang-format` is first in `PATH`, so a newer
+release can change the result without any source change.
+
+This matters for one specific construct: the `AUTO_DESC` initializer in
+`src/core/auto.c`. clang-format 18.x keeps it wrapped as a two-line initializer
+with a continuation indent; 23.x wants to split every field onto its own line.
+The block is pinned with `/* clang-format off */` ... `/* clang-format on */`
+and carries an intentionally blunt comment so nobody "fixes" it by running a
+newer formatter over the tree. With the pin in place, **both 18.1.3 and 23.1.5
+pass `make format-check`**; the reference version remains 18.1.3, and the pin
+exists so future releases cannot silently rewrite the macro.
+
+The same rule applies to CI: pin 18.1.3 there, and keep the `clang-format off`
+block intact. If a future formatter changes another construct, add a targeted
+pin with an explanation rather than reformatting the whole tree.

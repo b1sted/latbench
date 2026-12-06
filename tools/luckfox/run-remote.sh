@@ -120,7 +120,7 @@ scp_cmd() {
     fi
 }
 
-remote() { ssh_cmd -S "$SOCK" "$TARGET" "$@"; }
+remote() { ssh_cmd -n -S "$SOCK" "$TARGET" "$@"; }
 copy_to_remote() { scp_cmd -o ControlPath="$SOCK" "$1" "$TARGET:$2" >/dev/null; }
 
 cleanup() {

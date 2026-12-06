@@ -357,6 +357,12 @@ make stack-usage    # emit -fstack-usage reports for budget.sh
 make prof           # -O2 -g profiling binary in build/bin/latbench-prof
 ```
 
+The reference formatter is **clang-format 18.1.3**. Newer releases (23.x) wrap
+the `AUTO_DESC` initializer in `src/core/auto.c` differently from 18.x; that
+block is pinned with `clang-format off` and carries a comment explaining why.
+With the pin in place, both 18.1.3 and 23.1.5 pass `make format-check`. See
+[`tools/README.md`](tools/README.md#clang-format-version) for the details.
+
 Override the version at build time with `make VERSION=<version>`; release
 builds derive it from the Git tag.
 

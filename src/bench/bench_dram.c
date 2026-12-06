@@ -25,7 +25,13 @@
 #define DRAM_BW_MIN_BYTES 4096u
 #define DRAM_BW_REPEATS 3u
 #define DRAM_BW_MAX_THREADS 64u
-#define DRAM_BW_READY_TIMEOUT_NS UINT64_C(5000000000)
+/*
+ * 64 workers can oversubscribe a small host by 4x or more. The old 5 s
+ * deadline occasionally expired under load even though every worker was
+ * healthy. Keep the ceiling generous and let the main thread sleep instead of
+ * spinning, so it cannot starve the workers it is waiting for.
+ */
+#define DRAM_BW_READY_TIMEOUT_NS UINT64_C(30000000000)
 #define DRAM_BW_PATTERN_READ 0u
 #define DRAM_BW_PATTERN_WRITE 1u
 #define DRAM_BW_PATTERN_COPY 2u
@@ -332,6 +338,7 @@ static lb_status_t dram_bw_mt_measure(dram_bw_ctx_t *ctxs, pal_thread_t **thread
                 status = LB_STATUS_ERROR;
                 goto release;
             }
+            pal_sleep_ms(1u);
         }
     }
 

@@ -138,6 +138,7 @@ object, or a missing `drift_warnings` field, fails the full profile.
 | arm64 bare metal (`aarch64`) | `ram`, `dram_bw`, `dram_row`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `rob`, `rsb`, `btb` |
 | arm64 virtualized (`aarch64`) | `ram`, `dram_bw`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `dram_row`, `rob`, `rsb`, `btb` |
 | macOS virtualized (`arm64`) | `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `ram`, `dram_bw`, `dram_row`, `rob`, `rsb`, `btb` |
+| Android/Termux (`aarch64`, `--platform android`) | `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `ram`, `dram_bw`, `dram_row`, `rob`, `rsb`, `btb` |
 | RISC-V 64 | none by default | all metrics |
 
 A virtualized arm64 guest cannot reliably observe row-buffer locality: the
@@ -150,6 +151,16 @@ subsystem, memory bandwidth, and frequency scaling are outside the guest's
 control, so cache, RAM, and DRAM values are reported but not gated there. The
 OS-level `syscall` and `ctx` metrics remain stable. Bare-metal macOS keeps the
 normal `arm64` policy.
+
+Android/Termux is bare metal, but a phone is not a quiet server. Thermal
+throttling can drop the clock by more than 90% between repeats, and some mobile
+memory controllers hide row-buffer locality almost completely. The explicit
+`--platform android` policy therefore gates only `syscall` and `ctx`; cache,
+RAM, and DRAM values stay visible as advisory. This is opt-in: a bare-metal
+`aarch64` Linux server still uses the stricter `arm64` row above. Both the
+Pixel-class and Snapdragon-class phones in the device matrix completed all
+170 `auto` probes with zero failures while the full gate was red only because
+of `dvfs_drift` (and, on one SoC, `dram_row=small_delta`).
 
 A stable metric with any status other than `ok` or `unset` fails the full
 profile, with deliberate exceptions for virtualized hosts. When the DVFS
@@ -174,6 +185,15 @@ summary, but they do not gate. An advisory `noisy`, `suspect`, or
 `not_detected` flag is counted and printed, but never fails CI. This is the
 intended distinction between a real regression and an honest "the guest
 cannot control or expose this counter" result.
+
+Bare-metal desktops are a separate case. A `powersave` governor, a hybrid
+P/E-core CPU, or a background build can produce a real frequency drop during
+the canary window, so the full gate can fail with `dvfs_drift` on a host that
+is otherwise healthy. Run release validation with the `performance` governor
+and no competing work, and treat a lone `dvfs_drift` flag as an environment
+signal rather than a product regression. Do not blindly set `AUTO_COOL_MS` on
+such a host: sleeping between repeats can let the CPU drop further and make
+the canary drift worse. The default `AUTO_COOL_MS=0` is intentional.
 
 ### Why L1i, L3, and ROB may be `not_detected`
 

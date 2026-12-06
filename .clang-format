@@ -1,4 +1,11 @@
 ---
+# Reference formatter: clang-format 18.1.3.
+#
+# clang-format 23.x reformats the AUTO_DESC initializer in src/core/auto.c
+# differently from 18.x. That block is pinned with clang-format off and carries
+# a comment explaining why; both 18.1.3 and 23.1.5 accept the pinned form.
+# Do not remove the pin or "fix" it by reformatting with a newer version.
+# See tools/README.md.
 Language: Cpp
 BasedOnStyle: LLVM
 IndentWidth: 4

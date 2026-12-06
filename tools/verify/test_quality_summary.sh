@@ -106,6 +106,17 @@ write("arm64-bare-row.json", arm64_bare_row)
 x86_virtualized_row = copy.deepcopy(arm64_virtualized_row)
 write("x86-virtualized-row.json", x86_virtualized_row)
 
+android_mobile = copy.deepcopy(base)
+android_mobile["measurement"]["virtualized"] = False
+android_mobile["quality"]["dram_bw"] = {"status": "noisy", "reason": "dvfs_drift"}
+android_mobile["quality"]["dram_row"] = {"status": "noisy", "reason": "small_delta"}
+write("android-mobile.json", android_mobile)
+
+android_syscall_failure = copy.deepcopy(base)
+android_syscall_failure["measurement"]["virtualized"] = False
+android_syscall_failure["passport"]["os"]["syscall_ns"] = 0.0
+write("android-syscall-failure.json", android_syscall_failure)
+
 virtualized_not_detected = copy.deepcopy(virtualized_dvfs)
 virtualized_not_detected["quality"]["dram_bw"] = {
     "status": "not_detected",
@@ -236,6 +247,15 @@ CASE_PLATFORM=macos run_case "virtualized macOS RAM noise is advisory" 0 aarch64
 CASE_PLATFORM=macos run_case "bare-metal macOS still gates memory" 3 aarch64 macos-bare-spread.json \
     "quality: policy platform=macos arch=aarch64 profile=full virtualized=no stable=ram,dram_bw,dram_row,syscall,ctx" \
     "quality: stable failures dram_bw=noisy (high_run_spread)"
+
+CASE_PLATFORM=android run_case "android DVFS and row noise are advisory" 0 aarch64 android-mobile.json \
+    "quality: policy platform=android arch=aarch64 profile=full virtualized=no stable=syscall,ctx" \
+    "dram_bw=noisy (dvfs_drift)" \
+    "dram_row=noisy (small_delta)" \
+    "quality: stable metrics ok"
+
+CASE_PLATFORM=android run_case "android syscall failure still gates" 3 aarch64 android-syscall-failure.json \
+    "quality: stable failures syscall=not_detected (missing_value)"
 
 run_case "virtualized arm64 row noise is advisory" 0 aarch64 arm64-virtualized-row.json \
     "quality: policy platform=linux arch=aarch64 profile=full virtualized=yes stable=ram,dram_bw,syscall,ctx" \
