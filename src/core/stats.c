@@ -426,6 +426,50 @@ cleanup:
     return status;
 }
 
+lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_t sample_index,
+                                             stats_steps_t *steps)
+{
+    size_t *x = NULL;
+    double *latency = NULL;
+    size_t i = 0u;
+    lb_status_t status = LB_STATUS_NOMEM;
+
+    if (series == NULL || steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    (void)memset(steps, 0, sizeof(*steps));
+    if (series->count < 4u) {
+        return LB_STATUS_OK;
+    }
+    for (i = 0u; i < series->count; i++) {
+        if (sample_index >= series->points[i].count) {
+            return LB_STATUS_INVALID_ARG;
+        }
+    }
+    if (series->count > SIZE_MAX / sizeof(*x) || series->count > SIZE_MAX / sizeof(*latency)) {
+        return LB_STATUS_NOMEM;
+    }
+
+    x = malloc(series->count * sizeof(*x));
+    latency = malloc(series->count * sizeof(*latency));
+    if (x == NULL || latency == NULL) {
+        goto cleanup;
+    }
+
+    for (i = 0u; i < series->count; i++) {
+        x[i] = series->points[i].x;
+        latency[i] = series->points[i].samples[sample_index];
+    }
+
+    status = stats_detect_steps(x, latency, series->count, steps);
+
+cleanup:
+    free(latency);
+    free(x);
+    return status;
+}
+
 void stats_series_free(stats_series_t *series)
 {
     size_t i = 0u;

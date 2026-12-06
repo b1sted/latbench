@@ -854,8 +854,10 @@ static void test_run_metadata_and_hints(void)
     char host[LB_NAME_MAX] = {0};
     char stamp[LB_NAME_MAX] = {0};
     char run_id[LB_NAME_MAX] = {0};
+    uint64_t l1i = 0u;
     uint64_t l2 = 0u;
     uint64_t l3 = 0u;
+    bool virtualized = false;
 
     pal_hostname(host, sizeof(host));
     check_true(host[0] != '\0', "pal_hostname returns a non-empty host name");
@@ -872,8 +874,12 @@ static void test_run_metadata_and_hints(void)
 
     l2 = pal_l2_cache_bytes_hint(-1);
     l3 = pal_l3_cache_bytes_hint(0);
+    l1i = pal_l1i_cache_bytes_hint(0);
+    virtualized = pal_is_virtualized();
     check_true(l2 == 0u || l2 >= 1024u, "pal_l2_cache_bytes_hint is sane or unavailable");
     check_true(l3 == 0u || l3 >= 1024u, "pal_l3_cache_bytes_hint is sane or unavailable");
+    check_true(l1i == 0u || l1i >= 1024u, "pal_l1i_cache_bytes_hint is sane or unavailable");
+    check_true(virtualized == pal_is_virtualized(), "pal_is_virtualized is stable within a run");
 
     /* Zero capacity and NULL buffers must be harmless no-ops. */
     pal_hostname(NULL, 0u);

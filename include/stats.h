@@ -103,6 +103,15 @@ lb_status_t stats_series_summary(const stats_series_t *series, size_t index,
  */
 lb_status_t stats_series_detect_steps(const stats_series_t *series, stats_steps_t *steps);
 
+/*
+ * Detect latency steps using one raw repeat (sample_index) from every point.
+ * This lets a caller check that a step reported by the percentile curve is
+ * reproducible across the individual repeats, rather than an artefact of one
+ * noisy sample. Every point must contain more than sample_index samples.
+ */
+lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_t sample_index,
+                                             stats_steps_t *steps);
+
 /* Release a series and all raw sample storage. Safe to call with NULL. */
 void stats_series_free(stats_series_t *series);
 

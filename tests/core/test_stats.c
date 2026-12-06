@@ -695,6 +695,45 @@ static void test_series_summary(void)
     stats_series_free(series);
 }
 
+static void test_series_sample_detection(void)
+{
+    const double quiet[2] = {4.0, 4.1};
+    const double busy[2] = {40.0, 41.0};
+    size_t x[8] = {0u};
+    stats_series_t *series = stats_series_create("sample-sweep", 2u);
+    stats_steps_t steps = {0};
+    size_t i = 0u;
+
+    check_true(series != NULL, "sample detection series is created");
+    if (series == NULL) {
+        return;
+    }
+
+    for (i = 0u; i < 8u; i++) {
+        x[i] = (i + 1u) * 4096u;
+        check_true(stats_series_push(series, x[i], (i < 4u) ? quiet : busy, 2u) == LB_STATUS_OK,
+                   "sample detection series accepts a point");
+    }
+
+    check_true(stats_series_detect_steps_sample(series, 0u, &steps) == LB_STATUS_OK,
+               "stats_series_detect_steps_sample succeeds");
+    check_true(steps.count == 1u, "sample detection finds the transition");
+    if (steps.count == 1u) {
+        check_true(steps.items[0].x_lower == 16384u && steps.items[0].x_upper == 20480u,
+                   "sample detection keeps the same boundary as the percentile series");
+    }
+    check_true(stats_series_detect_steps_sample(series, 1u, &steps) == LB_STATUS_OK,
+               "sample detection reads the second repeat");
+    check_true(stats_series_detect_steps_sample(series, 2u, &steps) == LB_STATUS_INVALID_ARG,
+               "sample detection rejects an out-of-range repeat");
+    check_true(stats_series_detect_steps_sample(NULL, 0u, &steps) == LB_STATUS_INVALID_ARG,
+               "sample detection rejects a NULL series");
+    check_true(stats_series_detect_steps_sample(series, 0u, NULL) == LB_STATUS_INVALID_ARG,
+               "sample detection rejects a NULL output");
+
+    stats_series_free(series);
+}
+
 static void test_canary(void)
 {
     check_true(approx(stats_canary_drift_pct(1000u, 900u), -10.0),
@@ -732,6 +771,7 @@ int main(void)
     test_detect_validation();
     test_series();
     test_series_summary();
+    test_series_sample_detection();
     test_canary();
 
     printf("test_stats: %d checks, %d failures\n", g_checks, g_failures);

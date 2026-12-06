@@ -44,13 +44,13 @@
 #define DRAM_ROW_MIN_ROWS 2u
 #define DRAM_ROW_ACCESSES UINT64_C(1048576)
 #define DRAM_ROW_WARMUP UINT64_C(65536)
-#define DRAM_ROW_REPEATS 3u
+#define DRAM_ROW_REPEATS 5u
 
 /* Compact auto mode: fewer accesses and repeats; arenas stay above L3. */
 #define DRAM_FAST_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define DRAM_BW_FAST_REPEATS 2u
 #define DRAM_ROW_FAST_ACCESSES UINT64_C(262144)
-#define DRAM_ROW_FAST_REPEATS 2u
+#define DRAM_ROW_FAST_REPEATS 5u
 #define DRAM_ROW_MAX_ACCESSES UINT64_C(1048576)
 #define DRAM_LAT_MAX_ACCESSES UINT64_C(1048576)
 
@@ -673,13 +673,92 @@ void dram_row_delta_quality(double delta_ns, double delta_pct, lb_metric_quality
     }
 }
 
-lb_status_t dram_row_run(const lb_cfg_t *cfg)
+typedef enum dram_row_pattern_t {
+    LB_DRAM_ROW_PATTERN_SAME = 0,
+    LB_DRAM_ROW_PATTERN_CROSS = 1
+} dram_row_pattern_t;
+
+/*
+ * Measure one row pattern in a private arena. Keeping same-row and cross-row
+ * on separate mappings removes any chance that the link layout, page colouring,
+ * or dirty cache lines left by the first pass bias the second one.
+ */
+static lb_status_t dram_row_measure_pattern(const lb_cfg_t *cfg, size_t row_count,
+                                            size_t node_count, uint64_t accesses, size_t repeats,
+                                            dram_row_pattern_t pattern, uint64_t seed,
+                                            double *samples)
 {
+    const size_t arena_bytes = row_count * DRAM_ROW_BYTES;
     pal_mem_t *arena = NULL;
     dram_node_t *nodes = NULL;
     size_t *order = NULL;
     size_t *row_order = NULL;
     size_t inner[DRAM_ROW_NODES_PER_ROW] = {0u};
+    size_t repeat = 0u;
+    lb_status_t status = LB_STATUS_NOMEM;
+
+    if (samples == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
+    if (arena == NULL) {
+        tty_err("cannot allocate a %zu-byte dram row arena", arena_bytes);
+        return LB_STATUS_NOMEM;
+    }
+    nodes = pal_mem_data(arena);
+    if (nodes == NULL) {
+        goto cleanup;
+    }
+    order = malloc(node_count * sizeof(*order));
+    if (order == NULL) {
+        goto cleanup;
+    }
+
+    if (pattern == LB_DRAM_ROW_PATTERN_SAME) {
+        row_order = malloc(row_count * sizeof(*row_order));
+        if (row_order == NULL) {
+            goto cleanup;
+        }
+        status = util_sattolo_indices(row_order, row_count, seed);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+        status = util_sattolo_indices(inner, DRAM_ROW_NODES_PER_ROW,
+                                      seed ^ UINT64_C(0x517cc1b727220a95));
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+        dram_row_order_same(order, row_order, inner, row_count);
+        dram_row_link_sequence(nodes, order, node_count);
+
+        (void)lb_bench_chase_hops(&nodes[order[0]].head, DRAM_ROW_WARMUP / 4u);
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            samples[repeat] = lb_bench_chase_sample(&nodes[order[0]].head, accesses);
+        }
+    } else {
+        status = lb_bench_link_strided(nodes, node_count, sizeof(*nodes), order, seed);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+
+        (void)lb_bench_chase_hops(&nodes[0].head, DRAM_ROW_WARMUP / 4u);
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            samples[repeat] = lb_bench_chase_sample(&nodes[0].head, accesses);
+        }
+    }
+    lb_bench_cool(cfg);
+    status = LB_STATUS_OK;
+
+cleanup:
+    free(row_order);
+    free(order);
+    pal_mem_free(arena);
+    return status;
+}
+
+lb_status_t dram_row_run(const lb_cfg_t *cfg)
+{
     size_t page_size = 0u;
     size_t arena_bytes = 0u;
     size_t row_count = 0u;
@@ -691,17 +770,21 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     double delta_ns = 0.0;
     double delta_pct = 0.0;
     uint64_t accesses = 0u;
+    uint64_t order_seed = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
     double drift = 0.0;
-    size_t repeat = 0u;
+    bool cross_first = false;
     lb_status_t status = LB_STATUS_NOMEM;
 
     if (cfg == NULL) {
         return LB_STATUS_INVALID_ARG;
     }
     accesses = cfg->fast ? DRAM_ROW_FAST_ACCESSES : DRAM_ROW_ACCESSES;
-    repeats = cfg->fast ? DRAM_ROW_FAST_REPEATS : DRAM_ROW_REPEATS;
+    repeats = DRAM_ROW_REPEATS;
+    if (cfg->fast) {
+        repeats = DRAM_ROW_FAST_REPEATS;
+    }
     if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
@@ -736,31 +819,16 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
         }
     }
 
-    arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
-    if (arena == NULL) {
-        tty_err("cannot allocate a %zu-byte dram row arena", arena_bytes);
-        goto cleanup;
-    }
-    nodes = pal_mem_data(arena);
-    if (nodes == NULL) {
-        goto cleanup;
-    }
-
-    order = malloc(node_count * sizeof(*order));
-    row_order = malloc(row_count * sizeof(*row_order));
-    if (order == NULL || row_order == NULL) {
-        goto cleanup;
-    }
-
     {
         char human[LB_NAME_MAX] = {0};
 
         (void)tty_format_bytes((uint64_t)arena_bytes, human, sizeof(human));
         tty_section(cfg, "DRAM row locality");
-        tty_kv(cfg, "Arena", "%s", human);
+        tty_kv(cfg, "Arena", "%s (one private arena per pattern)", human);
         tty_kv(cfg, "Rows / nodes", "%zu / %zu", row_count, node_count);
         tty_kv(cfg, "Row / node stride", "%u / %u bytes", DRAM_ROW_BYTES, DRAM_ROW_NODE_BYTES);
         tty_kv(cfg, "Accesses / repeats", "%" PRIu64 " / %zu", accesses, repeats);
+        tty_kv(cfg, "THP", cfg->no_thp ? "off" : "on");
     }
     tty_blank(cfg);
     tty_header(cfg, "  %-10s %14s", "Pattern", "ns/access");
@@ -768,36 +836,42 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
-    /* same-row: sixteen random nodes inside a row, then a random row jump. */
-    status = util_sattolo_indices(row_order, row_count, UINT64_C(0x6a09e667f3bcc909));
-    if (status != LB_STATUS_OK) {
-        goto cleanup;
-    }
-    status = util_sattolo_indices(inner, DRAM_ROW_NODES_PER_ROW, UINT64_C(0xbb67ae8584caa73b));
-    if (status != LB_STATUS_OK) {
-        goto cleanup;
-    }
-    dram_row_order_same(order, row_order, inner, row_count);
-    dram_row_link_sequence(nodes, order, node_count);
+    /*
+     * Randomise which pattern runs first. A fixed same-then-cross order lets
+     * the first pass warm the page tables and prefetchers for the second one,
+     * which is a plausible source of the negative deltas seen on ARM64.
+     */
+    order_seed = pal_now_ns() ^ UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)(uintptr_t)cfg;
+    cross_first = (order_seed & 1u) != 0u;
+    tty_kv(cfg, "Order", "%s first", cross_first ? "cross-row" : "same-row");
 
-    (void)lb_bench_chase_hops(&nodes[order[0]].head, DRAM_ROW_WARMUP / 4u);
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        same_samples[repeat] = lb_bench_chase_sample(&nodes[order[0]].head, accesses);
+    if (cross_first) {
+        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
+                                          LB_DRAM_ROW_PATTERN_CROSS,
+                                          order_seed ^ UINT64_C(0x3c6ef372fe94f82b), cross_samples);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
+                                          LB_DRAM_ROW_PATTERN_SAME,
+                                          order_seed ^ UINT64_C(0x6a09e667f3bcc909), same_samples);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+    } else {
+        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
+                                          LB_DRAM_ROW_PATTERN_SAME,
+                                          order_seed ^ UINT64_C(0x6a09e667f3bcc909), same_samples);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
+                                          LB_DRAM_ROW_PATTERN_CROSS,
+                                          order_seed ^ UINT64_C(0x3c6ef372fe94f82b), cross_samples);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
     }
-    lb_bench_cool(cfg);
-
-    /* cross-row: one global Sattolo cycle over the same nodes. */
-    status = lb_bench_link_strided(nodes, node_count, sizeof(*nodes), order,
-                                   UINT64_C(0x3c6ef372fe94f82b));
-    if (status != LB_STATUS_OK) {
-        goto cleanup;
-    }
-
-    (void)lb_bench_chase_hops(&nodes[0].head, DRAM_ROW_WARMUP / 4u);
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        cross_samples[repeat] = lb_bench_chase_sample(&nodes[0].head, accesses);
-    }
-    lb_bench_cool(cfg);
 
     same_ns = stats_percentile(same_samples, repeats, STATS_NOISE_PERCENTILE);
     cross_ns = stats_percentile(cross_samples, repeats, STATS_NOISE_PERCENTILE);
@@ -838,9 +912,6 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     status = LB_STATUS_OK;
 
 cleanup:
-    free(row_order);
-    free(order);
-    pal_mem_free(arena);
     return status;
 }
 

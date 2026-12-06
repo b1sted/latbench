@@ -144,10 +144,18 @@ bool pal_mem_is_thp(const pal_mem_t *mem);
 void pal_mem_free(pal_mem_t *mem);
 
 /*
- * Advisory L2/L3 cache sizes in bytes for the logical CPU cpu_id (pass -1 for
- * CPU 0 / process default). Used strictly as sanity hints for validity flags,
- * never as measured benchmark results. Returns 0 when unavailable.
+ * True when the process is running inside a virtual machine or a hypervisor
+ * guest. The physical cache hints may describe the host instead of the slice
+ * exposed to the guest, so callers must treat hint mismatches as advisory.
  */
+bool pal_is_virtualized(void);
+
+/*
+ * Advisory L1i/L2/L3 cache sizes in bytes for the logical CPU cpu_id (pass -1
+ * for CPU 0 / process default). Used strictly as sanity hints for validity
+ * flags, never as measured benchmark results. Returns 0 when unavailable.
+ */
+uint64_t pal_l1i_cache_bytes_hint(int32_t cpu_id);
 uint64_t pal_l2_cache_bytes_hint(int32_t cpu_id);
 uint64_t pal_l3_cache_bytes_hint(int32_t cpu_id);
 

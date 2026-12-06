@@ -119,11 +119,13 @@ typedef struct lb_measurement_t {
     uint32_t repeats;
     uint32_t dram_scale;
     bool no_thp;
+    bool virtualized;
     int32_t cpu_id;
     const char *qos;
     uint32_t probes_total;
     uint32_t probes_failed;
     uint32_t probes_skipped;
+    uint64_t l1i_hint_bytes;
     uint64_t l2_hint_bytes;
     uint64_t l3_hint_bytes;
     uint64_t mem_size_arena_bytes;

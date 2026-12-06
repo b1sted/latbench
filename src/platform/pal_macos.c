@@ -76,6 +76,17 @@ uint64_t pal_total_ram_bytes(void)
     return value;
 }
 
+bool pal_is_virtualized(void)
+{
+    int32_t present = 0;
+    size_t len = sizeof(present);
+
+    if (sysctlbyname("kern.hv_vmm_present", &present, &len, NULL, 0) != 0) {
+        return false;
+    }
+    return present != 0;
+}
+
 uint32_t pal_cpu_count(void)
 {
     int32_t count = 0;
@@ -608,6 +619,12 @@ static uint64_t pal_macos_sysctl_u64(const char *name)
         }
     }
     return 0u;
+}
+
+uint64_t pal_l1i_cache_bytes_hint(int32_t cpu_id)
+{
+    (void)cpu_id;
+    return pal_macos_sysctl_u64("hw.l1icachesize");
 }
 
 uint64_t pal_l2_cache_bytes_hint(int32_t cpu_id)

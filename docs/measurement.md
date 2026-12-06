@@ -40,8 +40,10 @@ The JSON form is:
   "batch_ms": 20,
   "cool_ms": 0,
   "no_thp": true,
+  "virtualized": false,
   "cpu_id": -1,
   "qos": "default",
+  "l1i_hint_bytes": 0,
   "l2_hint_bytes": 0,
   "l3_hint_bytes": 0,
   "probes_total": 0,
@@ -61,10 +63,18 @@ The JSON form is:
 Field notes:
 
 * `max_mem_mb == 0` means the automatic 25%-of-RAM policy was used.
-* `l2_hint_bytes` / `l3_hint_bytes` are **advisory** cache sizes read from
-  Linux `sysfs` (`/sys/devices/system/cpu/cpuN/cache/index*/size`) or macOS
-  `sysctl` (`hw.perflevel0.l2cachesize`, `hw.l2cachesize`, `hw.l3cachesize`).
-  They are sanity hints only; `0` means the hint was unavailable.
+* `virtualized` is `true` when the process runs in a VM or hypervisor guest
+  (Linux `/proc/cpuinfo` hypervisor flag / DMI, macOS `kern.hv_vmm_present`).
+  The cache hints may then describe the host rather than the guest slice, so a
+  `>2x` L2/L3 hint mismatch is reported as `ok` with a
+  `virtualized_l2_hint_*` / `virtualized_l3_hint_*` reason instead of
+  `suspect`.
+* `l1i_hint_bytes` / `l2_hint_bytes` / `l3_hint_bytes` are **advisory** cache
+  sizes read from Linux `sysfs`
+  (`/sys/devices/system/cpu/cpuN/cache/index*/size`) or macOS `sysctl`
+  (`hw.l1icachesize`, `hw.perflevel0.l2cachesize`, `hw.l2cachesize`,
+  `hw.l3cachesize`). They are sanity hints only; `0` means the hint was
+  unavailable.
 * `*_arena_bytes` record the arena actually allocated for each probe, so a
   result can be reproduced or diagnosed without guessing.
 * `drift_min_pct` / `drift_max_pct` / `drift_warnings` come from the DVFS
@@ -99,11 +109,11 @@ auto,quality,l3,suspect,differs_gt_2x_L3_hint_32.0 MiB
 | `ok` | The metric was measured and passed the validity checks. |
 | `below_l3` | The working set did not exceed the advisory L3 size, so an L3 or DRAM-level value cannot be separated from cache. |
 | `arena_too_small` | The arena was clipped by its cap or by the step location: `step_at_arena_boundary`, `no_upper_plateau`, an arena below the L2 hint, or an arena below the 8 MiB no-hint floor. |
-| `noisy` | The value was measured but is unstable: `dvfs_drift`, `unstable_upper_plateau`, `high_run_spread`, or `intermittent_detection`. |
-| `suspect` | The value disagrees with an advisory cache hint by more than `2x` (`differs_gt_2x_L2_hint_*` or `differs_gt_2x_L3_hint_*`). Treat it as advisory, not automatically wrong: sysfs/sysctl hints can describe a different core, a shared/aggregate cache, or a firmware-reported size. |
-| `no_signal` | The probe found no usable transition inside its search range (for example RSB/BTB beyond the deepest tested point). |
-| `not_detected` | The sweep completed but no step was found for this metric. |
-| `unsupported` | The host or platform does not provide the probe. |
+| `noisy` | The value was measured but is unstable: `dvfs_drift`, `unstable_upper_plateau`, `unstable_across_repeats`, `read_write_step_mismatch`, `high_run_spread`, or `intermittent_detection`. |
+| `suspect` | The value disagrees with an advisory cache hint by more than `2x` (`differs_gt_2x_L2_hint_*` or `differs_gt_2x_L3_hint_*`). On a virtualized host this check becomes `ok` with a `virtualized_l2_hint_*` / `virtualized_l3_hint_*` reason, because the hint may describe the host. Treat a suspect value as advisory, not automatically wrong: sysfs/sysctl hints can describe a different core, a shared/aggregate cache, or a firmware-reported size. |
+| `no_signal` | The probe found no usable transition inside its search range (for example RSB/BTB beyond the deepest tested point, or a non-positive DRAM row delta). |
+| `not_detected` | The sweep completed but no step was found for this metric. For L1i this is paired with `uop_cache_only`, `l1i_hint_mismatch`, or `flat_or_noisy`; an undetected L1i is never published as `l1i_bytes = 0` measured data. |
+| `unsupported` | The host or platform does not provide the probe, or the ROB cliff could not be distinguished from virtualized noise (`virtualized_noise`) or was absent (`no_rob_cliff`). |
 
 ### Interaction with `--repeat`
 

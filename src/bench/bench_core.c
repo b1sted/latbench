@@ -79,10 +79,12 @@
 #define CORE_ROB_MIN_NODES 256u
 #define CORE_ROB_PAIRS UINT64_C(393216)
 #define CORE_ROB_FAST_PAIRS UINT64_C(262144)
-#define CORE_ROB_REPEATS 3u
+#define CORE_ROB_REPEATS 5u
 #define CORE_ROB_CHUNK_OPS 32u
-#define CORE_ROB_POINTS 16u
+#define CORE_ROB_POINTS 19u
 #define CORE_ROB_OVERHEAD_OPS 12u
+#define CORE_ROB_TARGET_FILLER_OPS UINT64_C(64000000)
+#define CORE_ROB_MIN_POINT_PAIRS UINT64_C(8192)
 
 typedef uint64_t (*core_ilp_fn_t)(uint64_t iterations);
 
@@ -109,7 +111,7 @@ static const char *const CORE_STLF_NAMES[CORE_STLF_CASES] = {
 };
 
 static const size_t CORE_ROB_CHUNKS[CORE_ROB_POINTS] = {
-    0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 18u, 20u, 24u,
+    0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 18u, 20u, 24u, 32u, 48u, 64u,
 };
 
 /*
@@ -1436,6 +1438,8 @@ static PAL_NOINLINE uint64_t core_rob_walk(const lb_chase_node_t *start_a,
 bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count, size_t *rob_out)
 {
     double base_ns = 0.0;
+    double early[3] = {0.0, 0.0, 0.0};
+    size_t early_count = 0u;
     size_t start_idx = 0u;
     size_t i = 0u;
 
@@ -1449,14 +1453,46 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
     /*
      * When the first point has zero filler chunks, skip its loop-entry delta
      * (0 -> 32) so activating the inner filler loop cannot look like a ROB cliff.
+     * The baseline is the median of the first three shallow points instead of
+     * their minimum: a single low sample in a noisy VM cannot lower the plateau
+     * and make a later 1.35x-1.40x slope look like a 1.6x cliff.
      */
     start_idx = (ops[0] < 32u) ? 1u : 0u;
-    base_ns = ns_per_pair[start_idx];
-    for (i = start_idx + 1u; i < count && ops[i] <= 96u; i++) {
-        if (ns_per_pair[i] > 0.0 && (base_ns <= 0.0 || ns_per_pair[i] < base_ns)) {
-            base_ns = ns_per_pair[i];
+    for (i = start_idx; i < count && ops[i] <= 96u && early_count < 3u; i++) {
+        if (ns_per_pair[i] > 0.0) {
+            early[early_count] = ns_per_pair[i];
+            early_count++;
         }
     }
+    if (early_count == 0u) {
+        return false;
+    }
+    if (early_count == 2u && early[1] < early[0]) {
+        const double swap = early[0];
+
+        early[0] = early[1];
+        early[1] = swap;
+    } else if (early_count == 3u) {
+        if (early[1] < early[0]) {
+            const double swap = early[0];
+
+            early[0] = early[1];
+            early[1] = swap;
+        }
+        if (early[2] < early[1]) {
+            const double swap = early[1];
+
+            early[1] = early[2];
+            early[2] = swap;
+        }
+        if (early[1] < early[0]) {
+            const double swap = early[0];
+
+            early[0] = early[1];
+            early[1] = swap;
+        }
+    }
+    base_ns = early[early_count / 2u];
     /*
      * Two independent cache-resident hits (< 20 ns/pair) cannot expose a ROB
      * stall on DRAM misses; reject cache-level cliffs early.
@@ -1596,16 +1632,38 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
         const size_t chunks = CORE_ROB_CHUNKS[point];
         const size_t fillers = chunks * (size_t)CORE_ROB_CHUNK_OPS;
         double samples[CORE_ROB_REPEATS] = {0.0};
+        uint64_t point_pairs = pairs;
         size_t repeat = 0u;
+
+        /*
+         * Keep the dense 0..24-chunk window at full precision. Only the new
+         * 32/48/64-chunk tail is time-scaled, where the filler work would
+         * otherwise dominate the run time.
+         */
+        if (chunks > 24u) {
+            const uint64_t filler_ops = (uint64_t)chunks * (uint64_t)CORE_ROB_CHUNK_OPS * 2u;
+
+            point_pairs = CORE_ROB_TARGET_FILLER_OPS / filler_ops;
+            if (point_pairs > pairs) {
+                point_pairs = pairs;
+            }
+            if (point_pairs < CORE_ROB_MIN_POINT_PAIRS) {
+                point_pairs = CORE_ROB_MIN_POINT_PAIRS;
+            }
+        }
+        if (point_pairs > (uint64_t)half) {
+            point_pairs = (uint64_t)half;
+        }
 
         ops_grid[point] = fillers + (size_t)CORE_ROB_OVERHEAD_OPS;
         for (repeat = 0u; repeat < repeats; repeat++) {
             const uint64_t begin = pal_now_ns();
-            const uint64_t sink = core_rob_walk(&nodes[0].head, &nodes[half].head, chunks, pairs);
+            const uint64_t sink =
+                core_rob_walk(&nodes[0].head, &nodes[half].head, chunks, point_pairs);
             const uint64_t end = pal_now_ns();
 
             g_core_sink = sink;
-            samples[repeat] = lb_bench_ns_per_op(begin, end, pairs);
+            samples[repeat] = lb_bench_ns_per_op(begin, end, point_pairs);
         }
         lb_bench_cool(cfg);
         lat[point] = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
@@ -1654,8 +1712,13 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
                 lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_BELOW_L3,
                                         "pair_lat_below_20ns");
             } else if (!detected) {
-                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_NOT_DETECTED,
-                                        "not_detected");
+                if (pal_is_virtualized()) {
+                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
+                                            "virtualized_noise");
+                } else {
+                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
+                                            "no_rob_cliff");
+                }
             } else if (drift < -10.0) {
                 lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_NOISY, "dvfs_drift");
             } else {

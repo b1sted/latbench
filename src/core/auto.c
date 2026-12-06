@@ -361,12 +361,17 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
 
     tty_header(cfg, "  CPU/OS");
     tty_kv(cfg, "Run", "%s", runline);
+    if (p->measurement.l1i_hint_bytes > 0u) {
+        (void)tty_format_bytes(p->measurement.l1i_hint_bytes, hint, sizeof(hint));
+        tty_kv(cfg, "L1i hint", "%s (sysfs/sysctl, advisory only)", hint);
+    }
     if (p->measurement.l3_hint_bytes > 0u) {
         (void)tty_format_bytes(p->measurement.l3_hint_bytes, hint, sizeof(hint));
         tty_kv(cfg, "L3 hint", "%s (sysfs/sysctl, advisory only)", hint);
     } else {
         tty_kv(cfg, "L3 hint", "unavailable");
     }
+    tty_kv(cfg, "Virtualized", "%s", p->measurement.virtualized ? "yes (hints advisory)" : "no");
     tty_kv(cfg, "Arch", "%s", auto_text(p->arch, "unknown"));
     if (p->page_size > 0u) {
         (void)tty_format_bytes((uint64_t)p->page_size, page, sizeof(page));
@@ -646,8 +651,10 @@ static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_csv_row(cfg, "auto,measurement,batch_ms,%" PRIu32 ",ms", p->measurement.batch_ms);
     tty_csv_row(cfg, "auto,measurement,cool_ms,%" PRIu32 ",ms", p->measurement.cool_ms);
     tty_csv_row(cfg, "auto,measurement,no_thp,%d,bool", p->measurement.no_thp ? 1 : 0);
+    tty_csv_row(cfg, "auto,measurement,virtualized,%d,bool", p->measurement.virtualized ? 1 : 0);
     tty_csv_row(cfg, "auto,measurement,cpu_id,%" PRId32 ",index", p->measurement.cpu_id);
     tty_csv_row(cfg, "auto,measurement,qos,%s,text", auto_text(p->measurement.qos, "default"));
+    tty_csv_row(cfg, "auto,measurement,l1i_hint,%" PRIu64 ",bytes", p->measurement.l1i_hint_bytes);
     tty_csv_row(cfg, "auto,measurement,l2_hint,%" PRIu64 ",bytes", p->measurement.l2_hint_bytes);
     tty_csv_row(cfg, "auto,measurement,l3_hint,%" PRIu64 ",bytes", p->measurement.l3_hint_bytes);
     tty_csv_row(cfg, "auto,measurement,probes_total,%" PRIu32 ",count",
@@ -763,27 +770,29 @@ static void auto_publish_json(const lb_cfg_t *cfg, const lb_passport_t *p)
     tty_json_printf(cfg,
                     ",\"fast\":%s,\"max_mem_mb\":%" PRIu32 ",\"dram_scale\":%" PRIu32
                     ",\"repeats\":%" PRIu32 ",\"batch_ms\":%" PRIu32 ",\"cool_ms\":%" PRIu32
-                    ",\"no_thp\":%s,\"cpu_id\":%" PRId32 ",\"qos\":",
+                    ",\"no_thp\":%s,\"virtualized\":%s,\"cpu_id\":%" PRId32 ",\"qos\":",
                     p->measurement.fast ? "true" : "false", p->measurement.max_mem_mb,
                     (p->measurement.dram_scale > 0u) ? p->measurement.dram_scale : 4u,
                     (p->measurement.repeats > 0u) ? p->measurement.repeats : 1u,
                     p->measurement.batch_ms, p->measurement.cool_ms,
-                    p->measurement.no_thp ? "true" : "false", p->measurement.cpu_id);
+                    p->measurement.no_thp ? "true" : "false",
+                    p->measurement.virtualized ? "true" : "false", p->measurement.cpu_id);
     tty_json_string(cfg, auto_text(p->measurement.qos, "default"));
-    tty_json_printf(cfg,
-                    ",\"l2_hint_bytes\":%" PRIu64 ",\"l3_hint_bytes\":%" PRIu64
-                    ",\"probes_total\":%" PRIu32 ",\"probes_failed\":%" PRIu32
-                    ",\"probes_skipped\":%" PRIu32 ",\"drift_min_pct\":%.3f,\"drift_max_pct\":%.3f"
-                    ",\"drift_warnings\":%" PRIu32 ",\"mem_size_arena_bytes\":%" PRIu64
-                    ",\"dram_lat_arena_bytes\":%" PRIu64 ",\"dram_bw_arena_bytes\":%" PRIu64
-                    ",\"dram_row_arena_bytes\":%" PRIu64 ",\"core_rob_arena_bytes\":%" PRIu64 "}",
-                    p->measurement.l2_hint_bytes, p->measurement.l3_hint_bytes,
-                    p->measurement.probes_total, p->measurement.probes_failed,
-                    p->measurement.probes_skipped, tty_json_finite(p->measurement.drift_min_pct),
-                    tty_json_finite(p->measurement.drift_max_pct), p->measurement.drift_warnings,
-                    p->measurement.mem_size_arena_bytes, p->measurement.dram_lat_arena_bytes,
-                    p->measurement.dram_bw_arena_bytes, p->measurement.dram_row_arena_bytes,
-                    p->measurement.core_rob_arena_bytes);
+    tty_json_printf(
+        cfg,
+        ",\"l1i_hint_bytes\":%" PRIu64 ",\"l2_hint_bytes\":%" PRIu64 ",\"l3_hint_bytes\":%" PRIu64
+        ",\"probes_total\":%" PRIu32 ",\"probes_failed\":%" PRIu32 ",\"probes_skipped\":%" PRIu32
+        ",\"drift_min_pct\":%.3f,\"drift_max_pct\":%.3f"
+        ",\"drift_warnings\":%" PRIu32 ",\"mem_size_arena_bytes\":%" PRIu64
+        ",\"dram_lat_arena_bytes\":%" PRIu64 ",\"dram_bw_arena_bytes\":%" PRIu64
+        ",\"dram_row_arena_bytes\":%" PRIu64 ",\"core_rob_arena_bytes\":%" PRIu64 "}",
+        p->measurement.l1i_hint_bytes, p->measurement.l2_hint_bytes, p->measurement.l3_hint_bytes,
+        p->measurement.probes_total, p->measurement.probes_failed, p->measurement.probes_skipped,
+        tty_json_finite(p->measurement.drift_min_pct),
+        tty_json_finite(p->measurement.drift_max_pct), p->measurement.drift_warnings,
+        p->measurement.mem_size_arena_bytes, p->measurement.dram_lat_arena_bytes,
+        p->measurement.dram_bw_arena_bytes, p->measurement.dram_row_arena_bytes,
+        p->measurement.core_rob_arena_bytes);
 
     tty_json_printf(cfg, ",\"quality\":{");
     auto_publish_quality_json(cfg, "l1d", &p->quality.l1d, true);
@@ -1185,8 +1194,10 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
         passport->measurement.batch_ms = run.batch_ms;
         passport->measurement.cool_ms = run.cool_ms;
         passport->measurement.no_thp = run.no_thp;
+        passport->measurement.virtualized = pal_is_virtualized();
         passport->measurement.cpu_id = run.cpu_id;
         passport->measurement.qos = cfg->qos_set ? (cfg->qos_perf ? "perf" : "bg") : "default";
+        passport->measurement.l1i_hint_bytes = pal_l1i_cache_bytes_hint(run.cpu_id);
         passport->measurement.l2_hint_bytes = pal_l2_cache_bytes_hint(run.cpu_id);
         passport->measurement.l3_hint_bytes = pal_l3_cache_bytes_hint(run.cpu_id);
         passport->measurement.probes_total = (uint32_t)LB_ARRAY_SIZE(AUTO_PROBES);
