@@ -32,8 +32,14 @@
 
 /* mem size: hardware-aligned sweep from one page to the safe RAM ceiling. */
 #define MEM_SIZE_MIN_BYTES (2u * (size_t)MEM_NODE_BYTES)
-#define MEM_SIZE_MAX_POINTS 64u
+#define MEM_SIZE_MAX_POINTS 96u
 #define MEM_SIZE_SAMPLES 5u
+#define MEM_SIZE_L3_FLOOR_BYTES (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024))
+#define MEM_SIZE_HINT_MATCH_RATIO 2.0
+
+static const unsigned int MEM_SIZE_HINT_SCALES[5][2] = {
+    {1u, 2u}, {3u, 4u}, {1u, 1u}, {3u, 2u}, {2u, 1u},
+};
 
 /*
  * Hardware-aligned working-set grid in KiB. The small steps resolve the L1d,
@@ -134,6 +140,8 @@ static const size_t MEM_SIZE_GRID_KIB[] = {
 #define MEM_L1I_UOP_MAX_RATIO 2.0
 #define MEM_L1I_MAX_BYTES ((size_t)64u * 1024u)
 #define MEM_L1I_MAX_LEVELS 3u
+#define MEM_L1I_HINT_MIN_RATIO 0.50
+#define MEM_L1I_HINT_MAX_RATIO 1.50
 
 /* Low-noise fallback thresholds used when stats_detect_steps() sees nothing. */
 #define MEM_L1I_LOW_NOISE_WINDOW 3u
@@ -218,25 +226,35 @@ static void mem_publish_cache_steps(const stats_steps_t *steps)
 
 /*
  * Publish the validity flag for one mem-size level. The L3 flag additionally
- * checks the sysfs hint and the 8 MiB no-hint floor; L1d/L2 only care about a
+ * checks the sysfs hint and the 8 MiB absolute floor; L1d/L2 only care about a
  * detected step, plateau quality, a boundary clipped by the arena, DVFS drift,
- * and a >2x mismatch against the advisory hint (flagged as suspect).
+ * and a >2x mismatch against the advisory hint. On a virtualized host the
+ * physical hint can describe the host rather than the guest slice, so a hint
+ * mismatch is advisory (OK + reason) instead of suspect.
  */
 static void mem_publish_step_quality(lb_metric_quality_t *q, uint64_t metric_bytes,
                                      const stats_steps_t *steps, size_t index, size_t arena_bytes,
-                                     double drift, uint64_t l2_hint, uint64_t l3_hint, bool is_l3)
+                                     double drift, uint64_t l2_hint, uint64_t l3_hint, bool is_l3,
+                                     bool virtualized, bool l3_below_floor,
+                                     bool read_write_diverged, bool repeat_stable)
 {
     char arena_buf[32] = {0};
     char hint_buf[32] = {0};
     char reason[LB_LINE_MAX] = {0};
     const stats_step_t *step =
         (steps != NULL && steps->count > index) ? &steps->items[index] : NULL;
+    bool advisory = false;
 
     (void)tty_format_bytes((uint64_t)arena_bytes, arena_buf, sizeof(arena_buf));
 
-    if (is_l3 && l3_hint > 0u && (uint64_t)arena_bytes <= l3_hint) {
+    if (is_l3 && l3_hint > 0u && !virtualized && (uint64_t)arena_bytes <= l3_hint) {
         (void)tty_format_bytes(l3_hint, hint_buf, sizeof(hint_buf));
         (void)snprintf(reason, sizeof(reason), "arena %s <= L3 %s", arena_buf, hint_buf);
+        lb_passport_set_quality(q, LB_QUALITY_BELOW_L3, reason);
+        return;
+    }
+    if (is_l3 && virtualized && (uint64_t)arena_bytes < MEM_SIZE_L3_FLOOR_BYTES) {
+        (void)snprintf(reason, sizeof(reason), "arena %s < 8 MiB floor", arena_buf);
         lb_passport_set_quality(q, LB_QUALITY_BELOW_L3, reason);
         return;
     }
@@ -249,13 +267,25 @@ static void mem_publish_step_quality(lb_metric_quality_t *q, uint64_t metric_byt
         return;
     }
     if (metric_bytes == 0u) {
+        if (is_l3 && l3_below_floor) {
+            lb_passport_set_quality(q, LB_QUALITY_BELOW_L3, "below_l3_floor");
+            return;
+        }
         if (is_l3 && l3_hint == 0u && l2_hint == 0u &&
-            (uint64_t)arena_bytes < (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024))) {
+            (uint64_t)arena_bytes < MEM_SIZE_L3_FLOOR_BYTES) {
             (void)snprintf(reason, sizeof(reason), "arena %s < 8 MiB floor", arena_buf);
             lb_passport_set_quality(q, LB_QUALITY_ARENA_TOO_SMALL, reason);
         } else {
             lb_passport_set_quality(q, LB_QUALITY_NOT_DETECTED, "not_detected");
         }
+        return;
+    }
+    if (read_write_diverged) {
+        lb_passport_set_quality(q, LB_QUALITY_NOISY, "read_write_step_mismatch");
+        return;
+    }
+    if (!repeat_stable) {
+        lb_passport_set_quality(q, LB_QUALITY_NOISY, "unstable_across_repeats");
         return;
     }
     if (is_l3 && step != NULL && step->upper_spread > 1.50 && step->ratio < 1.80) {
@@ -265,19 +295,34 @@ static void mem_publish_step_quality(lb_metric_quality_t *q, uint64_t metric_byt
     if (index == 1u && l2_hint > 0u &&
         ((metric_bytes * UINT64_C(2) < l2_hint) || (metric_bytes > l2_hint * UINT64_C(2)))) {
         (void)tty_format_bytes(l2_hint, hint_buf, sizeof(hint_buf));
-        (void)snprintf(reason, sizeof(reason), "differs_gt_2x_L2_hint_%s", hint_buf);
-        lb_passport_set_quality(q, LB_QUALITY_SUSPECT, reason);
-        return;
+        if (virtualized) {
+            (void)snprintf(reason, sizeof(reason), "virtualized_l2_hint_%s", hint_buf);
+            advisory = true;
+        } else {
+            (void)snprintf(reason, sizeof(reason), "differs_gt_2x_L2_hint_%s", hint_buf);
+            lb_passport_set_quality(q, LB_QUALITY_SUSPECT, reason);
+            return;
+        }
     }
     if (is_l3 && l3_hint > 0u &&
         ((metric_bytes * UINT64_C(2) < l3_hint) || (metric_bytes > l3_hint * UINT64_C(2)))) {
         (void)tty_format_bytes(l3_hint, hint_buf, sizeof(hint_buf));
-        (void)snprintf(reason, sizeof(reason), "differs_gt_2x_L3_hint_%s", hint_buf);
-        lb_passport_set_quality(q, LB_QUALITY_SUSPECT, reason);
-        return;
+        if (virtualized) {
+            (void)snprintf(reason, sizeof(reason), "virtualized_l3_hint_%s", hint_buf);
+            advisory = true;
+        } else {
+            (void)snprintf(reason, sizeof(reason), "differs_gt_2x_L3_hint_%s", hint_buf);
+            lb_passport_set_quality(q, LB_QUALITY_SUSPECT, reason);
+            return;
+        }
     }
-    lb_passport_set_quality(q, (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
-                            (drift < -10.0) ? "dvfs_drift" : "measured");
+    if (drift < -10.0) {
+        lb_passport_set_quality(q, LB_QUALITY_NOISY, "dvfs_drift");
+    } else if (advisory) {
+        lb_passport_set_quality(q, LB_QUALITY_OK, reason);
+    } else {
+        lb_passport_set_quality(q, LB_QUALITY_OK, "measured");
+    }
 }
 
 static lb_status_t mem_build_chain(mem_node_t *nodes, size_t count, size_t *indices, uint64_t seed)
@@ -442,26 +487,172 @@ static bool mem_size_grid_point(size_t index, size_t *bytes)
     return true;
 }
 
+/*
+ * Build the mem-size sweep from the fixed hardware grid plus five points
+ * around each advisory L2/L3 hint. The hint-derived points resolve a cache
+ * boundary that falls between two grid entries (common on ARM64 and Apple
+ * Silicon) without replacing the measured value with the hint.
+ */
+static int mem_size_compare_points(const void *left, const void *right)
+{
+    const size_t a = *(const size_t *)left;
+    const size_t b = *(const size_t *)right;
+
+    if (a < b) {
+        return -1;
+    }
+    if (a > b) {
+        return 1;
+    }
+    return 0;
+}
+
+static bool mem_size_add_point(size_t *points, size_t *count, size_t capacity, size_t bytes)
+{
+    if (bytes < MEM_SIZE_MIN_BYTES) {
+        return true;
+    }
+    bytes = (bytes / MEM_NODE_BYTES) * MEM_NODE_BYTES;
+    if (bytes < MEM_SIZE_MIN_BYTES) {
+        return true;
+    }
+    if (*count >= capacity) {
+        return false;
+    }
+    points[*count] = bytes;
+    (*count)++;
+    return true;
+}
+
+static bool mem_size_scale_hint(uint64_t hint, unsigned int numerator, unsigned int denominator,
+                                size_t *out)
+{
+    uint64_t scaled = 0u;
+
+    if (hint == 0u || denominator == 0u) {
+        return false;
+    }
+    scaled = (hint / denominator) * numerator;
+    scaled += ((hint % denominator) * numerator) / denominator;
+    if (scaled > (uint64_t)SIZE_MAX) {
+        return false;
+    }
+    *out = (size_t)scaled;
+    return true;
+}
+
+static size_t mem_size_collect_points(size_t arena_bytes, uint64_t l2_hint, uint64_t l3_hint,
+                                      size_t *points, size_t capacity)
+{
+    const uint64_t hints[2] = {l2_hint, l3_hint};
+    size_t count = 0u;
+    size_t grid_index = 0u;
+    size_t unique = 0u;
+    size_t i = 0u;
+
+    for (grid_index = 0u; grid_index < MEM_SIZE_MAX_POINTS; grid_index++) {
+        size_t grid_size = 0u;
+
+        if (!mem_size_grid_point(grid_index, &grid_size) || grid_size > arena_bytes) {
+            break;
+        }
+        if (!mem_size_add_point(points, &count, capacity, grid_size)) {
+            break;
+        }
+    }
+    (void)mem_size_add_point(points, &count, capacity, arena_bytes);
+
+    for (i = 0u; i < (sizeof(hints) / sizeof(hints[0])); i++) {
+        size_t scale_index = 0u;
+
+        if (hints[i] == 0u) {
+            continue;
+        }
+        for (scale_index = 0u;
+             scale_index < (sizeof(MEM_SIZE_HINT_SCALES) / sizeof(MEM_SIZE_HINT_SCALES[0]));
+             scale_index++) {
+            size_t hint_point = 0u;
+
+            if (!mem_size_scale_hint(hints[i], MEM_SIZE_HINT_SCALES[scale_index][0],
+                                     MEM_SIZE_HINT_SCALES[scale_index][1], &hint_point) ||
+                hint_point > arena_bytes) {
+                continue;
+            }
+            if (!mem_size_add_point(points, &count, capacity, hint_point)) {
+                break;
+            }
+        }
+    }
+
+    qsort(points, count, sizeof(*points), mem_size_compare_points);
+    for (i = 0u; i < count; i++) {
+        if (unique == 0u || points[i] != points[unique - 1u]) {
+            points[unique] = points[i];
+            unique++;
+        }
+    }
+    return unique;
+}
+
+/* True when steps[index] has a counterpart within a 2x working-set window. */
+static bool mem_steps_have_match(const stats_steps_t *steps, const stats_steps_t *other,
+                                 size_t index)
+{
+    size_t j = 0u;
+
+    if (steps == NULL || other == NULL || index >= steps->count) {
+        return true;
+    }
+    if (steps->items[index].x == 0u) {
+        return false;
+    }
+    for (j = 0u; j < other->count; j++) {
+        const size_t a = steps->items[index].x;
+        const size_t b = other->items[j].x;
+        const size_t larger = (a > b) ? a : b;
+        const size_t smaller = (a > b) ? b : a;
+
+        if (b == 0u) {
+            continue;
+        }
+        if (((double)larger / (double)smaller) <= MEM_SIZE_HINT_MATCH_RATIO) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
 lb_status_t mem_size_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
     mem_node_t *nodes = NULL;
     size_t *indices = NULL;
-    stats_series_t *series = NULL;
+    stats_series_t *series_read = NULL;
+    stats_series_t *series_write = NULL;
+    const stats_series_t *primary_series = NULL;
     stats_steps_t steps = {0};
+    stats_steps_t steps_read = {0};
+    stats_steps_t steps_write = {0};
+    size_t sizes[MEM_SIZE_MAX_POINTS] = {0u};
     double samples[MEM_SIZE_SAMPLES] = {0.0};
+    size_t support[3] = {0u};
     size_t sample_count = 0u;
     uint32_t batch_ms = 0u;
     uint64_t size_limit = 0u;
     size_t arena_bytes = 0u;
     size_t max_nodes = 0u;
-    size_t size = 0u;
-    size_t grid_index = 0u;
-    size_t points = 0u;
+    size_t point_count = 0u;
+    size_t point_index = 0u;
     uint64_t baseline = 0u;
     uint64_t l2_hint = 0u;
     uint64_t l3_hint = 0u;
     double drift = 0.0;
+    bool virtualized = false;
+    bool l3_below_floor = false;
+    bool repeat_stable[3] = {true, true, true};
+    bool read_write_diverged[3] = {false, false, false};
+    size_t min_support = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
     if (cfg == NULL) {
@@ -473,8 +664,10 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
      * only the arena size and batch window shrink.
      */
     sample_count = MEM_SIZE_SAMPLES;
+    min_support = (sample_count + 1u) / 2u;
     batch_ms = lb_bench_batch_ms(cfg, MEM_FAST_BATCH_MS);
     size_limit = cfg->fast ? MEM_FAST_MAX_BYTES : MEM_SIZE_AUTO_MAX_BYTES;
+    virtualized = pal_is_virtualized();
 
     lb_bench_apply_runtime(cfg);
 
@@ -491,7 +684,15 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
     max_nodes = arena_bytes / MEM_NODE_BYTES;
     l2_hint = pal_l2_cache_bytes_hint(cfg->cpu_id);
     l3_hint = pal_l3_cache_bytes_hint(cfg->cpu_id);
+    lb_passport_mutable()->measurement.virtualized = virtualized;
     lb_passport_mutable()->measurement.mem_size_arena_bytes = (uint64_t)arena_bytes;
+
+    point_count =
+        mem_size_collect_points(arena_bytes, l2_hint, l3_hint, sizes, MEM_SIZE_MAX_POINTS);
+    if (point_count == 0u) {
+        tty_err("memory budget is too small for mem size");
+        return LB_STATUS_NOMEM;
+    }
 
     arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
     if (arena == NULL) {
@@ -508,8 +709,9 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
         goto cleanup;
     }
 
-    series = stats_series_create("mem size", 32u);
-    if (series == NULL) {
+    series_read = stats_series_create("mem size read", point_count);
+    series_write = stats_series_create("mem size write", point_count);
+    if (series_read == NULL || series_write == NULL) {
         goto cleanup;
     }
 
@@ -518,89 +720,147 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
 
         (void)tty_format_bytes((uint64_t)arena_bytes, human, sizeof(human));
         tty_section(cfg, "Cache size");
-        tty_kv(cfg, "Walk mode", "%s", cfg->write ? "write (dirty)" : "read-only");
+        tty_kv(cfg, "Walk mode", "read + write (primary %s)",
+               cfg->write ? "write (dirty)" : "read-only");
         tty_kv(cfg, "Arena limit", "%s", human);
+        tty_kv(cfg, "Sweep points", "%zu (grid + L2/L3 hint scales)", point_count);
         tty_kv(cfg, "Batch / samples", "%" PRIu32 " ms / %zu", batch_ms, sample_count);
     }
     tty_blank(cfg);
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
-    for (;;) {
-        size_t grid_size = 0u;
-        size_t count = 0u;
-        uint64_t seed = 0u;
+    for (point_index = 0u; point_index < point_count; point_index++) {
+        const size_t size = sizes[point_index];
+        const size_t count = size / MEM_NODE_BYTES;
+        const uint64_t seed =
+            UINT64_C(0x9e3779b97f4a7c15) ^ ((uint64_t)count * UINT64_C(0x2545f4914f6cdd1d));
         size_t sample = 0u;
 
-        if (!mem_size_grid_point(grid_index, &grid_size)) {
-            break;
-        }
-        size = grid_size;
-        if (size > arena_bytes) {
-            /*
-             * The arena is smaller than the next hardware step. Measure the
-             * arena itself once so a tiny target still reports a real plateau.
-             */
-            size = arena_bytes;
-        }
         if (size < MEM_SIZE_MIN_BYTES) {
-            break;
+            continue;
         }
-
-        count = size / MEM_NODE_BYTES;
-        seed = UINT64_C(0x9e3779b97f4a7c15) ^ ((uint64_t)count * UINT64_C(0x2545f4914f6cdd1d));
-
         status = mem_build_chain(nodes, count, indices, seed);
         if (status != LB_STATUS_OK) {
             goto cleanup;
         }
 
         for (sample = 0u; sample < sample_count; sample++) {
-            samples[sample] = mem_size_sample(nodes, batch_ms, cfg->write);
+            samples[sample] = mem_size_sample(nodes, batch_ms, false);
         }
         lb_bench_cool(cfg);
-
-        status = stats_series_push(series, size, samples, sample_count);
+        status = stats_series_push(series_read, size, samples, sample_count);
         if (status != LB_STATUS_OK) {
             goto cleanup;
         }
-        points++;
 
-        if (size >= arena_bytes) {
-            break;
+        for (sample = 0u; sample < sample_count; sample++) {
+            samples[sample] = mem_size_sample(nodes, batch_ms, true);
         }
-        if ((points + 1u) >= MEM_SIZE_MAX_POINTS) {
-            break;
+        lb_bench_cool(cfg);
+        status = stats_series_push(series_write, size, samples, sample_count);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
         }
-        grid_index++;
     }
 
-    status = stats_series_detect_steps(series, &steps);
+    status = stats_series_detect_steps(series_read, &steps_read);
     if (status != LB_STATUS_OK) {
         goto cleanup;
     }
+    status = stats_series_detect_steps(series_write, &steps_write);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
+    }
+    if (cfg->write) {
+        primary_series = series_write;
+        steps = steps_write;
+    } else {
+        primary_series = series_read;
+        steps = steps_read;
+    }
+
     mem_publish_cache_steps(&steps);
-    status = tty_plot_series_ex(cfg, series, &steps, MEM_SIZE_LEVELS,
+    status = tty_plot_series_ex(cfg, primary_series, &steps, MEM_SIZE_LEVELS,
                                 LB_ARRAY_SIZE(MEM_SIZE_LEVELS), 0u, false);
     if (status != LB_STATUS_OK) {
         goto cleanup;
     }
     tty_blank(cfg);
     drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+
+    /*
+     * A step below the 8 MiB absolute floor, or below a quarter of a trusted
+     * physical L3 hint, is not an L3 capacity. Publish below_l3 instead of a
+     * misleading number. On a VM the physical hint may describe the host, so
+     * only the absolute floor applies there.
+     */
+    if (steps.count > 2u && steps.items[2].x > 0u) {
+        const uint64_t measured_l3 = (uint64_t)steps.items[2].x;
+
+        if (measured_l3 < MEM_SIZE_L3_FLOOR_BYTES ||
+            (!virtualized && l3_hint > 0u && measured_l3 < (l3_hint / 4u))) {
+            l3_below_floor = true;
+            lb_passport_mutable()->l3_bytes = 0u;
+            lb_passport_mutable()->l3_ns = 0.0;
+        }
+    }
+
+    /*
+     * Read and write walks must resolve the same L2/L3 boundaries. A >2x
+     * disagreement means the transition is a measurement artefact, not a
+     * cache level.
+     */
+    read_write_diverged[1] = !mem_steps_have_match(&steps, &steps_write, 1u) ||
+                             !mem_steps_have_match(&steps, &steps_read, 1u);
+    read_write_diverged[2] = !mem_steps_have_match(&steps, &steps_write, 2u) ||
+                             !mem_steps_have_match(&steps, &steps_read, 2u);
+
+    /* A detected step must also be visible in most individual repeats. */
+    {
+        size_t repeat = 0u;
+
+        for (repeat = 0u; repeat < sample_count; repeat++) {
+            stats_steps_t sample_steps = {0};
+            size_t level = 0u;
+
+            status = stats_series_detect_steps_sample(primary_series, repeat, &sample_steps);
+            if (status != LB_STATUS_OK) {
+                goto cleanup;
+            }
+            for (level = 0u; level < LB_ARRAY_SIZE(support); level++) {
+                if (mem_steps_have_match(&steps, &sample_steps, level)) {
+                    support[level]++;
+                }
+            }
+        }
+    }
+    {
+        size_t level = 0u;
+
+        for (level = 0u; level < LB_ARRAY_SIZE(repeat_stable); level++) {
+            repeat_stable[level] = (level >= steps.count) || (support[level] >= min_support);
+        }
+    }
+
     {
         lb_passport_t *passport = lb_passport_mutable();
 
         mem_publish_step_quality(&passport->quality.l1d, passport->l1d_bytes, &steps, 0u,
-                                 arena_bytes, drift, l2_hint, l3_hint, false);
+                                 arena_bytes, drift, l2_hint, l3_hint, false, virtualized, false,
+                                 read_write_diverged[0], repeat_stable[0]);
         mem_publish_step_quality(&passport->quality.l2, passport->l2_bytes, &steps, 1u, arena_bytes,
-                                 drift, l2_hint, l3_hint, false);
+                                 drift, l2_hint, l3_hint, false, virtualized, false,
+                                 read_write_diverged[1], repeat_stable[1]);
         mem_publish_step_quality(&passport->quality.l3, passport->l3_bytes, &steps, 2u, arena_bytes,
-                                 drift, l2_hint, l3_hint, true);
+                                 drift, l2_hint, l3_hint, true, virtualized, l3_below_floor,
+                                 read_write_diverged[2], repeat_stable[2]);
     }
     status = LB_STATUS_OK;
 
 cleanup:
-    stats_series_free(series);
+    stats_series_free(series_read);
+    stats_series_free(series_write);
     free(indices);
     pal_mem_free(arena);
     return status;
@@ -1991,6 +2251,8 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
     size_t uop_bytes = 0u;
     size_t l1i_bytes = 0u;
     double l1i_ns = 0.0;
+    uint64_t l1i_hint = 0u;
+    bool l1i_hint_mismatch = false;
     uint32_t batch_ms = 0u;
     uint64_t baseline = 0u;
     double drift = 0.0;
@@ -2003,6 +2265,8 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
 
     batch_ms = lb_bench_batch_ms(cfg, MEM_FAST_BATCH_MS);
     lb_bench_apply_runtime(cfg);
+    l1i_hint = pal_l1i_cache_bytes_hint(cfg->cpu_id);
+    lb_passport_mutable()->measurement.l1i_hint_bytes = l1i_hint;
 
     series = stats_series_create("mem l1i", MEM_L1I_POINTS);
     if (series == NULL) {
@@ -2059,6 +2323,23 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
     }
 
     if (mem_l1i_classify_steps(&steps, &uop_bytes, &l1i_bytes, &l1i_ns)) {
+        if (l1i_hint > 0u) {
+            const double ratio = (double)l1i_bytes / (double)l1i_hint;
+
+            if (ratio < MEM_L1I_HINT_MIN_RATIO || ratio > MEM_L1I_HINT_MAX_RATIO) {
+                /*
+                 * A measured 8..49 KiB step on a 32 KiB L1i (or a 192 KiB step
+                 * on a 128 KiB L1i) is the uop cache or a neighbouring level,
+                 * not the instruction cache. Publish an explicit
+                 * uop_cache_only/not_detected result instead of a false size.
+                 */
+                l1i_hint_mismatch = true;
+                l1i_bytes = 0u;
+                l1i_ns = 0.0;
+            }
+        }
+    }
+    if (l1i_bytes > 0u) {
         lb_passport_mutable()->l1i_bytes = (uint64_t)l1i_bytes;
         lb_passport_mutable()->l1i_ns = l1i_ns;
         if (uop_bytes > 0u) {
@@ -2075,6 +2356,12 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
     }
 
     tty_blank(cfg);
+    if (l1i_hint > 0u) {
+        char hint_str[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes(l1i_hint, hint_str, sizeof(hint_str));
+        tty_kv(cfg, "L1i hint", "%s (sysfs/sysctl, advisory only)", hint_str);
+    }
     if (uop_bytes > 0u) {
         char uop_str[LB_NAME_MAX] = {0};
 
@@ -2086,6 +2373,8 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
 
         (void)tty_format_bytes((uint64_t)l1i_bytes, l1i_str, sizeof(l1i_str));
         tty_kv(cfg, "L1i est.", "~%s (%.2f ns/line)", l1i_str, l1i_ns);
+    } else if (l1i_hint_mismatch) {
+        tty_kv(cfg, "L1i est.", "not detected (hint mismatch; uop-cache only)");
     } else {
         tty_kv(cfg, "L1i est.", "not detected");
     }
@@ -2099,9 +2388,12 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
             lb_passport_set_quality(&passport->quality.l1i,
                                     (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
                                     (drift < -10.0) ? "dvfs_drift" : "measured");
+        } else if (l1i_hint_mismatch) {
+            lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
+                                    (uop_bytes > 0u) ? "uop_cache_only" : "l1i_hint_mismatch");
         } else {
             lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
-                                    (uop_bytes > 0u) ? "only_uop_cache_detected" : "flat_or_noisy");
+                                    (uop_bytes > 0u) ? "uop_cache_only" : "flat_or_noisy");
         }
     }
     status = LB_STATUS_OK;
