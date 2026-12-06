@@ -15,12 +15,11 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <Availability.h>
 #include <dispatch/dispatch.h>
 #include <mach/kern_return.h>
 #include <mach/mach_time.h>
-#include <os/lock.h>
 #include <pthread.h>
-#include <pthread/qos.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -28,6 +27,31 @@
 #include "pal/compiler.h"
 #include "pal/pal.h"
 #include "pal_internal.h"
+
+/*
+ * Split post-10.7 APIs on the deployment target. The legacy build targets
+ * macOS 10.7, so it must not reference QoS (10.10) or os_unfair_lock (10.12)
+ * symbols that do not exist at runtime there.
+ */
+#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 101000
+#define PAL_MACOS_HAVE_QOS 1
+#else
+#define PAL_MACOS_HAVE_QOS 0
+#endif
+
+#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 101200
+#define PAL_MACOS_HAVE_UNFAIR_LOCK 1
+#else
+#define PAL_MACOS_HAVE_UNFAIR_LOCK 0
+#endif
+
+#if PAL_MACOS_HAVE_QOS
+#include <pthread/qos.h>
+#endif
+
+#if PAL_MACOS_HAVE_UNFAIR_LOCK
+#include <os/lock.h>
+#endif
 
 static mach_timebase_info_data_t g_pal_macos_timebase = {1u, 1u};
 static pthread_once_t g_pal_macos_timebase_once = PTHREAD_ONCE_INIT;
@@ -148,6 +172,7 @@ bool pal_ilp_scaling_expected(void)
 
 lb_status_t pal_set_qos(bool high_perf)
 {
+#if PAL_MACOS_HAVE_QOS
     qos_class_t qos = QOS_CLASS_BACKGROUND;
     int rc = 0;
 
@@ -160,6 +185,10 @@ lb_status_t pal_set_qos(bool high_perf)
         return LB_STATUS_UNSUPPORTED;
     }
     return LB_STATUS_OK;
+#else
+    (void)high_perf;
+    return LB_STATUS_UNSUPPORTED;
+#endif
 }
 
 pal_mem_t *pal_mem_alloc(size_t size, uint32_t flags)
@@ -407,6 +436,7 @@ cleanup:
 lb_status_t pal_platform_ipc_unfair_uncontended(uint32_t iterations, uint64_t *elapsed_ns,
                                                 uint64_t *ops)
 {
+#if PAL_MACOS_HAVE_UNFAIR_LOCK
     os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     uint64_t start = 0u;
     uint64_t end = 0u;
@@ -434,6 +464,16 @@ lb_status_t pal_platform_ipc_unfair_uncontended(uint32_t iterations, uint64_t *e
     *elapsed_ns = (end >= start) ? (end - start) : 0u;
     *ops = (uint64_t)i;
     return LB_STATUS_OK;
+#else
+    (void)iterations;
+    if (elapsed_ns != NULL) {
+        *elapsed_ns = 0u;
+    }
+    if (ops != NULL) {
+        *ops = 0u;
+    }
+    return LB_STATUS_UNSUPPORTED;
+#endif
 }
 
 typedef struct pal_macos_dispatch_ctx_t {

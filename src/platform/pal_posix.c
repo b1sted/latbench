@@ -36,11 +36,13 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <Availability.h>
 #include <sys/mount.h>
 #else
 #include <sys/statfs.h>
@@ -3146,20 +3148,52 @@ void pal_hostname(char *out, size_t capacity)
     }
 }
 
+/*
+ * clock_gettime(CLOCK_REALTIME) arrived in macOS 10.12. Keep the legacy
+ * (10.7) deployment target on gettimeofday() without downgrading the modern
+ * path on Linux and current macOS.
+ */
+#if defined(__APPLE__) && defined(__MAC_OS_X_VERSION_MIN_REQUIRED)
+#if __MAC_OS_X_VERSION_MIN_REQUIRED < 101200
+#define PAL_REALTIME_USE_GETTIMEOFDAY 1
+#endif
+#endif
+#ifndef PAL_REALTIME_USE_GETTIMEOFDAY
+#define PAL_REALTIME_USE_GETTIMEOFDAY 0
+#endif
+
+static int pal_realtime_seconds(time_t *sec_out)
+{
+#if PAL_REALTIME_USE_GETTIMEOFDAY
+    struct timeval tv = {0, 0};
+
+    if (gettimeofday(&tv, NULL) != 0) {
+        return -1;
+    }
+    *sec_out = tv.tv_sec;
+#else
+    struct timespec ts = {0, 0};
+
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return -1;
+    }
+    *sec_out = ts.tv_sec;
+#endif
+    return 0;
+}
+
 void pal_timestamp_utc(char *out, size_t capacity)
 {
-    struct timespec ts = {0, 0};
     struct tm utc_tm = {0};
     time_t sec = 0;
 
     if (out == NULL || capacity == 0u) {
         return;
     }
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+    if (pal_realtime_seconds(&sec) != 0) {
         (void)snprintf(out, capacity, "unknown");
         return;
     }
-    sec = ts.tv_sec;
     if (gmtime_r(&sec, &utc_tm) == NULL ||
         strftime(out, capacity, "%Y-%m-%dT%H:%M:%SZ", &utc_tm) == 0u) {
         (void)snprintf(out, capacity, "unknown");
@@ -3168,14 +3202,14 @@ void pal_timestamp_utc(char *out, size_t capacity)
 
 void pal_run_id(char *out, size_t capacity)
 {
-    struct timespec ts = {0, 0};
+    time_t sec = 0;
     uint64_t mono = pal_now_ns();
 
     if (out == NULL || capacity == 0u) {
         return;
     }
-    (void)clock_gettime(CLOCK_REALTIME, &ts);
-    (void)snprintf(out, capacity, "%lld-%ld-%06lx", (long long)ts.tv_sec, (long)getpid(),
+    (void)pal_realtime_seconds(&sec);
+    (void)snprintf(out, capacity, "%lld-%ld-%06lx", (long long)sec, (long)getpid(),
                    (unsigned long)(mono & UINT64_C(0xffffff)));
 }
 
