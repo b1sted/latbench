@@ -10,6 +10,10 @@
 *.o
 *.d
 
+# Python bytecode from the verification helpers.
+__pycache__/
+*.pyc
+
 # Standalone test capture files written to the working directory.
 /test_tty_capture.out
 /test_tty_capture.csv
