@@ -1461,7 +1461,7 @@ static uint64_t pal_linux_parse_cache_size(const char *text)
     return (uint64_t)value * mult;
 }
 
-static uint64_t pal_linux_cache_level_hint(int32_t cpu_id, unsigned int target_level)
+static uint64_t pal_linux_cache_hint(int32_t cpu_id, unsigned int target_level, bool instruction)
 {
     const int32_t target_cpu = (cpu_id >= 0) ? cpu_id : 0;
     uint64_t best = 0u;
@@ -1477,7 +1477,7 @@ static uint64_t pal_linux_cache_level_hint(int32_t cpu_id, unsigned int target_l
                        (int)target_cpu, idx);
         if (!pal_linux_read_line(path, buf, sizeof(buf))) {
             if (idx == 0u && target_cpu != 0) {
-                return pal_linux_cache_level_hint(0, target_level);
+                return pal_linux_cache_hint(0, target_level, instruction);
             }
             break;
         }
@@ -1488,7 +1488,14 @@ static uint64_t pal_linux_cache_level_hint(int32_t cpu_id, unsigned int target_l
 
         (void)snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%zu/type",
                        (int)target_cpu, idx);
-        if (pal_linux_read_line(path, buf, sizeof(buf)) && strcmp(buf, "Instruction") == 0) {
+        if (!pal_linux_read_line(path, buf, sizeof(buf))) {
+            continue;
+        }
+        if (instruction) {
+            if (strcmp(buf, "Instruction") != 0) {
+                continue;
+            }
+        } else if (strcmp(buf, "Instruction") == 0) {
             continue;
         }
 
@@ -1505,12 +1512,76 @@ static uint64_t pal_linux_cache_level_hint(int32_t cpu_id, unsigned int target_l
     return best;
 }
 
+/*
+ * The hypervisor CPU flag is the cheapest reliable signal on Linux. DMI strings
+ * catch guests whose kernel hides the flag, and /sys/hypervisor/type covers Xen
+ * dom0-style environments where /proc/cpuinfo may not advertise it either.
+ */
+bool pal_is_virtualized(void)
+{
+    static const char *const DMI_PATHS[] = {
+        "/sys/class/dmi/id/product_name",    "/sys/class/dmi/id/sys_vendor",
+        "/sys/class/dmi/id/board_vendor",    "/sys/class/dmi/id/bios_vendor",
+        "/sys/class/dmi/id/product_version",
+    };
+    static const char *const DMI_MARKERS[] = {
+        "QEMU",
+        "KVM",
+        "VirtualBox",
+        "VMware",
+        "Xen",
+        "Hyper-V",
+        "Parallels",
+        "Bochs",
+        "OpenStack",
+        "Amazon EC2",
+        "Google Compute Engine",
+    };
+    FILE *file = NULL;
+    char line[512];
+    size_t i = 0u;
+
+    file = fopen("/proc/cpuinfo", "r");
+    if (file != NULL) {
+        while (fgets(line, (int)sizeof(line), file) != NULL) {
+            if (pal_linux_contains(line, "hypervisor")) {
+                (void)fclose(file);
+                return true;
+            }
+        }
+        (void)fclose(file);
+    }
+
+    if (pal_linux_read_line("/sys/hypervisor/type", line, sizeof(line))) {
+        return true;
+    }
+
+    for (i = 0u; i < (sizeof(DMI_PATHS) / sizeof(DMI_PATHS[0])); i++) {
+        size_t marker = 0u;
+
+        if (!pal_linux_read_line(DMI_PATHS[i], line, sizeof(line))) {
+            continue;
+        }
+        for (marker = 0u; marker < (sizeof(DMI_MARKERS) / sizeof(DMI_MARKERS[0])); marker++) {
+            if (pal_linux_contains(line, DMI_MARKERS[marker])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+uint64_t pal_l1i_cache_bytes_hint(int32_t cpu_id)
+{
+    return pal_linux_cache_hint(cpu_id, 1u, true);
+}
+
 uint64_t pal_l2_cache_bytes_hint(int32_t cpu_id)
 {
-    return pal_linux_cache_level_hint(cpu_id, 2u);
+    return pal_linux_cache_hint(cpu_id, 2u, false);
 }
 
 uint64_t pal_l3_cache_bytes_hint(int32_t cpu_id)
 {
-    return pal_linux_cache_level_hint(cpu_id, 3u);
+    return pal_linux_cache_hint(cpu_id, 3u, false);
 }

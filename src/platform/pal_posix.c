@@ -115,6 +115,19 @@ const char *pal_arch_name(void)
 #endif
 }
 
+#if !defined(__linux__) && !defined(__APPLE__)
+bool pal_is_virtualized(void)
+{
+    return false;
+}
+
+uint64_t pal_l1i_cache_bytes_hint(int32_t cpu_id)
+{
+    (void)cpu_id;
+    return 0u;
+}
+#endif
+
 uint64_t pal_safe_max_mem_bytes(uint64_t user_limit_mb)
 {
     const uint64_t mib = UINT64_C(1024) * UINT64_C(1024);
