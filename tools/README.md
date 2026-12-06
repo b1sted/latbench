@@ -114,9 +114,12 @@ The full profile gates only the stable metrics:
 `noisy`, `suspect`, and `not_detected` are counted for every metric, but only a
 non-ok stable metric fails the full profile. Advisory L1i, L3, and ROB flags on
 virtual machines are therefore visible without producing false CI failures.
-Missing `quality`/`measurement` metadata still fails the full profile; `smoke`
-and `live` print the summary (with stable problems labelled `not gated`)
-without gating it.
+On a virtualized host, a stable metric that is `noisy` with reason
+`dvfs_drift` is demoted to an advisory `dvfs-demoted` line when the canary
+reported drift; `suspect`, `not_detected`, other noisy reasons, and DVFS drift
+on bare metal still fail. Missing `quality`/`measurement` metadata still fails
+the full profile; `smoke` and `live` print the summary (with stable problems
+labelled `not gated`) without gating it.
 
 The full profile defaults to five `auto` repeats (`AUTO_REPEATS=5`) so macOS
 and RISC-V DVFS drift is either reduced or explicitly reported as `noisy` with

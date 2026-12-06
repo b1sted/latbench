@@ -8,6 +8,14 @@ the counts still appear in summary.log, but a noisy/suspect/not_detected flag
 does not fail CI.  This is what keeps L1i, L3, and ROB failures on virtualized
 runners from turning an honest quality flag into a false CI failure.
 
+Stable metrics are still gated on virtualized runners, with one narrow
+exception: when the DVFS canary itself reports drift, a ``noisy`` metric with
+the ``dvfs_drift`` reason is demoted to an advisory line.  Host frequency
+scaling is outside the guest's control, so failing the whole run would not say
+anything about latbench.  The demotion is printed explicitly and never hides
+other noisy reasons such as ``high_run_spread`` or
+``unstable_across_repeats``.
+
 Exit codes:
     0  valid JSON and no stable-metric failures
     1  invalid auto JSON
@@ -109,6 +117,25 @@ def format_entry(name, status, reason):
     return "%s=%s" % (name, status)
 
 
+def is_virtualized_dvfs_noise(status, reason, virtualized, drift_warnings):
+    """Return true when the canary itself says the host clock was unstable.
+
+    A stable metric can be marked ``noisy`` because the DVFS canary detected a
+    sustained frequency drop during that probe.  On a virtualized runner that
+    is an environment problem, not a regression in latbench: the guest cannot
+    control host frequency scaling.  The metric stays in the report as a
+    demoted advisory line so the instability is still visible, but it does not
+    turn an otherwise healthy run red.  Other noisy reasons (for example
+    ``high_run_spread`` or ``unstable_across_repeats``) still gate.
+    """
+    return (
+        virtualized
+        and drift_warnings > 0
+        and status == "noisy"
+        and reason == "dvfs_drift"
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("json_file", help="auto JSON emitted by --out-dir")
@@ -193,16 +220,24 @@ def main(argv=None):
 
     advisory_issues = []
     stable_issues = []
+    dvfs_demoted = []
     for name in ordered:
         status, reason = entries[name]
         if status in OK_STATUSES:
             continue
         formatted = format_entry(name, status, reason)
         if name in stable:
-            stable_issues.append(formatted)
+            if is_virtualized_dvfs_noise(
+                status, reason, virtualized, drift_warnings
+            ):
+                dvfs_demoted.append(formatted)
+            else:
+                stable_issues.append(formatted)
         else:
             advisory_issues.append(formatted)
 
+    if dvfs_demoted:
+        print("quality: dvfs-demoted " + ", ".join(dvfs_demoted))
     if advisory_issues:
         print("quality: advisory " + ", ".join(advisory_issues))
     if stable_issues:
