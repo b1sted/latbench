@@ -49,10 +49,16 @@ static bool g_tty_no_color = false;
 static bool g_tty_csv_series_header = false;
 static bool g_tty_csv_matrix_header = false;
 static FILE *g_tty_err_stream = NULL;
+static FILE *g_tty_out_stream = NULL;
 
 static FILE *tty_err_stream(void)
 {
     return (g_tty_err_stream != NULL) ? g_tty_err_stream : stderr;
+}
+
+static FILE *tty_out_stream(void)
+{
+    return (g_tty_out_stream != NULL) ? g_tty_out_stream : stdout;
 }
 
 static FILE *tty_info_stream(const lb_cfg_t *cfg)
@@ -60,7 +66,7 @@ static FILE *tty_info_stream(const lb_cfg_t *cfg)
     if (cfg != NULL && (cfg->csv || cfg->json || cfg->auto_mode || cfg->quiet)) {
         return stderr;
     }
-    return stdout;
+    return tty_out_stream();
 }
 
 /*
@@ -102,6 +108,9 @@ static bool tty_color_enabled(const lb_cfg_t *cfg, const FILE *stream)
     if (stream == NULL) {
         return false;
     }
+    if (g_tty_out_stream != NULL && stream == g_tty_out_stream) {
+        return false;
+    }
     if (cfg != NULL && (cfg->csv || cfg->json || cfg->no_color)) {
         return false;
     }
@@ -112,6 +121,12 @@ static bool tty_color_enabled(const lb_cfg_t *cfg, const FILE *stream)
         return false;
     }
     return pal_is_tty(stream == stderr);
+}
+
+void tty_set_out_stream(FILE *stream)
+{
+    g_tty_out_stream = stream;
+    g_tty_section_started = false;
 }
 
 void tty_set_err_stream(FILE *stream)
@@ -203,6 +218,7 @@ void tty_kv(const lb_cfg_t *cfg, const char *key, const char *fmt, ...)
 void tty_csv_row(const lb_cfg_t *cfg, const char *fmt, ...)
 {
     va_list args;
+    FILE *stream = NULL;
 
     /*
      * Auto mode publishes its own single-schema passport table through a render
@@ -213,22 +229,25 @@ void tty_csv_row(const lb_cfg_t *cfg, const char *fmt, ...)
         return;
     }
 
+    stream = tty_out_stream();
     va_start(args, fmt);
-    (void)vfprintf(stdout, fmt, args);
-    (void)fputc('\n', stdout);
+    (void)vfprintf(stream, fmt, args);
+    (void)fputc('\n', stream);
     va_end(args);
 }
 
 void tty_json_printf(const lb_cfg_t *cfg, const char *fmt, ...)
 {
     va_list args;
+    FILE *stream = NULL;
 
     if (cfg == NULL || !cfg->json || cfg->auto_mode || fmt == NULL) {
         return;
     }
 
+    stream = tty_out_stream();
     va_start(args, fmt);
-    (void)vfprintf(stdout, fmt, args);
+    (void)vfprintf(stream, fmt, args);
     va_end(args);
 }
 
@@ -270,7 +289,7 @@ void tty_json_string(const lb_cfg_t *cfg, const char *text)
     if (cfg == NULL || !cfg->json || cfg->auto_mode) {
         return;
     }
-    tty_json_print_str(stdout, text);
+    tty_json_print_str(tty_out_stream(), text);
 }
 
 double tty_json_finite(double value)
@@ -693,12 +712,14 @@ lb_status_t tty_plot_series_ex(const lb_cfg_t *cfg, const stats_series_t *series
     }
 
     if (cfg != NULL && cfg->json) {
-        (void)fputs("{\"test\":", stdout);
-        tty_json_print_str(stdout, label);
-        (void)fputs(",\"points\":[", stdout);
+        FILE *json_stream = tty_out_stream();
+
+        (void)fputs("{\"test\":", json_stream);
+        tty_json_print_str(json_stream, label);
+        (void)fputs(",\"points\":[", json_stream);
         for (size_t i = 0u; i < count; i++) {
             (void)fprintf(
-                stdout,
+                json_stream,
                 "%s{\"x\":%zu,\"p10_ns\":%.3f,\"min_ns\":%.3f,\"p50_ns\":%.3f,"
                 "\"p90_ns\":%.3f,\"p99_ns\":%.3f,\"samples\":%zu}",
                 (i == 0u) ? "" : ",", summaries[i].x, tty_json_finite(summaries[i].p10_ns),
@@ -706,16 +727,16 @@ lb_status_t tty_plot_series_ex(const lb_cfg_t *cfg, const stats_series_t *series
                 tty_json_finite(summaries[i].p90_ns), tty_json_finite(summaries[i].p99_ns),
                 summaries[i].sample_count);
         }
-        (void)fputs("],\"steps\":[", stdout);
+        (void)fputs("],\"steps\":[", json_stream);
         if (steps != NULL) {
             for (size_t i = 0u; i < steps->count && i < STATS_MAX_STEPS; i++) {
                 char fallback[LB_NAME_MAX] = {0};
                 const char *name = tty_threshold_name(level_names, level_name_count, i, fallback,
                                                       sizeof(fallback));
 
-                (void)fprintf(stdout, "%s{\"label\":", (i == 0u) ? "" : ",");
-                tty_json_print_str(stdout, name);
-                (void)fprintf(stdout,
+                (void)fprintf(json_stream, "%s{\"label\":", (i == 0u) ? "" : ",");
+                tty_json_print_str(json_stream, name);
+                (void)fprintf(json_stream,
                               ",\"x\":%zu,\"x_lower\":%zu,\"x_upper\":%zu,"
                               "\"lower_ns\":%.3f,\"upper_ns\":%.3f,\"ratio\":%.3f}",
                               steps->items[i].x, steps->items[i].x_lower, steps->items[i].x_upper,
@@ -724,7 +745,7 @@ lb_status_t tty_plot_series_ex(const lb_cfg_t *cfg, const stats_series_t *series
                               tty_json_finite(steps->items[i].ratio));
             }
         }
-        (void)fputs("]}\n", stdout);
+        (void)fputs("]}\n", json_stream);
         goto cleanup;
     }
 
@@ -951,17 +972,18 @@ static lb_status_t tty_print_matrix_impl(const lb_cfg_t *cfg, const char *title,
     tty_section(cfg, (title != NULL) ? title : "CPU latency matrix");
 
     if (cfg != NULL && cfg->json) {
+        FILE *json_stream = tty_out_stream();
         bool first = true;
 
-        (void)fputs("{\"title\":", stdout);
-        tty_json_print_str(stdout, (title != NULL) ? title : "CPU latency matrix");
-        (void)fputs(",\"ids\":[", stdout);
+        (void)fputs("{\"title\":", json_stream);
+        tty_json_print_str(json_stream, (title != NULL) ? title : "CPU latency matrix");
+        (void)fputs(",\"ids\":[", json_stream);
         for (i = 0u; i < count; i++) {
             const int32_t id = (cpu_ids != NULL) ? cpu_ids[i] : (int32_t)i;
 
-            (void)fprintf(stdout, "%s%" PRId32, (i == 0u) ? "" : ",", id);
+            (void)fprintf(json_stream, "%s%" PRId32, (i == 0u) ? "" : ",", id);
         }
-        (void)fputs("],\"cells\":[", stdout);
+        (void)fputs("],\"cells\":[", json_stream);
         for (i = 0u; i < count; i++) {
             const int32_t row_id = (cpu_ids != NULL) ? cpu_ids[i] : (int32_t)i;
 
@@ -969,14 +991,15 @@ static lb_status_t tty_print_matrix_impl(const lb_cfg_t *cfg, const char *title,
                 const int32_t col_id = (cpu_ids != NULL) ? cpu_ids[j] : (int32_t)j;
 
                 if (show_diagonal || i != j) {
-                    (void)fprintf(stdout, "%s{\"a\":%" PRId32 ",\"b\":%" PRId32 ",",
+                    (void)fprintf(json_stream, "%s{\"a\":%" PRId32 ",\"b\":%" PRId32 ",",
                                   first ? "" : ",", row_id, col_id);
-                    (void)fprintf(stdout, "\"latency_ns\":%" PRIu64 "}", latency_ns[i * count + j]);
+                    (void)fprintf(json_stream, "\"latency_ns\":%" PRIu64 "}",
+                                  latency_ns[i * count + j]);
                     first = false;
                 }
             }
         }
-        (void)fputs("]}\n", stdout);
+        (void)fputs("]}\n", json_stream);
         return LB_STATUS_OK;
     }
 

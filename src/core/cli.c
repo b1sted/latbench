@@ -13,6 +13,7 @@
 #include "types.h"
 #include "util.h"
 
+#define LB_AUTO_MAX_REPEATS 64u
 #define LB_DEFAULT_BATCH_MS 20u
 #define LB_DEFAULT_COOL_MS 0u
 
@@ -75,6 +76,16 @@ static const lb_subtest_t OS_SUBTESTS[] = {
     {"sched", "scheduler preemption jitter and quantum noise", os_sched_run},
 };
 
+static const lb_subtest_t IPC_SUBTESTS[] = {
+    {"sync", "uncontended lock/unlock and contended two-thread handoff cost", ipc_sync_run},
+    {"msg", "1 B, 4 KiB, and 64 KiB message latency and throughput", ipc_msg_run},
+};
+
+static const lb_subtest_t IO_SUBTESTS[] = {
+    {"read", "direct and cached 4 KiB random-read latency", io_read_run},
+    {"fsync", "fsync, fdatasync/F_FULLFSYNC, and pwrite durability latency", io_fsync_run},
+};
+
 static const lb_subtest_t NUMA_SUBTESTS[] = {
     {"dist", "local versus cross-node NUMA memory latency matrix", numa_dist_run},
     {"bw", "local versus cross-node NUMA read and write bandwidth", numa_bw_run},
@@ -95,6 +106,10 @@ static const lb_module_t BENCH_MODULES[] = {
      LB_ARRAY_SIZE(TOPO_SUBTESTS)},
     {"os", "syscall, context switch, shootdown, fork, signal, and sleep probes", OS_SUBTESTS,
      LB_ARRAY_SIZE(OS_SUBTESTS)},
+    {"ipc", "synchronization primitives and message-transport latency", IPC_SUBTESTS,
+     LB_ARRAY_SIZE(IPC_SUBTESTS)},
+    {"io", "filesystem read latency and durability sync cost", IO_SUBTESTS,
+     LB_ARRAY_SIZE(IO_SUBTESTS)},
     {"numa", "NUMA node latency and cross-node bandwidth", NUMA_SUBTESTS,
      LB_ARRAY_SIZE(NUMA_SUBTESTS)},
 };
@@ -212,12 +227,62 @@ static lb_status_t parse_qos_option(const char *text, lb_cfg_t *cfg)
     return LB_STATUS_OK;
 }
 
+static lb_status_t parse_emit_option(const char *text, uint32_t *mask_out)
+{
+    const char *cursor = text;
+    uint32_t mask = 0u;
+
+    if (text == NULL || text[0] == '\0' || mask_out == NULL) {
+        tty_err("invalid value for --emit: format list must not be empty");
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    for (;;) {
+        const char *scan = cursor;
+        size_t len = 0u;
+
+        while (*scan != '\0' && *scan != ',') {
+            scan++;
+        }
+        len = (size_t)(scan - cursor);
+
+        if (len == 0u) {
+            tty_err("invalid value for --emit: '%s'", text);
+            return LB_STATUS_INVALID_ARG;
+        }
+        if (len == 4u && strncmp(cursor, "text", 4u) == 0) {
+            mask |= LB_EMIT_TEXT;
+        } else if (len == 3u && strncmp(cursor, "csv", 3u) == 0) {
+            mask |= LB_EMIT_CSV;
+        } else if (len == 4u && strncmp(cursor, "json", 4u) == 0) {
+            mask |= LB_EMIT_JSON;
+        } else if (len == 3u && strncmp(cursor, "all", 3u) == 0) {
+            mask |= (LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON);
+        } else {
+            tty_err("invalid value for --emit: '%s' (expected text, csv, json, or all)", text);
+            return LB_STATUS_INVALID_ARG;
+        }
+        if (*scan == '\0') {
+            break;
+        }
+        cursor = scan + 1;
+    }
+    *mask_out = mask;
+    return LB_STATUS_OK;
+}
+
 lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_result_t *out)
 {
     const char *positionals[2] = {NULL, NULL};
     int positional_count = 0;
     int i = 0;
     bool threads_set = false;
+    bool io_dir_set = false;
+    bool out_dir_set = false;
+    bool emit_set = false;
+    bool dram_scale_set = false;
+    bool repeat_set = false;
+    bool raw_samples_set = false;
 
     if (cfg == NULL || out == NULL || argc < 0 || (argc > 0 && argv == NULL)) {
         return LB_STATUS_INVALID_ARG;
@@ -246,6 +311,10 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
         if (strcmp(arg, "--no-color") == 0) {
             cfg->no_color = true;
             tty_set_no_color(true);
+            continue;
+        }
+        if (strcmp(arg, "--quiet") == 0) {
+            cfg->quiet = true;
             continue;
         }
         if (strcmp(arg, "--csv") == 0) {
@@ -310,7 +379,10 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
 
         if (strcmp(arg, "--cpu") == 0 || strcmp(arg, "--qos") == 0 ||
             strcmp(arg, "--max-mem") == 0 || strcmp(arg, "--batch-ms") == 0 ||
-            strcmp(arg, "--cool-ms") == 0 || strcmp(arg, "--threads") == 0) {
+            strcmp(arg, "--cool-ms") == 0 || strcmp(arg, "--dram-scale") == 0 ||
+            strcmp(arg, "--repeat") == 0 || strcmp(arg, "--raw-samples") == 0 ||
+            strcmp(arg, "--threads") == 0 || strcmp(arg, "--io-dir") == 0 ||
+            strcmp(arg, "--out-dir") == 0 || strcmp(arg, "--emit") == 0) {
             const char *value = NULL;
 
             if (i + 1 >= argc || argv[i + 1] == NULL) {
@@ -336,6 +408,32 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
                 if (parse_u32_option(arg, value, &cfg->batch_ms) != LB_STATUS_OK) {
                     return LB_STATUS_INVALID_ARG;
                 }
+            } else if (strcmp(arg, "--dram-scale") == 0) {
+                if (parse_u32_option(arg, value, &cfg->dram_scale) != LB_STATUS_OK) {
+                    return LB_STATUS_INVALID_ARG;
+                }
+                if (cfg->dram_scale == 0u) {
+                    tty_err("invalid value for --dram-scale: '%s' (must be >= 1)", value);
+                    return LB_STATUS_INVALID_ARG;
+                }
+                dram_scale_set = true;
+            } else if (strcmp(arg, "--repeat") == 0) {
+                if (parse_u32_option(arg, value, &cfg->repeat) != LB_STATUS_OK) {
+                    return LB_STATUS_INVALID_ARG;
+                }
+                if (cfg->repeat == 0u || cfg->repeat > LB_AUTO_MAX_REPEATS) {
+                    tty_err("invalid value for --repeat: '%s' (expected 1..%u)", value,
+                            LB_AUTO_MAX_REPEATS);
+                    return LB_STATUS_INVALID_ARG;
+                }
+                repeat_set = true;
+            } else if (strcmp(arg, "--raw-samples") == 0) {
+                if (value[0] == '\0') {
+                    tty_err("invalid value for --raw-samples: path must not be empty");
+                    return LB_STATUS_INVALID_ARG;
+                }
+                cfg->raw_samples = value;
+                raw_samples_set = true;
             } else if (strcmp(arg, "--threads") == 0) {
                 if (parse_u32_option(arg, value, &cfg->threads) != LB_STATUS_OK) {
                     return LB_STATUS_INVALID_ARG;
@@ -345,6 +443,25 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
                     return LB_STATUS_INVALID_ARG;
                 }
                 threads_set = true;
+            } else if (strcmp(arg, "--io-dir") == 0) {
+                if (value[0] == '\0') {
+                    tty_err("invalid value for --io-dir: path must not be empty");
+                    return LB_STATUS_INVALID_ARG;
+                }
+                cfg->io_dir = value;
+                io_dir_set = true;
+            } else if (strcmp(arg, "--out-dir") == 0) {
+                if (value[0] == '\0') {
+                    tty_err("invalid value for --out-dir: path must not be empty");
+                    return LB_STATUS_INVALID_ARG;
+                }
+                cfg->auto_out_dir = value;
+                out_dir_set = true;
+            } else if (strcmp(arg, "--emit") == 0) {
+                if (parse_emit_option(value, &cfg->auto_emit_mask) != LB_STATUS_OK) {
+                    return LB_STATUS_INVALID_ARG;
+                }
+                emit_set = true;
             } else {
                 if (parse_u32_option(arg, value, &cfg->cool_ms) != LB_STATUS_OK) {
                     return LB_STATUS_INVALID_ARG;
@@ -384,6 +501,50 @@ lb_status_t lb_cli_parse(int argc, char *const *argv, lb_cfg_t *cfg, lb_cli_resu
 
         if (!is_dram_bw && !is_numa_bw) {
             tty_err("--threads is only valid for 'dram bw' and 'numa bw'");
+            return LB_STATUS_INVALID_ARG;
+        }
+    }
+
+    if (io_dir_set && !out->show_help) {
+        const bool is_io = (positionals[0] != NULL && strcmp(positionals[0], "io") == 0);
+
+        if (!is_io) {
+            tty_err("--io-dir is only valid for the 'io' module");
+            return LB_STATUS_INVALID_ARG;
+        }
+    }
+
+    if ((out_dir_set || emit_set) && !out->show_help) {
+        const bool is_auto = (positionals[0] != NULL && strcmp(positionals[0], "auto") == 0);
+
+        if (!is_auto) {
+            tty_err("--out-dir and --emit are only valid for 'auto'");
+            return LB_STATUS_INVALID_ARG;
+        }
+        if (emit_set && !out_dir_set) {
+            tty_err("--emit requires --out-dir");
+            return LB_STATUS_INVALID_ARG;
+        }
+        if (out_dir_set && !emit_set) {
+            cfg->auto_emit_mask = LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON;
+        }
+    }
+
+    if ((repeat_set || raw_samples_set) && !out->show_help) {
+        const bool is_auto = (positionals[0] != NULL && strcmp(positionals[0], "auto") == 0);
+
+        if (!is_auto) {
+            tty_err("--repeat and --raw-samples are only valid for 'auto'");
+            return LB_STATUS_INVALID_ARG;
+        }
+    }
+
+    if (dram_scale_set && !out->show_help) {
+        const bool valid_target = (positionals[0] != NULL && (strcmp(positionals[0], "auto") == 0 ||
+                                                              strcmp(positionals[0], "dram") == 0));
+
+        if (!valid_target) {
+            tty_err("--dram-scale is only valid for 'auto' and 'dram'");
             return LB_STATUS_INVALID_ARG;
         }
     }

@@ -25,7 +25,13 @@
 #define DRAM_BW_MIN_BYTES 4096u
 #define DRAM_BW_REPEATS 3u
 #define DRAM_BW_MAX_THREADS 64u
-#define DRAM_BW_READY_TIMEOUT_NS UINT64_C(5000000000)
+/*
+ * 64 workers can oversubscribe a small host by 4x or more. The old 5 s
+ * deadline occasionally expired under load even though every worker was
+ * healthy. Keep the ceiling generous and let the main thread sleep instead of
+ * spinning, so it cannot starve the workers it is waiting for.
+ */
+#define DRAM_BW_READY_TIMEOUT_NS UINT64_C(30000000000)
 #define DRAM_BW_PATTERN_READ 0u
 #define DRAM_BW_PATTERN_WRITE 1u
 #define DRAM_BW_PATTERN_COPY 2u
@@ -44,19 +50,21 @@
 #define DRAM_ROW_MIN_ROWS 2u
 #define DRAM_ROW_ACCESSES UINT64_C(1048576)
 #define DRAM_ROW_WARMUP UINT64_C(65536)
-#define DRAM_ROW_REPEATS 3u
+#define DRAM_ROW_REPEATS 5u
 
 /* Compact auto mode: fewer accesses and repeats; arenas stay above L3. */
-#define DRAM_FAST_MAX_BYTES (UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024))
+#define DRAM_FAST_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define DRAM_BW_FAST_REPEATS 2u
 #define DRAM_ROW_FAST_ACCESSES UINT64_C(262144)
-#define DRAM_ROW_FAST_REPEATS 2u
+#define DRAM_ROW_FAST_REPEATS 5u
+#define DRAM_ROW_MAX_ACCESSES UINT64_C(1048576)
+#define DRAM_LAT_MAX_ACCESSES UINT64_C(1048576)
 
 /* dram lat: randomized pointer chase above L3, with and without huge pages. */
 #define DRAM_LAT_NODE_BYTES 64u
 #define DRAM_LAT_NODE_PAD (DRAM_LAT_NODE_BYTES - sizeof(lb_chase_node_t))
 #define DRAM_LAT_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
-#define DRAM_LAT_FAST_MAX_BYTES (UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024))
+#define DRAM_LAT_FAST_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define DRAM_LAT_MIN_NODES 1024u
 #define DRAM_LAT_ACCESSES UINT64_C(1048576)
 #define DRAM_LAT_FAST_ACCESSES UINT64_C(262144)
@@ -330,6 +338,7 @@ static lb_status_t dram_bw_mt_measure(dram_bw_ctx_t *ctxs, pal_thread_t **thread
                 status = LB_STATUS_ERROR;
                 goto release;
             }
+            pal_sleep_ms(1u);
         }
     }
 
@@ -431,8 +440,10 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     double mt_read_gibs = 0.0;
     double mt_write_gibs = 0.0;
     double mt_copy_gibs = 0.0;
+    uint32_t dram_scale = LB_BENCH_DEFAULT_DRAM_SCALE;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t repeat = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -440,14 +451,17 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
         return LB_STATUS_INVALID_ARG;
     }
     repeats = cfg->fast ? DRAM_BW_FAST_REPEATS : DRAM_BW_REPEATS;
+    if (cfg->dram_scale > 0u) {
+        dram_scale = cfg->dram_scale;
+    }
     if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
 
     lb_bench_apply_runtime(cfg);
 
-    arena_bytes =
-        lb_bench_arena_cap(cfg, cfg->fast ? DRAM_FAST_MAX_BYTES : DRAM_BW_MAX_BYTES, false);
+    arena_bytes = lb_bench_working_set_bytes(
+        cfg, cfg->fast ? DRAM_FAST_MAX_BYTES : DRAM_BW_MAX_BYTES, dram_scale, false);
     arena_bytes = (arena_bytes / page_size) * page_size;
     if (arena_bytes < DRAM_BW_MIN_BYTES) {
         tty_err("memory budget is too small for dram bw");
@@ -467,6 +481,7 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     }
     words = arena_bytes / sizeof(uint64_t);
     copy_words = copy_bytes / sizeof(uint64_t);
+    lb_passport_mutable()->measurement.dram_bw_arena_bytes = (uint64_t)arena_bytes;
 
     mt_threads = dram_bw_choose_threads(cfg, copy_bytes);
     mt_enabled = mt_threads >= 2u;
@@ -603,7 +618,12 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
                     tty_json_finite(mt_copy_gibs));
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_bw)) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.dram_bw,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    }
     status = LB_STATUS_OK;
 
 cleanup:
@@ -640,13 +660,112 @@ static void dram_row_link_sequence(dram_node_t *nodes, const size_t *order, size
     }
 }
 
-lb_status_t dram_row_run(const lb_cfg_t *cfg)
+/*
+ * Classify the same-row versus cross-row delta. A non-positive delta means the
+ * probe did not observe row-buffer locality at all; a small positive delta is
+ * indistinguishable from normal run-to-run noise. Only a clearly positive
+ * delta may be published as a usable row-buffer signal.
+ */
+void dram_row_delta_quality(double delta_ns, double delta_pct, lb_metric_quality_t *q_out)
 {
+    if (q_out == NULL) {
+        return;
+    }
+    if (delta_ns <= 0.0) {
+        lb_passport_set_quality(q_out, LB_QUALITY_NO_SIGNAL, "non_positive_delta");
+    } else if (delta_pct < 5.0) {
+        lb_passport_set_quality(q_out, LB_QUALITY_NOISY, "small_delta");
+    } else {
+        lb_passport_set_quality(q_out, LB_QUALITY_OK, "measured");
+    }
+}
+
+typedef enum dram_row_pattern_t {
+    LB_DRAM_ROW_PATTERN_SAME = 0,
+    LB_DRAM_ROW_PATTERN_CROSS = 1
+} dram_row_pattern_t;
+
+/*
+ * Measure one row pattern in a private arena. Keeping same-row and cross-row
+ * on separate mappings removes any chance that the link layout, page colouring,
+ * or dirty cache lines left by the first pass bias the second one.
+ */
+static lb_status_t dram_row_measure_pattern(const lb_cfg_t *cfg, size_t row_count,
+                                            size_t node_count, uint64_t accesses, size_t repeats,
+                                            dram_row_pattern_t pattern, uint64_t seed,
+                                            double *samples)
+{
+    const size_t arena_bytes = row_count * DRAM_ROW_BYTES;
     pal_mem_t *arena = NULL;
     dram_node_t *nodes = NULL;
     size_t *order = NULL;
     size_t *row_order = NULL;
     size_t inner[DRAM_ROW_NODES_PER_ROW] = {0u};
+    size_t repeat = 0u;
+    lb_status_t status = LB_STATUS_NOMEM;
+
+    if (samples == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
+    if (arena == NULL) {
+        tty_err("cannot allocate a %zu-byte dram row arena", arena_bytes);
+        return LB_STATUS_NOMEM;
+    }
+    nodes = pal_mem_data(arena);
+    if (nodes == NULL) {
+        goto cleanup;
+    }
+    order = malloc(node_count * sizeof(*order));
+    if (order == NULL) {
+        goto cleanup;
+    }
+
+    if (pattern == LB_DRAM_ROW_PATTERN_SAME) {
+        row_order = malloc(row_count * sizeof(*row_order));
+        if (row_order == NULL) {
+            goto cleanup;
+        }
+        status = util_sattolo_indices(row_order, row_count, seed);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+        status = util_sattolo_indices(inner, DRAM_ROW_NODES_PER_ROW,
+                                      seed ^ UINT64_C(0x517cc1b727220a95));
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+        dram_row_order_same(order, row_order, inner, row_count);
+        dram_row_link_sequence(nodes, order, node_count);
+
+        (void)lb_bench_chase_hops(&nodes[order[0]].head, DRAM_ROW_WARMUP / 4u);
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            samples[repeat] = lb_bench_chase_sample(&nodes[order[0]].head, accesses);
+        }
+    } else {
+        status = lb_bench_link_strided(nodes, node_count, sizeof(*nodes), order, seed);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+
+        (void)lb_bench_chase_hops(&nodes[0].head, DRAM_ROW_WARMUP / 4u);
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            samples[repeat] = lb_bench_chase_sample(&nodes[0].head, accesses);
+        }
+    }
+    lb_bench_cool(cfg);
+    status = LB_STATUS_OK;
+
+cleanup:
+    free(row_order);
+    free(order);
+    pal_mem_free(arena);
+    return status;
+}
+
+lb_status_t dram_row_run(const lb_cfg_t *cfg)
+{
     size_t page_size = 0u;
     size_t arena_bytes = 0u;
     size_t row_count = 0u;
@@ -658,16 +777,21 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     double delta_ns = 0.0;
     double delta_pct = 0.0;
     uint64_t accesses = 0u;
+    uint64_t order_seed = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
-    size_t repeat = 0u;
+    double drift = 0.0;
+    bool cross_first = false;
     lb_status_t status = LB_STATUS_NOMEM;
 
     if (cfg == NULL) {
         return LB_STATUS_INVALID_ARG;
     }
     accesses = cfg->fast ? DRAM_ROW_FAST_ACCESSES : DRAM_ROW_ACCESSES;
-    repeats = cfg->fast ? DRAM_ROW_FAST_REPEATS : DRAM_ROW_REPEATS;
+    repeats = DRAM_ROW_REPEATS;
+    if (cfg->fast) {
+        repeats = DRAM_ROW_FAST_REPEATS;
+    }
     if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
@@ -679,11 +803,13 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     lb_bench_apply_runtime(cfg);
 
     /*
-     * Fill the whole arena with 4 KiB rows even when the OS page is 16 KiB.
-     * Dividing by page_size here would leave three quarters of the arena
-     * unused on Apple Silicon and shrink the working set into L2/SLC.
+     * Fill the whole arena with 4 KiB rows even when the OS page is 16 KiB,
+     * and scale to 3x L3 so rounding stays above the 2x L3 validity boundary.
      */
-    arena_bytes = lb_bench_arena_cap(cfg, DRAM_ROW_MAX_BYTES, true);
+    {
+        const uint32_t row_scale = (cfg->dram_scale > 0u) ? cfg->dram_scale : 3u;
+        arena_bytes = lb_bench_working_set_bytes(cfg, DRAM_ROW_MAX_BYTES, row_scale, true);
+    }
     arena_bytes = (arena_bytes / page_size) * page_size;
     row_count = arena_bytes / DRAM_ROW_BYTES;
     if (row_count < DRAM_ROW_MIN_ROWS) {
@@ -692,24 +818,12 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     }
     node_count = row_count * (size_t)DRAM_ROW_NODES_PER_ROW;
     arena_bytes = row_count * DRAM_ROW_BYTES;
-    if (accesses < (uint64_t)node_count) {
+    lb_passport_mutable()->measurement.dram_row_arena_bytes = (uint64_t)arena_bytes;
+    if (!cfg->fast && accesses < (uint64_t)node_count) {
         accesses = (uint64_t)node_count;
-    }
-
-    arena = pal_mem_alloc(arena_bytes, lb_bench_arena_flags(cfg));
-    if (arena == NULL) {
-        tty_err("cannot allocate a %zu-byte dram row arena", arena_bytes);
-        goto cleanup;
-    }
-    nodes = pal_mem_data(arena);
-    if (nodes == NULL) {
-        goto cleanup;
-    }
-
-    order = malloc(node_count * sizeof(*order));
-    row_order = malloc(row_count * sizeof(*row_order));
-    if (order == NULL || row_order == NULL) {
-        goto cleanup;
+        if (accesses > DRAM_ROW_MAX_ACCESSES) {
+            accesses = DRAM_ROW_MAX_ACCESSES;
+        }
     }
 
     {
@@ -717,10 +831,11 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
 
         (void)tty_format_bytes((uint64_t)arena_bytes, human, sizeof(human));
         tty_section(cfg, "DRAM row locality");
-        tty_kv(cfg, "Arena", "%s", human);
+        tty_kv(cfg, "Arena", "%s (one private arena per pattern)", human);
         tty_kv(cfg, "Rows / nodes", "%zu / %zu", row_count, node_count);
         tty_kv(cfg, "Row / node stride", "%u / %u bytes", DRAM_ROW_BYTES, DRAM_ROW_NODE_BYTES);
         tty_kv(cfg, "Accesses / repeats", "%" PRIu64 " / %zu", accesses, repeats);
+        tty_kv(cfg, "THP", cfg->no_thp ? "off" : "on");
     }
     tty_blank(cfg);
     tty_header(cfg, "  %-10s %14s", "Pattern", "ns/access");
@@ -728,36 +843,42 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
-    /* same-row: sixteen random nodes inside a row, then a random row jump. */
-    status = util_sattolo_indices(row_order, row_count, UINT64_C(0x6a09e667f3bcc909));
-    if (status != LB_STATUS_OK) {
-        goto cleanup;
-    }
-    status = util_sattolo_indices(inner, DRAM_ROW_NODES_PER_ROW, UINT64_C(0xbb67ae8584caa73b));
-    if (status != LB_STATUS_OK) {
-        goto cleanup;
-    }
-    dram_row_order_same(order, row_order, inner, row_count);
-    dram_row_link_sequence(nodes, order, node_count);
+    /*
+     * Randomise which pattern runs first. A fixed same-then-cross order lets
+     * the first pass warm the page tables and prefetchers for the second one,
+     * which is a plausible source of the negative deltas seen on ARM64.
+     */
+    order_seed = pal_now_ns() ^ UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)(uintptr_t)cfg;
+    cross_first = (order_seed & 1u) != 0u;
+    tty_kv(cfg, "Order", "%s first", cross_first ? "cross-row" : "same-row");
 
-    (void)lb_bench_chase_hops(&nodes[order[0]].head, DRAM_ROW_WARMUP / 4u);
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        same_samples[repeat] = lb_bench_chase_sample(&nodes[order[0]].head, accesses);
+    if (cross_first) {
+        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
+                                          LB_DRAM_ROW_PATTERN_CROSS,
+                                          order_seed ^ UINT64_C(0x3c6ef372fe94f82b), cross_samples);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
+                                          LB_DRAM_ROW_PATTERN_SAME,
+                                          order_seed ^ UINT64_C(0x6a09e667f3bcc909), same_samples);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+    } else {
+        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
+                                          LB_DRAM_ROW_PATTERN_SAME,
+                                          order_seed ^ UINT64_C(0x6a09e667f3bcc909), same_samples);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
+        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
+                                          LB_DRAM_ROW_PATTERN_CROSS,
+                                          order_seed ^ UINT64_C(0x3c6ef372fe94f82b), cross_samples);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
+        }
     }
-    lb_bench_cool(cfg);
-
-    /* cross-row: one global Sattolo cycle over the same nodes. */
-    status = lb_bench_link_strided(nodes, node_count, sizeof(*nodes), order,
-                                   UINT64_C(0x3c6ef372fe94f82b));
-    if (status != LB_STATUS_OK) {
-        goto cleanup;
-    }
-
-    (void)lb_bench_chase_hops(&nodes[0].head, DRAM_ROW_WARMUP / 4u);
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        cross_samples[repeat] = lb_bench_chase_sample(&nodes[0].head, accesses);
-    }
-    lb_bench_cool(cfg);
 
     same_ns = stats_percentile(same_samples, repeats, STATS_NOISE_PERCENTILE);
     cross_ns = stats_percentile(cross_samples, repeats, STATS_NOISE_PERCENTILE);
@@ -782,13 +903,22 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
                     tty_json_finite(delta_pct));
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_row)) {
+        lb_metric_quality_t delta_quality = {0};
+
+        dram_row_delta_quality(delta_ns, delta_pct, &delta_quality);
+        if (delta_quality.status == LB_QUALITY_OK && drift < -10.0) {
+            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, LB_QUALITY_NOISY,
+                                    "dvfs_drift");
+        } else {
+            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, delta_quality.status,
+                                    delta_quality.reason);
+        }
+    }
     status = LB_STATUS_OK;
 
 cleanup:
-    free(row_order);
-    free(order);
-    pal_mem_free(arena);
     return status;
 }
 
@@ -839,9 +969,12 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     size_t arena_bytes = 0u;
     size_t node_count = 0u;
     uint64_t accesses = 0u;
+    uint64_t effective_accesses = 0u;
     uint64_t warmup = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
+    uint32_t dram_scale = LB_BENCH_DEFAULT_DRAM_SCALE;
     double thp_ns = 0.0;
     double no_thp_ns = 0.0;
     double delta_ns = 0.0;
@@ -857,14 +990,17 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     accesses = cfg->fast ? DRAM_LAT_FAST_ACCESSES : DRAM_LAT_ACCESSES;
     warmup = cfg->fast ? DRAM_LAT_FAST_WARMUP : DRAM_LAT_WARMUP;
     repeats = cfg->fast ? DRAM_LAT_FAST_REPEATS : DRAM_LAT_REPEATS;
+    if (cfg->dram_scale > 0u) {
+        dram_scale = cfg->dram_scale;
+    }
     if (!lb_bench_require_page_size(&page_size)) {
         return LB_STATUS_UNSUPPORTED;
     }
 
     lb_bench_apply_runtime(cfg);
 
-    arena_bytes =
-        lb_bench_arena_cap(cfg, cfg->fast ? DRAM_LAT_FAST_MAX_BYTES : DRAM_LAT_MAX_BYTES, true);
+    arena_bytes = lb_bench_working_set_bytes(
+        cfg, cfg->fast ? DRAM_LAT_FAST_MAX_BYTES : DRAM_LAT_MAX_BYTES, dram_scale, true);
     arena_bytes = (arena_bytes / page_size) * page_size;
     node_count = arena_bytes / DRAM_LAT_NODE_BYTES;
     if (node_count < DRAM_LAT_MIN_NODES) {
@@ -872,8 +1008,17 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
         return LB_STATUS_NOMEM;
     }
     arena_bytes = node_count * DRAM_LAT_NODE_BYTES;
-    const uint64_t effective_accesses =
-        (accesses < (uint64_t)node_count) ? (uint64_t)node_count : accesses;
+    lb_passport_mutable()->measurement.dram_lat_arena_bytes = (uint64_t)arena_bytes;
+    /*
+     * Link-init touches every node in the arena; keep timed hops bounded so a
+     * multi-GiB working set on a large-L3 host does not stall auto for tens
+     * of seconds.
+     */
+    effective_accesses = accesses;
+    if (!cfg->fast && effective_accesses < (uint64_t)node_count &&
+        (uint64_t)node_count <= DRAM_LAT_MAX_ACCESSES) {
+        effective_accesses = (uint64_t)node_count;
+    }
 
     order = malloc(node_count * sizeof(*order));
     if (order == NULL) {
@@ -964,7 +1109,12 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
                     tty_json_finite(delta_ns));
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.ram)) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.ram,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    }
     status = LB_STATUS_OK;
 
 cleanup:

@@ -19,7 +19,7 @@ SPDX_LICENSE ?= GPL-3.0
 
 UNAME_S := $(shell uname -s)
 
-VERSION ?= 0.3.1
+VERSION ?= 0.4.0
 CPPFLAGS ?=
 override CPPFLAGS += -DLB_VERSION=\"$(VERSION)\"
 LDFLAGS ?=
@@ -56,7 +56,8 @@ CORE_SRCS := src/core/main.c src/core/cli.c src/core/stats.c src/core/tty.c \
 BENCH_SRCS := src/bench/bench_common.c src/bench/bench_sys.c src/bench/bench_mem.c \
 	src/bench/bench_tlb.c src/bench/bench_core.c src/bench/bench_branch.c \
 	src/bench/bench_rsb.c src/bench/bench_dram.c src/bench/bench_topo.c \
-	src/bench/bench_os.c src/bench/bench_numa.c
+	src/bench/bench_os.c src/bench/bench_ipc.c src/bench/bench_io.c \
+	src/bench/bench_numa.c
 
 SRCS := $(CORE_SRCS) $(BENCH_SRCS)
 SRCS += $(PLATFORM_SRCS)
@@ -192,6 +193,12 @@ test: $(BIN) $(TEST_BINS)
 	@./$(BIN) selftest
 	@echo "RUN ./$(BIN) selftest --no-timing"
 	@./$(BIN) selftest --no-timing
+	@echo "RUN tools/perf/test_profile.sh"
+	@bash tools/perf/test_profile.sh
+	@echo "RUN tools/verify/test_quality_summary.sh"
+	@bash tools/verify/test_quality_summary.sh
+	@echo "RUN tools/perf/test_budget.sh"
+	@bash tools/perf/test_budget.sh
 
 leaks: $(LEAKS_BIN) $(LEAKS_TEST_BINS)
 	@set -e; \

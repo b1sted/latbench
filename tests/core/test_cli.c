@@ -74,7 +74,18 @@ static void test_valid_flags(void)
     };
     const char *const numa_args[] = {"latbench", "numa", "bw", "--threads", "4"};
     const char *const json_args[] = {"latbench", "auto", "--json"};
+    const char *const emit_args[] = {"latbench", "auto",   "--out-dir",
+                                     "/tmp",     "--emit", "text,csv,json"};
+    const char *const out_dir_default[] = {"latbench", "auto", "--out-dir", "/tmp"};
+    const char *const dram_scale_args[] = {"latbench", "auto", "--dram-scale", "6"};
+    const char *const repeat_args[] = {"latbench", "auto",          "--repeat",
+                                       "3",        "--raw-samples", "raw.csv"};
+    const char *const quiet_args[] = {"latbench", "auto", "--quiet"};
     const char *const ctx_args[] = {"latbench", "os", "ctx", "--mode", "proc"};
+    const char *const io_args[] = {"latbench", "io", "read", "--io-dir", "/tmp"};
+    const char *const io_help_args[] = {"latbench", "io", "--io-dir", "/tmp", "--help"};
+    const char *const ipc_sync_args[] = {"latbench", "ipc", "sync"};
+    const char *const ipc_msg_args[] = {"latbench", "ipc", "msg"};
     const char *const help_args[] = {"latbench", "--help", "--no-color"};
     const char *const ver_args[] = {"latbench", "-V"};
 
@@ -99,11 +110,69 @@ static void test_valid_flags(void)
                "auto --json succeeds");
     check_true(cfg.json && !cfg.csv, "--json sets json flag without csv");
 
+    check_true(parse_list(emit_args, (int)(sizeof(emit_args) / sizeof(emit_args[0])), &cfg, &res) ==
+                   LB_STATUS_OK,
+               "auto --out-dir /tmp --emit text,csv,json succeeds");
+    check_true(cfg.auto_out_dir != NULL && strcmp(cfg.auto_out_dir, "/tmp") == 0 &&
+                   cfg.auto_emit_mask == (LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON),
+               "--out-dir and --emit populate cfg");
+
+    check_true(parse_list(out_dir_default,
+                          (int)(sizeof(out_dir_default) / sizeof(out_dir_default[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "auto --out-dir without --emit succeeds");
+    check_true(cfg.auto_emit_mask == (LB_EMIT_TEXT | LB_EMIT_CSV | LB_EMIT_JSON),
+               "--out-dir defaults to all formats");
+
+    check_true(parse_list(dram_scale_args,
+                          (int)(sizeof(dram_scale_args) / sizeof(dram_scale_args[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "auto --dram-scale 6 succeeds");
+    check_true(cfg.dram_scale == 6u, "--dram-scale stores multiplier");
+
+    check_true(parse_list(repeat_args, (int)(sizeof(repeat_args) / sizeof(repeat_args[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "auto --repeat 3 --raw-samples raw.csv succeeds");
+    check_true(cfg.repeat == 3u && cfg.raw_samples != NULL &&
+                   strcmp(cfg.raw_samples, "raw.csv") == 0,
+               "--repeat and --raw-samples populate cfg");
+
+    check_true(parse_list(quiet_args, (int)(sizeof(quiet_args) / sizeof(quiet_args[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "auto --quiet succeeds");
+    check_true(cfg.quiet, "--quiet sets the quiet flag");
+
     check_true(parse_list(ctx_args, (int)(sizeof(ctx_args) / sizeof(ctx_args[0])), &cfg, &res) ==
                    LB_STATUS_OK,
                "os ctx --mode proc succeeds");
     check_true(res.mode_set && !res.mode_is_topo && cfg.os_ctx_mode == LB_OS_CTX_PROC,
                "--mode proc updates os_ctx_mode");
+
+    check_true(parse_list(io_args, (int)(sizeof(io_args) / sizeof(io_args[0])), &cfg, &res) ==
+                   LB_STATUS_OK,
+               "io read --io-dir /tmp succeeds");
+    check_true(strcmp(res.module_name, "io") == 0 && strcmp(res.subtest_name, "read") == 0,
+               "io read positional names are recorded");
+    check_true(cfg.io_dir != NULL && strcmp(cfg.io_dir, "/tmp") == 0,
+               "--io-dir stores the probe directory");
+
+    check_true(parse_list(io_help_args, (int)(sizeof(io_help_args) / sizeof(io_help_args[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "io --io-dir /tmp --help succeeds");
+    check_true(res.show_help && cfg.io_dir != NULL && strcmp(cfg.io_dir, "/tmp") == 0,
+               "--help keeps scanning and records --io-dir");
+
+    check_true(parse_list(ipc_sync_args, (int)(sizeof(ipc_sync_args) / sizeof(ipc_sync_args[0])),
+                          &cfg, &res) == LB_STATUS_OK,
+               "ipc sync succeeds");
+    check_true(strcmp(res.module_name, "ipc") == 0 && strcmp(res.subtest_name, "sync") == 0,
+               "ipc sync positional names are recorded");
+
+    check_true(parse_list(ipc_msg_args, (int)(sizeof(ipc_msg_args) / sizeof(ipc_msg_args[0])), &cfg,
+                          &res) == LB_STATUS_OK,
+               "ipc msg succeeds");
+    check_true(strcmp(res.module_name, "ipc") == 0 && strcmp(res.subtest_name, "msg") == 0,
+               "ipc msg positional names are recorded");
 
     check_true(parse_list(help_args, (int)(sizeof(help_args) / sizeof(help_args[0])), &cfg, &res) ==
                    LB_STATUS_OK,
@@ -130,8 +199,25 @@ static void test_invalid_flags(void)
     const char *const bad_threads_zero[] = {"latbench", "dram", "bw", "--threads", "0"};
     const char *const bad_threads_scope[] = {"latbench", "mem", "size", "--threads", "2"};
     const char *const bad_threads_numa[] = {"latbench", "numa", "dist", "--threads", "2"};
+    const char *const bad_io_dir_missing[] = {"latbench", "io", "read", "--io-dir"};
+    const char *const bad_io_dir_empty[] = {"latbench", "io", "read", "--io-dir", ""};
+    const char *const bad_io_dir_scope_mem[] = {"latbench", "mem", "size", "--io-dir", "/tmp"};
+    const char *const bad_io_dir_scope_auto[] = {"latbench", "auto", "--io-dir", "/tmp"};
+    const char *const bad_ipc_threads[] = {"latbench", "ipc", "sync", "--threads", "2"};
+    const char *const bad_io_mode[] = {"latbench", "io", "read", "--mode", "cas"};
     const char *const bad_csv_json[] = {"latbench", "auto", "--csv", "--json"};
     const char *const bad_extra_pos[] = {"latbench", "sys", "info", "extra"};
+    const char *const bad_emit_no_dir[] = {"latbench", "auto", "--emit", "csv"};
+    const char *const bad_emit_bad_val[] = {"latbench", "auto",   "--out-dir",
+                                            "/tmp",     "--emit", "xml"};
+    const char *const bad_out_dir_scope[] = {"latbench", "sys", "info", "--out-dir", "/tmp"};
+    const char *const bad_out_dir_empty[] = {"latbench", "auto", "--out-dir", ""};
+    const char *const bad_dram_scale_zero[] = {"latbench", "auto", "--dram-scale", "0"};
+    const char *const bad_dram_scale_scope[] = {"latbench", "sys", "info", "--dram-scale", "4"};
+    const char *const bad_repeat_zero[] = {"latbench", "auto", "--repeat", "0"};
+    const char *const bad_repeat_huge[] = {"latbench", "auto", "--repeat", "65"};
+    const char *const bad_repeat_scope[] = {"latbench", "sys", "info", "--repeat", "3"};
+    const char *const bad_raw_empty[] = {"latbench", "auto", "--raw-samples", ""};
     char dummy_arg[] = "latbench";
     char *dummy_argv[1] = {NULL};
     FILE *err_file = NULL;
@@ -157,10 +243,44 @@ static void test_invalid_flags(void)
                "--threads outside dram bw is rejected");
     check_true(parse_list(bad_threads_numa, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "--threads on numa dist is rejected");
+    check_true(parse_list(bad_io_dir_missing, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--io-dir without a value is rejected");
+    check_true(parse_list(bad_io_dir_empty, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--io-dir with an empty path is rejected");
+    check_true(parse_list(bad_io_dir_scope_mem, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--io-dir outside the io module is rejected");
+    check_true(parse_list(bad_io_dir_scope_auto, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--io-dir on auto is rejected");
+    check_true(parse_list(bad_ipc_threads, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--threads on ipc sync is rejected");
+    check_true(parse_list(bad_io_mode, 5, &cfg, &res) == LB_STATUS_OK,
+               "io read --mode cas parses for the mode validator");
+    check_true(!lb_cli_mode_valid(res.module_name, res.subtest_name, res.mode_is_topo),
+               "io read --mode cas is rejected by the mode check");
     check_true(parse_list(bad_csv_json, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "--csv and --json together are rejected");
     check_true(parse_list(bad_extra_pos, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
                "third positional argument is rejected");
+    check_true(parse_list(bad_emit_no_dir, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--emit without --out-dir is rejected");
+    check_true(parse_list(bad_emit_bad_val, 6, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--emit with unknown format is rejected");
+    check_true(parse_list(bad_out_dir_scope, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--out-dir outside auto is rejected");
+    check_true(parse_list(bad_out_dir_empty, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--out-dir with empty path is rejected");
+    check_true(parse_list(bad_dram_scale_zero, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--dram-scale 0 is rejected");
+    check_true(parse_list(bad_dram_scale_scope, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--dram-scale outside auto/dram is rejected");
+    check_true(parse_list(bad_repeat_zero, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--repeat 0 is rejected");
+    check_true(parse_list(bad_repeat_huge, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--repeat > 64 is rejected");
+    check_true(parse_list(bad_repeat_scope, 5, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--repeat outside auto is rejected");
+    check_true(parse_list(bad_raw_empty, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--raw-samples with empty path is rejected");
 
     check_true(lb_cli_parse(1, NULL, &cfg, &res) == LB_STATUS_INVALID_ARG, "NULL argv is rejected");
     check_true(lb_cli_parse(1, dummy_argv, NULL, &res) == LB_STATUS_INVALID_ARG,
@@ -186,6 +306,8 @@ static void test_lookup_and_modes(void)
     const lb_module_t *sys = lb_cli_find_module("sys");
     const lb_module_t *core = lb_cli_find_module("core");
     const lb_module_t *os = lb_cli_find_module("os");
+    const lb_module_t *ipc = lb_cli_find_module("ipc");
+    const lb_module_t *io = lb_cli_find_module("io");
     const lb_module_t *numa = lb_cli_find_module("numa");
 
     check_true(dram != NULL && bw != NULL && bw->run != NULL,
@@ -195,6 +317,12 @@ static void test_lookup_and_modes(void)
     check_true(lb_cli_find_subtest(mem, "l1i") != NULL, "mem module exposes l1i subtest");
     check_true(lb_cli_find_subtest(core, "op") != NULL, "core module exposes op subtest");
     check_true(lb_cli_find_subtest(core, "rob") != NULL, "core module exposes rob subtest");
+    check_true(ipc != NULL && lb_cli_find_subtest(ipc, "sync") != NULL &&
+                   lb_cli_find_subtest(ipc, "msg") != NULL,
+               "ipc module exposes sync and msg subtests");
+    check_true(io != NULL && lb_cli_find_subtest(io, "read") != NULL &&
+                   lb_cli_find_subtest(io, "fsync") != NULL,
+               "io module exposes read and fsync subtests");
     check_true(numa != NULL && lb_cli_find_subtest(numa, "dist") != NULL &&
                    lb_cli_find_subtest(numa, "bw") != NULL,
                "numa module exposes dist and bw subtests");

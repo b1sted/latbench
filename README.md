@@ -50,7 +50,9 @@ Dependency-free latency and microarchitecture benchmarking tool written in stric
 - **`topo`**: L1 atomics (`fetch_add`, `fence_seq`), the false-sharing (coherence line) boundary, and a core-to-core latency matrix (RTT/2) through CAS and flag ping-pong, using `pal_cpu_list()` and best-of-five batches per pair.
 - **`numa`**: Local versus cross-node NUMA memory latency (`numa dist`) and bandwidth (`numa bw`, with `--threads`), implemented directly over Linux syscalls (`mbind`, `set_mempolicy`, `getcpu`) without `libnuma`; skipped gracefully on single-node hosts, restricted containers, and macOS.
 - **`os`**: vDSO versus `sys_write` overhead, thread and process context switches (pipes), scheduler wakeup (`mutex+cond`), TLB shootdown (`mprotect`), `fork()`, `SIGUSR1` delivery, `nanosleep` overshoot, scheduler preemption jitter (`os sched`), and, on Linux only, swap-in latency via `/proc/swaps` and `MADV_PAGEOUT` (`os swap`, not part of `auto`).
-- **`auto`**: Runs the full cycle of 33 key probes and prints a single `Passport:` card, a `--csv` table, or a structured `--json` document. Transparent huge pages are enabled automatically when the kernel supports them and neither `--thp` nor `--no-thp` was given.
+- **`ipc`**: Uncontended and contended synchronization costs for `pthread_mutex`, POSIX semaphores, and the platform fast path (futex on Linux, `os_unfair_lock` on macOS) in `ipc sync`; pipe latency and throughput for 1 B, 4 KiB, and 64 KiB messages, plus shared-memory/eventfd transport when available, in `ipc msg`.
+- **`io`**: Direct and cached 4 KiB random-read latency (`io read`), and `fsync`, `fdatasync`/`F_FULLFSYNC`, and timed 4 KiB `pwrite` durability costs (`io fsync`) on a temporary probe file, with `--io-dir` to select the target filesystem.
+- **`auto`**: Runs the full cycle of 33 key probes and prints a single `Passport:` card, a `--csv` table, or a structured `--json` document. Transparent huge pages are enabled automatically when the kernel supports them and neither `--thp` nor `--no-thp` was given. IPC and I/O probes are intentionally excluded from `auto`.
 - **Zero bloat**: Clean ISO C99, no external dependencies, and an isolated platform abstraction layer (PAL).
 
 ## Architecture
@@ -61,11 +63,11 @@ The code is split into a portable engine, benchmark modules, and a thin platform
 include/            Public headers shared across core, bench, and PAL
   pal/              Platform abstraction and compiler primitive interfaces
 src/core/           Portable engine: CLI, stats, step detector, TTY plots, main
-src/bench/          Benchmark suites (sys, mem, tlb, core, branch, dram, topo, os)
+src/bench/          Benchmark suites (sys, mem, tlb, core, branch, dram, topo, os, ipc, io)
 src/platform/       Platform implementations
-  pal_posix.c       POSIX.1-2008 fallbacks (threads, pipes, signals, mappings)
-  pal_linux.c       Linux/Android specifics (affinity, THP, /proc, MADV_PAGEOUT)
-  pal_macos.c       macOS specifics (mach_absolute_time, QoS, sysctl)
+  pal_posix.c       POSIX.1-2008 fallbacks (threads, pipes, signals, mappings, IPC, I/O probes)
+  pal_linux.c       Linux/Android specifics (affinity, THP, /proc, futex, MADV_PAGEOUT)
+  pal_macos.c       macOS specifics (mach_absolute_time, QoS, sysctl, unfair locks, POSIX sem)
   pal_internal.h    Private pal_mem and pal_thread layouts shared by the above
 tests/              Unit, integration, and optimizer self-tests
 ```
@@ -153,8 +155,42 @@ Passport:
 
 Run `latbench <module> <subtest>` for the full per-probe output, or add
 `--csv` or `--json` to `auto` (mutually exclusive) to emit machine-readable
-records on `stdout`. The passport includes `l1d_ns`, `l1i_ns`, `l2_ns`, `l3_ns`, and `ram_ns`
+records on `stdout`. Use `auto --out-dir <dir> [--emit text,csv,json]` to write
+all selected formats from one measurement run; the files share the same
+`run_id`. The passport includes `l1d_ns`, `l1i_ns`, `l2_ns`, `l3_ns`, and `ram_ns`
 alongside the capacity, bandwidth, branch, topology, and OS metrics.
+
+### Measurement caveats on mobile and embedded hosts
+
+Some results depend on the host more than on the code. `latbench` marks such
+values with `invalid:` or `noisy:` reasons instead of silently reporting a
+plausible-looking number, and `auto --json` carries the same flags in its
+`quality` object.
+
+- **Heterogeneous Android (big.LITTLE)**: an unpinned `auto` run can migrate
+  between cores with different cache sizes and DVFS states. The cache sweep
+  then mixes plateaus and may collapse L1d/L2 to a few KiB even on a fast
+  phone. Pin the worker to one core before trusting capacity, bandwidth, or
+  RAM-latency figures:
+
+  ```bash
+  ./latbench auto --cpu 7 --repeat 5
+  ```
+
+  The Android quality policy therefore gates only `syscall` and `ctx`; cache,
+  RAM, and DRAM metrics stay visible as advisory. Use the same `--cpu` for
+  before/after comparisons.
+- **Small embedded boards**: on the Luckfox Pico Plus (33 MiB RAM) the default
+  arena is smaller than the 8 MiB floor required by `L3`, `ROB`, `RAM lat`, and
+  row-conflict probes, so those lines report
+  `invalid: arena_too_small`. L1d/L2, TLB, branch, and OS probes remain valid;
+  topology probes are skipped on single-CPU boards. Raise `--max-mem` only when
+  the board has enough free RAM.
+- **x86 advisory metrics**: `L1i` can be `not detected` when a µop cache or
+  prefetcher hides the L1i plateau (common on Zen 4), `ROB` can report
+  `unsupported (no_rob_cliff)` on cores whose ROB is hard to saturate (for
+  example Raptor Lake), and `BTB` can be noisy. These are advisory; the stable
+  cache, RAM, and DRAM metrics still gate in the verification harnesses.
 
 ## Supported Platforms
 
@@ -168,8 +204,12 @@ out of the box:
 - **Linux**: x86_64, ARM64, ARMv7, and RISC-V 64. Standalone archives are
   statically linked through `STATIC=1` and do not depend on the host glibc
   version.
-- **Android**: Termux on `aarch64`, `armv7`, and `x86_64`.
+- **Android**: Termux on `aarch64`, `armv7`, and `x86_64`. On big.LITTLE
+  phones, pin `auto` with `--cpu` before comparing cache or RAM figures; see
+  [measurement caveats](#measurement-caveats-on-mobile-and-embedded-hosts).
 - **Embedded**: tested on the Luckfox Pico Plus (ARMv7, uClibc, 33 MiB RAM).
+  Probes whose arena floor exceeds the available RAM are reported as invalid
+  instead of returning a guessed value.
 
 ## Installation
 
@@ -250,13 +290,13 @@ it locally:
 
 ```bash
 # Debian / Ubuntu
-sudo apt install ./latbench_0.3.1_*.deb
+sudo apt install ./latbench_0.4.0_*.deb
 
 # Fedora / RHEL / openSUSE
-sudo dnf install ./latbench-0.3.1.*.rpm
+sudo dnf install ./latbench-0.4.0.*.rpm
 
 # Arch Linux
-sudo pacman -U ./latbench-0.3.1-*.pkg.tar.zst
+sudo pacman -U ./latbench-0.4.0-*.pkg.tar.zst
 ```
 
 </details>
@@ -286,7 +326,7 @@ confused with the native Linux packages, while the installed package name is
 `latbench`:
 
 ```bash
-pkg install ./latbench-termux_0.3.1_*.deb
+pkg install ./latbench-termux_0.4.0_*.deb
 ```
 
 </details>
@@ -353,6 +393,12 @@ make stack-usage    # emit -fstack-usage reports for budget.sh
 make prof           # -O2 -g profiling binary in build/bin/latbench-prof
 ```
 
+The reference formatter is **clang-format 18.1.3**. Newer releases (23.x) wrap
+the `AUTO_DESC` initializer in `src/core/auto.c` differently from 18.x; that
+block is pinned with `clang-format off` and carries a comment explaining why.
+With the pin in place, both 18.1.3 and 23.1.5 pass `make format-check`. See
+[`tools/README.md`](tools/README.md#clang-format-version) for the details.
+
 Override the version at build time with `make VERSION=<version>`; release
 builds derive it from the Git tag.
 
@@ -374,13 +420,20 @@ The full option list:
 | `--batch-ms <ms>` | Measurement batch duration (default: 20). |
 | `--cool-ms <ms>` | Cool-down between batches (default: 0). |
 | `--no-thp` / `--thp` | Avoid or allow transparent huge pages. The standalone default is `--no-thp`; `auto` enables THP when the kernel reports `always` or `madvise` and neither flag was given explicitly. |
+| `--dram-scale <n>` | Working-set multiplier over the advisory LLC hint for `dram` and `auto` (default: `4`). |
 | `--threads <n>` | Worker threads for `dram bw` and `numa bw` (default: auto, one per available CPU; capped at 64 and by the minimum slice size). |
+| `--io-dir <path>` | Directory used for the `io read` and `io fsync` probe files (default: `TMPDIR`, then `/tmp`). |
+| `--out-dir <dir>` | `auto` only: write `auto.txt`, `auto.csv`, and `auto.json` from one run into `<dir>`. |
+| `--emit <list>` | `auto` only with `--out-dir`: comma-separated `text`, `csv`, `json`, or `all` (default: all). |
+| `--repeat <n>` | `auto` only: repeat the full profile `n` times (`1..64`) and aggregate median + min/p10/p50/p90/max uncertainty. |
+| `--raw-samples <path>` | `auto` only: write per-repeat metric values as CSV to `<path>`. |
 | `--no-timing` | Skip the hardware ratio thresholds in `selftest` (for emulators and very noisy hosts). Only valid for `selftest`. |
 | `--write` | Modify words during the memory size walk (dirty write-back). |
 | `--long` | Extend the `sys throttle` duration to 10 seconds. |
 | `--mode <mode>` | Handoff/switch mode: `cas`/`flag` for `topo pingpong`, `thread`/`proc` for `os ctx`. |
 | `--csv` | Emit CSV to `stdout`; diagnostics go to `stderr`. |
 | `--json` | Emit JSON to `stdout`; diagnostics go to `stderr` (mutually exclusive with `--csv`). |
+| `--quiet` | Suppress informational output. |
 | `--no-color` | Disable color output. |
 | `-h`, `--help` | Display help and exit. |
 | `-V`, `--version` | Output version information and exit. |
@@ -389,7 +442,7 @@ The full option list:
 
 ```bash
 ./build/bin/latbench -V
-# latbench v0.3.1 (x86_64)
+# latbench v0.4.0 (x86_64)
 ```
 
 `make test` runs the unit tests and then executes `./build/bin/latbench selftest`
@@ -407,56 +460,66 @@ the git-ignored `results/` directory:
 
 | Harness | Purpose |
 | --- | --- |
-| `tools/verify/linux.sh` | Full Linux build/test matrix, CLI contract, every probe, CPU clusters, NUMA checks, and resource budgets. |
+| `tools/verify/linux.sh` | `smoke`/`full` Linux verification: build/test matrix, CLI contract, every probe, CPU clusters, NUMA checks, IPC stress, I/O comparison, perf probes/stability, and resource budgets. |
+| `tools/verify/macos.sh` | `smoke`/`full` macOS (Apple Silicon) verification with BSD `script` PTY checks, ASan+UBSan, macOS IPC/I/O assertions, stress, perf probes/stability, and resource budgets. |
 | `tools/perf/budget.sh` | Deterministic resource ceilings: binary size, stack usage, `auto` RSS/runtime, and DRAM workers. |
 | `tools/perf/profile.sh` | Developer-only `perf`/`stat`/Massif profiles for the `-O2 -g` profiling binary. |
 | `tools/verify/fake-numa.sh` | Synthetic 2- and 4-node NUMA topologies under QEMU, including seccomp and single-node pinning edges. |
-| `tools/verify/riscv64.sh` | Smoke, live-calibration, and full-verification profiles used by the manual RISC-V workflows. |
+| `tools/verify/riscv64.sh` | Standalone smoke, live-calibration, and full-verification profiles for RISC-V hosts. |
 | `tools/luckfox/build.sh` | Static ARMv7/uClibc cross-build bundle for the Luckfox Pico Plus. |
 | `tools/luckfox/run-remote.sh` | Upload the bundle and run the complete suite on the board over SSH. |
 
 See [`tools/README.md`](tools/README.md) for requirements and usage.
 
-The manual `RISC-V 64 Live Calibration` workflow (`riscv64.yml`) runs the same
-strict build and tests on RISE RISC-V Runners (`ubuntu-24.04-riscv`). It can
-optionally execute `make leaks`, a live `auto` calibration (human-readable and
-CSV), and standalone `mem line`, `dram lat`, `dram bw`, `topo pingpong`, and
-`os swap` probes, then uploads the host environment, passport CSV, and text
-logs as build artifacts.
+The host harnesses write a quality policy block to `summary.log`. It counts
+`noisy`, `suspect`, and `not_detected` flags, but only gates the metrics that
+are expected to be stable on the current architecture: coherence line, L1d,
+and L2 on amd64; RAM/DRAM on amd64 and arm64; and syscall/context-switch
+latency on arm64. L1i, L3, and ROB are advisory on virtual machines, so an
+honest `not_detected` there does not fail CI. A stable metric that is `noisy`
+only because the DVFS canary detected `dvfs_drift` is also demoted to advisory
+on a virtualized host; other noisy reasons and non-virtualized DVFS drift still
+fail. On virtualized arm64, `dram_row` is advisory because the host memory
+controller can invert the row-locality delta; `ram` and `dram_bw` still gate.
+Virtualized macOS runners go one step further: because the host memory
+subsystem and frequency scaling are shared, cache/RAM/DRAM values are advisory
+there and only `syscall`/`ctx` gate. This is important because hypervisors can
+hide L1i behind a µop cache, report a shared/aggregate L3, turn the ROB cliff
+into a gradual noisy slope, or let host frequency scaling distort a stable
+metric. See
+[`docs/measurement.md`](docs/measurement.md#ci-policy-stable-vs-advisory) for
+the full status table and thresholds.
 
-### Dispatching RISC-V workflows
+The full profiles and CI `smoke` runs default to `AUTO_REPEATS=5` to reduce
+macOS and RISC-V DVFS drift; local `smoke` runs use `1`. Set `AUTO_REPEATS` to
+override this, or set `AUTO_COOL_MS` to a positive value to add `--cool-ms`
+between runs.
 
-The `RISC-V 64 Smoke Test` (`riscv64-smoke.yml`) is the fast check: a strict
-build, unit tests, a small CLI contract, and one `auto` run in text, CSV, and
-JSON form. The `RISC-V 64 Full Verification & Benchmarks` workflow
-(`riscv64-full.yml`) runs the complete build/test matrix, ASan/UBSan, every
-probe with text, CSV, and JSON output, the `taskset` edge matrices, and uploads
-the reports. Its `run_clang`, `run_leaks`, and `run_all_probes` boolean inputs
-default to `true`.
+CI is split into two workflows that delegate to the reusable `b1sted/ci`
+workflows:
 
-All three workflows delegate their checks to `tools/verify/riscv64.sh`, so the
-same `smoke`, `live`, and `full` profiles can be run locally on a RISC-V host.
+- `Tests and Linters` (`.github/workflows/tests.yml`) runs on push, pull
+  request, and manual dispatch. It covers native Linux amd64, Linux arm64,
+  Linux riscv64, and macOS arm64 runners (macOS Intel is disabled), plus QEMU
+  cross-tests. Each platform runs the fast `smoke` profile.
+- `Full Diagnostics` (`.github/workflows/full-diagnostics.yml`) is a manual
+  `workflow_dispatch` workflow with per-platform boolean inputs and a
+  `timeout_minutes` input (default 45). Each platform runs the `full` profile,
+  and `c-verify.yml` publishes `env.txt`, `auto.txt`, `perf-probes.csv`,
+  `perf-stability.csv`, and `summary.log` to the job summary and uploads the
+  report directory as an artifact.
 
-GitHub only registers a `workflow_dispatch` workflow from the default branch
-(`main`), so commit the workflow files there before the first dispatch. The
-console can then run the version from any branch with `--ref`:
+Both workflows call the same scripts that can be run locally:
 
 ```bash
-gh workflow run riscv64-smoke.yml --ref v0.3
-gh workflow run riscv64-full.yml --ref v0.3 \
-  -f run_clang=true \
-  -f run_leaks=true \
-  -f run_all_probes=true
+tools/verify/linux.sh smoke
+tools/verify/linux.sh full
+tools/verify/macos.sh smoke
+tools/verify/macos.sh full
 ```
 
-Omitting `--ref` runs the `main` version. Inspect the queue and collect the
-artifacts with:
-
-```bash
-gh run list --workflow=riscv64-full.yml --limit 5
-gh run watch <run-id> --exit-status
-gh run download <run-id>
-```
+The `tools/verify/riscv64.sh` script remains available for local RISC-V
+verification.
 
 ## License
 

@@ -400,6 +400,7 @@ lb_status_t br_rsb_run(const lb_cfg_t *cfg)
     uint64_t iterations = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t index = 0u;
 
     if (cfg == NULL) {
@@ -484,7 +485,15 @@ lb_status_t br_rsb_run(const lb_cfg_t *cfg)
     tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (threshold_found) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.rsb,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    } else {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.rsb, LB_QUALITY_NO_SIGNAL,
+                                "beyond_96_frames");
+    }
     return LB_STATUS_OK;
 }
 
@@ -810,6 +819,7 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
     uint64_t calls = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t index = 0u;
 
     if (cfg == NULL) {
@@ -817,7 +827,11 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
     }
 
     calls = cfg->fast ? BR_BTB_FAST_CALLS : BR_BTB_CALLS;
-    repeats = cfg->fast ? BR_FAST_REPEATS : BR_BTB_REPEATS;
+    /*
+     * Keep the full repeat count even in fast mode: two samples make p10 the
+     * minimum of two, which lets a single noisy VM run move the threshold.
+     */
+    repeats = BR_BTB_REPEATS;
 
     lb_bench_apply_runtime(cfg);
 
@@ -860,11 +874,18 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
         /*
          * Require a persistent jump: a +11% noise blip must not shrink the
          * reported BTB/L1i capacity, while a real overflow stays above +20%
-         * on the following count.
+         * on both following counts. A single spike or dip cannot fix a
+         * threshold on a noisy VM.
          */
         if (!threshold_found && index > 0u && delta_pct[index] >= BR_BTB_JUMP_PCT) {
-            const bool sustained = ((index + 1u) >= BR_BTB_COUNT_COUNT) ||
-                                   (delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT);
+            bool sustained = true;
+
+            if ((index + 2u) < BR_BTB_COUNT_COUNT) {
+                sustained = (delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT) &&
+                            (delta_pct[index + 2u] >= BR_BTB_SUSTAIN_PCT);
+            } else if ((index + 1u) < BR_BTB_COUNT_COUNT) {
+                sustained = delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT;
+            }
 
             if (sustained) {
                 threshold_found = true;
@@ -923,8 +944,14 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
         const size_t count = BR_BTB_SITE_COUNTS[index];
 
         if (!site_threshold_found && index > 0u && site_delta[index] >= BR_BTB_JUMP_PCT) {
-            const bool sustained = ((index + 1u) >= BR_BTB_SITE_COUNT_COUNT) ||
-                                   (site_delta[index + 1u] >= BR_BTB_SUSTAIN_PCT);
+            bool sustained = true;
+
+            if ((index + 2u) < BR_BTB_SITE_COUNT_COUNT) {
+                sustained = (site_delta[index + 1u] >= BR_BTB_SUSTAIN_PCT) &&
+                            (site_delta[index + 2u] >= BR_BTB_SUSTAIN_PCT);
+            } else if ((index + 1u) < BR_BTB_SITE_COUNT_COUNT) {
+                sustained = site_delta[index + 1u] >= BR_BTB_SUSTAIN_PCT;
+            }
 
             if (sustained) {
                 site_threshold_found = true;
@@ -957,6 +984,14 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
                                          : BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u]);
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (threshold_found) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.btb,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    } else {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.btb, LB_QUALITY_NO_SIGNAL,
+                                "beyond_4096_targets");
+    }
     return LB_STATUS_OK;
 }

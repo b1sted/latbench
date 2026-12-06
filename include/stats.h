@@ -47,12 +47,16 @@ typedef struct stats_point_summary_t {
  * of the lower plateau and the first point of the upper plateau.
  */
 typedef struct stats_step_t {
-    size_t x;        /* estimated threshold */
-    size_t x_lower;  /* working-set size of the last lower-plateau point */
-    size_t x_upper;  /* working-set size of the first upper-plateau point */
-    double lower_ns; /* median latency on the lower plateau */
-    double upper_ns; /* median latency on the upper plateau */
-    double ratio;    /* upper_ns / lower_ns */
+    size_t x;            /* estimated threshold */
+    size_t x_lower;      /* working-set size of the last lower-plateau point */
+    size_t x_upper;      /* working-set size of the first upper-plateau point */
+    double lower_ns;     /* median latency on the lower plateau */
+    double upper_ns;     /* median latency on the upper plateau */
+    double ratio;        /* upper_ns / lower_ns */
+    double lower_spread; /* max/min spread on the lower plateau window */
+    double upper_spread; /* max/min spread on the upper plateau window */
+    size_t lower_count;  /* points in the lower plateau window */
+    size_t upper_count;  /* points in the upper plateau window */
 } stats_step_t;
 
 /* Fixed-capacity list of detected steps. */
@@ -98,6 +102,15 @@ lb_status_t stats_series_summary(const stats_series_t *series, size_t index,
  * percentile before smoothing, then passed to stats_detect_steps().
  */
 lb_status_t stats_series_detect_steps(const stats_series_t *series, stats_steps_t *steps);
+
+/*
+ * Detect latency steps using one raw repeat (sample_index) from every point.
+ * This lets a caller check that a step reported by the percentile curve is
+ * reproducible across the individual repeats, rather than an artefact of one
+ * noisy sample. Every point must contain more than sample_index samples.
+ */
+lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_t sample_index,
+                                             stats_steps_t *steps);
 
 /* Release a series and all raw sample storage. Safe to call with NULL. */
 void stats_series_free(stats_series_t *series);

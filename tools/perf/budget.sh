@@ -9,7 +9,7 @@
 # of the compact `auto` profile, and the DRAM worker count.
 #
 # Usage:
-#   tools/perf/budget.sh [-h] [--clean] [--static]
+#   tools/perf/budget.sh [-h] [--clean] [--static] [--full]
 #
 # Environment:
 #   RDIR    Report directory (default: results/perf-<host>-<arch>)
@@ -30,10 +30,11 @@ BIN="./build/bin/latbench"
 FAILS=0
 CLEAN=0
 STATIC=0
+FULL=0
 
 usage() {
     cat <<'EOF'
-Usage: tools/perf/budget.sh [-h] [--clean] [--static]
+Usage: tools/perf/budget.sh [-h] [--clean] [--static] [--full]
 
 Check release binary size, stack usage, auto RSS/runtime, and thread limits.
 
@@ -41,6 +42,7 @@ Options:
   -h, --help  Show this help message.
   --clean     Run `make clean` before building.
   --static    Also build STATIC=1 and check the static binary size.
+  --full      Also run `auto --max-mem 0` and check runtime and 25% RAM cap.
 
 Environment:
   RDIR        Override the report directory.
@@ -59,6 +61,9 @@ while [ "$#" -gt 0 ]; do
         ;;
     --static)
         STATIC=1
+        ;;
+    --full)
+        FULL=1
         ;;
     *)
         echo "error: unknown argument: $1" >&2
@@ -274,6 +279,41 @@ if [ "$STATIC" -eq 1 ]; then
         } >"$RDIR/static-size.txt" 2>&1
         check_le "static binary" "$static_bytes" "$LB_STATIC_MAX_BYTES" "bytes"
         log "NOTE: $BIN is now the static build; run 'make clean && make' to restore"
+    fi
+fi
+
+if [ "$FULL" -eq 1 ]; then
+    step "Full auto runtime and 25% RAM RSS check"
+    if ! run_measured "$RDIR/auto-full.json" "$RDIR/auto-full.err" "$RDIR/auto-full.stats" \
+        "$BIN" auto --batch-ms "$LB_AUTO_BATCH_MS" --max-mem 0 --json; then
+        rec_fail "full auto run could not be measured"
+    else
+        full_exit="$(stat_value exit "$RDIR/auto-full.stats")"
+        full_seconds="$(stat_value seconds "$RDIR/auto-full.stats")"
+        full_rss="$(stat_value maxrss_kib "$RDIR/auto-full.stats")"
+
+        if [ "$full_exit" -ne 0 ]; then
+            rec_fail "full auto exit=$full_exit"
+        fi
+        if ! python3 -m json.tool "$RDIR/auto-full.json" >/dev/null 2>&1; then
+            rec_fail "full auto JSON is invalid"
+        else
+            ram_cap_kib="$(python3 - "$RDIR/auto-full.json" <<'PY'
+import json, sys
+ram_bytes = int(json.load(open(sys.argv[1])).get("passport", {}).get("cpu_os", {}).get("ram_bytes", 0))
+print((ram_bytes // 4 + 67108864) // 1024 if ram_bytes > 0 else 0)
+PY
+)"
+            if [ "$ram_cap_kib" -gt 0 ]; then
+                check_le "full auto peak RSS" "$full_rss" "$ram_cap_kib" "KiB"
+            fi
+        fi
+        if python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)' \
+            "$full_seconds" "$LB_AUTO_MAX_SECONDS"; then
+            log "PASS: full auto wall time = $full_seconds s <= $LB_AUTO_MAX_SECONDS"
+        else
+            rec_fail "full auto wall time = $full_seconds s > $LB_AUTO_MAX_SECONDS"
+        fi
     fi
 fi
 

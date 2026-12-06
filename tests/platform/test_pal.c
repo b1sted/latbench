@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0 */
 
 /* NOLINTBEGIN(bugprone-reserved-identifier, readability-identifier-naming) */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 /* NOLINTEND(bugprone-reserved-identifier, readability-identifier-naming) */
 
@@ -8,12 +11,18 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
+#include <dirent.h>
 #include <pthread.h>
 #include <signal.h>
+#include <unistd.h>
 
 #include "pal/compiler.h"
 #include "pal/pal.h"
+#include "pal/pal_io.h"
+#include "pal/pal_ipc.h"
 #include "pal/pal_numa.h"
 #include "pal/pal_os.h"
 #include "../test_common.h"
@@ -24,6 +33,10 @@ typedef struct pal_test_thread_arg_t {
     uint32_t value;
     uint32_t seen;
 } pal_test_thread_arg_t;
+
+typedef struct pal_test_pin_arg_t {
+    lb_status_t status;
+} pal_test_pin_arg_t;
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -189,18 +202,33 @@ static void test_arch_name(void)
     check_true(arch != NULL && arch[0] != '\0', "pal_arch_name returns a non-empty string");
 }
 
+static void pal_test_pin_thread(void *arg)
+{
+    pal_test_pin_arg_t *ctx = arg;
+
+    if (ctx != NULL) {
+        ctx->status = pal_pin_cpu(0);
+    }
+}
+
 static void test_cpu_and_pinning(void)
 {
     const uint32_t count = pal_cpu_count();
+    pal_test_pin_arg_t pin = {LB_STATUS_ERROR};
+    pal_thread_t *thread = NULL;
     lb_status_t status = LB_STATUS_ERROR;
 
     check_true(count >= 1u, "pal_cpu_count is at least 1");
 
-    status = pal_pin_cpu(0);
-    check_true(status == LB_STATUS_OK || status == LB_STATUS_UNSUPPORTED,
-               "pal_pin_cpu(0) succeeds or reports unsupported");
-    if (status == LB_STATUS_UNSUPPORTED) {
-        printf("SKIP: CPU pinning is not permitted on this host\n");
+    thread = pal_thread_spawn(pal_test_pin_thread, &pin, -1, false);
+    check_true(thread != NULL, "pal_thread_spawn returns a handle for CPU pinning");
+    if (thread != NULL) {
+        check_true(pal_thread_join(thread) == LB_STATUS_OK, "CPU pinning thread joins");
+        check_true(pin.status == LB_STATUS_OK || pin.status == LB_STATUS_UNSUPPORTED,
+                   "pal_pin_cpu(0) succeeds or reports unsupported");
+        if (pin.status == LB_STATUS_UNSUPPORTED) {
+            printf("SKIP: CPU pinning is not permitted on this host\n");
+        }
     }
 
     status = pal_pin_cpu(-1);
@@ -341,6 +369,259 @@ static void test_atomics(void)
                "relaxed atomic u32 CAS succeeds on a match");
     check_true(pal_atomic_load_u32_relaxed(&value) == 17u,
                "relaxed atomic u32 CAS commits the new value");
+
+    pal_atomic_store_u32_release(&value, 19u);
+    check_true(pal_atomic_load_u32_acquire(&value) == 19u,
+               "acquire/release atomic u32 store/load round-trip");
+}
+
+static void test_ipc(void)
+{
+    pal_ipc_sync_uncontended_result_t sync = {0};
+    pal_ipc_sync_contended_result_t contended = {0};
+    pal_ipc_msg_result_t msg = {0};
+    int32_t cpus[8] = {0};
+    size_t cpu_count = 0u;
+    lb_status_t status = LB_STATUS_ERROR;
+    bool any_supported = false;
+    bool supported_metrics = true;
+    bool unsupported_zero = true;
+    size_t i = 0u;
+    size_t channel = 0u;
+    size_t size_index = 0u;
+
+    check_true(pal_ipc_sync_uncontended(0u, &sync) == LB_STATUS_INVALID_ARG,
+               "pal_ipc_sync_uncontended rejects zero iterations");
+    check_true(pal_ipc_sync_uncontended(8u, NULL) == LB_STATUS_INVALID_ARG,
+               "pal_ipc_sync_uncontended rejects NULL output");
+    check_true(pal_ipc_sync_contended(0u, &contended) == LB_STATUS_INVALID_ARG,
+               "pal_ipc_sync_contended rejects zero round trips");
+    check_true(pal_ipc_sync_contended(8u, NULL) == LB_STATUS_INVALID_ARG,
+               "pal_ipc_sync_contended rejects NULL output");
+    check_true(pal_ipc_msg(0u, &msg) == LB_STATUS_INVALID_ARG,
+               "pal_ipc_msg rejects zero round trips");
+    check_true(pal_ipc_msg(8u, NULL) == LB_STATUS_INVALID_ARG, "pal_ipc_msg rejects NULL output");
+
+    status = pal_ipc_sync_uncontended(1000u, &sync);
+    check_true(status == LB_STATUS_OK, "pal_ipc_sync_uncontended completes a small batch");
+    if (status == LB_STATUS_OK) {
+        for (i = 0u; i < (size_t)LB_IPC_SYNC_KIND_COUNT; i++) {
+            const pal_ipc_sync_entry_t *entry = &sync.entries[i];
+
+            if (entry->supported) {
+                any_supported = true;
+                if (entry->ops == 0u || entry->elapsed_ns == 0u || entry->ns_per_op <= 0.0) {
+                    supported_metrics = false;
+                }
+            } else if (entry->ops != 0u || entry->elapsed_ns != 0u || entry->ns_per_op != 0.0) {
+                unsupported_zero = false;
+            }
+        }
+        check_true(any_supported, "pal_ipc_sync_uncontended supports at least one primitive");
+        check_true(supported_metrics, "supported uncontended primitives report nonzero metrics");
+        check_true(unsupported_zero, "unsupported uncontended primitives report zero metrics");
+        check_true(sync.entries[LB_IPC_SYNC_MUTEX].supported,
+                   "pal_ipc_sync_uncontended supports mutexes");
+        check_true(sync.entries[LB_IPC_SYNC_CAS].supported,
+                   "pal_ipc_sync_uncontended supports CAS");
+    }
+
+    status = pal_ipc_sync_contended(8u, &contended);
+    check_true(status == LB_STATUS_OK, "pal_ipc_sync_contended completes a small batch");
+    if (status == LB_STATUS_OK) {
+        any_supported = false;
+        supported_metrics = true;
+        unsupported_zero = true;
+        for (i = 0u; i < (size_t)LB_IPC_CONTENDED_KIND_COUNT; i++) {
+            const pal_ipc_contended_entry_t *entry = &contended.entries[i];
+
+            if (entry->supported) {
+                any_supported = true;
+                if (entry->handoffs == 0u || entry->elapsed_ns == 0u) {
+                    supported_metrics = false;
+                }
+            } else if (entry->handoffs != 0u || entry->elapsed_ns != 0u) {
+                unsupported_zero = false;
+            }
+        }
+        check_true(any_supported, "pal_ipc_sync_contended supports at least one primitive");
+        check_true(supported_metrics, "supported contended primitives report nonzero metrics");
+        check_true(unsupported_zero, "unsupported contended primitives report zero metrics");
+        check_true(contended.entries[LB_IPC_CONTENDED_COND].supported,
+                   "pal_ipc_sync_contended supports condition variables");
+    }
+
+    status = pal_ipc_msg(8u, &msg);
+    check_true(status == LB_STATUS_OK, "pal_ipc_msg completes a small batch");
+    if (status == LB_STATUS_OK) {
+        any_supported = false;
+        supported_metrics = true;
+        unsupported_zero = true;
+        for (channel = 0u; channel < (size_t)LB_IPC_MSG_CHANNEL_COUNT; channel++) {
+            for (size_index = 0u; size_index < (size_t)LB_IPC_MSG_SIZE_COUNT; size_index++) {
+                const pal_ipc_msg_entry_t *entry = &msg.entries[channel][size_index];
+
+                if (entry->supported) {
+                    any_supported = true;
+                    if (entry->messages == 0u || entry->elapsed_ns == 0u || entry->bytes == 0u) {
+                        supported_metrics = false;
+                    }
+                } else if (entry->messages != 0u || entry->elapsed_ns != 0u) {
+                    unsupported_zero = false;
+                }
+            }
+        }
+        check_true(any_supported, "pal_ipc_msg supports at least one transport");
+        check_true(supported_metrics, "supported message transports report nonzero metrics");
+        check_true(unsupported_zero, "unsupported message transports report zero metrics");
+        check_true(pal_cpu_list(cpus, 8u, &cpu_count) == LB_STATUS_OK,
+                   "pal_cpu_list provides the IPC CPU count");
+        check_true(msg.shm_skipped == (cpu_count < 2u),
+                   "pal_ipc_msg shm_skipped matches CPU availability");
+        if (msg.shm_skipped) {
+            bool shm_supported = false;
+
+            for (size_index = 0u; size_index < (size_t)LB_IPC_MSG_SIZE_COUNT; size_index++) {
+                if (msg.entries[LB_IPC_MSG_CHANNEL_SHM][size_index].supported) {
+                    shm_supported = true;
+                }
+            }
+            check_true(!shm_supported, "pal_ipc_msg skips shared memory with fewer than two CPUs");
+            printf("SKIP: shared-memory message transport needs at least 2 CPUs\n");
+        }
+    }
+}
+
+static bool pal_test_has_io_temp(const char *dir)
+{
+    DIR *stream = opendir(dir);
+    struct dirent *entry = NULL;
+    bool found = false;
+
+    if (stream == NULL) {
+        return false;
+    }
+    while ((entry = readdir(stream)) != NULL) {
+        if (strncmp(entry->d_name, ".latbench-io-", 13u) == 0) {
+            found = true;
+            break;
+        }
+    }
+    (void)closedir(stream);
+    return found;
+}
+
+static void test_io(void)
+{
+    pal_io_dir_info_t info = {0};
+    pal_io_read_result_t read_result = {0};
+    pal_io_fsync_result_t fsync_result = {0};
+    uint64_t direct_samples[4] = {0u, 0u, 0u, 0u};
+    uint64_t cached_samples[4] = {0u, 0u, 0u, 0u};
+    uint64_t fsync_samples[8] = {0u};
+    uint64_t datasync_samples[8] = {0u};
+    uint64_t pwrite_samples[8] = {0u};
+    const char *tmp_root = getenv("TMPDIR");
+    char dir_template[512] = {0};
+    char *dir = NULL;
+    bool isolated_dir = false;
+    lb_status_t status = LB_STATUS_ERROR;
+
+    if (tmp_root == NULL || tmp_root[0] == '\0') {
+        tmp_root = ".";
+    }
+    (void)snprintf(dir_template, sizeof(dir_template), "%s/latbench-io-XXXXXX", tmp_root);
+    dir = mkdtemp(dir_template);
+    isolated_dir = (dir != NULL);
+    if (dir == NULL) {
+        dir = ".";
+    }
+
+    check_true(pal_io_probe_dir("/nonexistent/latbench-test-dir", &info) == LB_STATUS_IO,
+               "pal_io_probe_dir rejects a nonexistent explicit path");
+    check_true(pal_io_probe_dir("", &info) == LB_STATUS_INVALID_ARG,
+               "pal_io_probe_dir rejects an empty explicit path");
+    check_true(pal_io_probe_dir(NULL, NULL) == LB_STATUS_INVALID_ARG,
+               "pal_io_probe_dir rejects NULL output");
+
+    status = pal_io_probe_dir(".", &info);
+    if (status != LB_STATUS_OK) {
+        status = pal_io_probe_dir("/tmp", &info);
+    }
+    check_true(status == LB_STATUS_OK, "pal_io_probe_dir accepts a working directory");
+    if (status == LB_STATUS_OK) {
+        check_true(info.explicit_dir, "pal_io_probe_dir marks an explicit directory");
+        check_true(info.path[0] != '\0' && info.fs_name[0] != '\0',
+                   "pal_io_probe_dir reports path and filesystem names");
+        check_true(info.free_bytes > 0u && info.file_bytes > 0u,
+                   "pal_io_probe_dir reports free and probe-file bytes");
+        check_true(info.can_create, "pal_io_probe_dir reports a writable directory");
+    }
+
+    check_true(pal_io_read_probe(NULL, 0u, direct_samples, cached_samples, 4u, &read_result) ==
+                   LB_STATUS_INVALID_ARG,
+               "pal_io_read_probe rejects zero samples");
+    check_true(pal_io_read_probe(NULL, 4u, NULL, cached_samples, 4u, &read_result) ==
+                   LB_STATUS_INVALID_ARG,
+               "pal_io_read_probe rejects NULL direct samples");
+    check_true(pal_io_read_probe(NULL, 4u, direct_samples, NULL, 4u, &read_result) ==
+                   LB_STATUS_INVALID_ARG,
+               "pal_io_read_probe rejects NULL cached samples");
+    check_true(pal_io_read_probe(NULL, 4u, direct_samples, cached_samples, 3u, &read_result) ==
+                   LB_STATUS_INVALID_ARG,
+               "pal_io_read_probe rejects a small capacity");
+    check_true(pal_io_read_probe(NULL, 4u, direct_samples, cached_samples, 4u, NULL) ==
+                   LB_STATUS_INVALID_ARG,
+               "pal_io_read_probe rejects NULL output");
+
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, NULL, datasync_samples, pwrite_samples, 8u, 8u,
+                                  &fsync_result) == LB_STATUS_INVALID_ARG,
+               "pal_io_fsync_probe rejects NULL fsync samples");
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, NULL, pwrite_samples, 8u, 8u,
+                                  &fsync_result) == LB_STATUS_INVALID_ARG,
+               "pal_io_fsync_probe rejects NULL datasync samples");
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, datasync_samples, NULL, 8u, 8u,
+                                  &fsync_result) == LB_STATUS_INVALID_ARG,
+               "pal_io_fsync_probe rejects NULL pwrite samples");
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, datasync_samples, pwrite_samples, 8u,
+                                  4u, &fsync_result) == LB_STATUS_INVALID_ARG,
+               "pal_io_fsync_probe rejects a small capacity");
+    check_true(pal_io_fsync_probe(NULL, 1u, 1u, fsync_samples, datasync_samples, pwrite_samples, 8u,
+                                  8u, NULL) == LB_STATUS_INVALID_ARG,
+               "pal_io_fsync_probe rejects NULL output");
+
+    status = pal_io_read_probe(dir, 4u, direct_samples, cached_samples, 4u, &read_result);
+    check_true(status == LB_STATUS_OK, "pal_io_read_probe completes a small sample batch");
+    if (status == LB_STATUS_OK) {
+        check_true(read_result.file_bytes > 0u, "pal_io_read_probe reports the probe file size");
+        check_true(read_result.cached_count == 4u, "pal_io_read_probe reports every cached sample");
+        if (read_result.direct_supported) {
+            check_true(read_result.direct_count == 4u,
+                       "pal_io_read_probe reports every direct sample");
+        } else {
+            check_true(read_result.direct_count == 0u,
+                       "pal_io_read_probe reports O_DIRECT as unsupported");
+            printf("SKIP: O_DIRECT is unavailable on this filesystem\n");
+        }
+    }
+    check_true(!pal_test_has_io_temp(dir), "pal_io_read_probe removes its temporary file");
+
+    status = pal_io_fsync_probe(dir, 1u, 1u, fsync_samples, datasync_samples, pwrite_samples, 8u,
+                                8u, &fsync_result);
+    check_true(status == LB_STATUS_OK, "pal_io_fsync_probe completes a small sample batch");
+    if (status == LB_STATUS_OK) {
+        check_true(fsync_result.file_bytes > 0u, "pal_io_fsync_probe reports the probe file size");
+        check_true(fsync_result.fsync_count > 0u, "pal_io_fsync_probe reports fsync samples");
+        check_true(fsync_result.pwrite_count > 0u, "pal_io_fsync_probe reports pwrite samples");
+        if (!fsync_result.datasync_supported) {
+            printf("SKIP: fdatasync/F_FULLFSYNC is unsupported on this host\n");
+        }
+    }
+    check_true(!pal_test_has_io_temp(dir), "pal_io_fsync_probe removes its temporary file");
+
+    if (isolated_dir) {
+        (void)rmdir(dir);
+    }
 }
 
 static void test_os_syscall(void)
@@ -575,6 +856,44 @@ static void test_numa(void)
                "pal_numa_current_node succeeds or reports unsupported");
 }
 
+static void test_run_metadata_and_hints(void)
+{
+    char host[LB_NAME_MAX] = {0};
+    char stamp[LB_NAME_MAX] = {0};
+    char run_id[LB_NAME_MAX] = {0};
+    uint64_t l1i = 0u;
+    uint64_t l2 = 0u;
+    uint64_t l3 = 0u;
+    bool virtualized = false;
+
+    pal_hostname(host, sizeof(host));
+    check_true(host[0] != '\0', "pal_hostname returns a non-empty host name");
+
+    pal_timestamp_utc(stamp, sizeof(stamp));
+    check_true(strcmp(stamp, "unknown") == 0 ||
+                   (strlen(stamp) == 20u && stamp[4] == '-' && stamp[7] == '-' &&
+                    stamp[10] == 'T' && stamp[13] == ':' && stamp[16] == ':' && stamp[19] == 'Z'),
+               "pal_timestamp_utc returns an ISO-8601 UTC timestamp");
+
+    pal_run_id(run_id, sizeof(run_id));
+    check_true(run_id[0] != '\0' && strchr(run_id, '-') != NULL,
+               "pal_run_id returns a non-empty identifier");
+
+    l2 = pal_l2_cache_bytes_hint(-1);
+    l3 = pal_l3_cache_bytes_hint(0);
+    l1i = pal_l1i_cache_bytes_hint(0);
+    virtualized = pal_is_virtualized();
+    check_true(l2 == 0u || l2 >= 1024u, "pal_l2_cache_bytes_hint is sane or unavailable");
+    check_true(l3 == 0u || l3 >= 1024u, "pal_l3_cache_bytes_hint is sane or unavailable");
+    check_true(l1i == 0u || l1i >= 1024u, "pal_l1i_cache_bytes_hint is sane or unavailable");
+    check_true(virtualized == pal_is_virtualized(), "pal_is_virtualized is stable within a run");
+
+    /* Zero capacity and NULL buffers must be harmless no-ops. */
+    pal_hostname(NULL, 0u);
+    pal_timestamp_utc(NULL, 0u);
+    pal_run_id(NULL, 0u);
+}
+
 static void test_compiler_primitives(void)
 {
     const uint32_t values[4] = {1u, 2u, 3u, 4u};
@@ -620,6 +939,8 @@ int main(void)
     test_thread_pinned();
     test_thread_pin_status();
     test_atomics();
+    test_ipc();
+    test_io();
     test_os_syscall();
     test_os_ctx_thread();
     test_os_ctx_proc();
@@ -631,6 +952,7 @@ int main(void)
     test_os_sleep();
     test_os_swap();
     test_numa();
+    test_run_metadata_and_hints();
     test_compiler_primitives();
 
     printf("test_pal: %d checks, %d failures\n", g_checks, g_failures);

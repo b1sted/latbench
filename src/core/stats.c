@@ -163,7 +163,8 @@ static bool stats_plateau_stable(const double *values, size_t count)
 }
 
 static void stats_store_step(stats_step_t *step, const size_t *x, size_t fit_index,
-                             size_t edge_index, double lower, double upper)
+                             size_t edge_index, double lower, double upper, double lower_spread,
+                             double upper_spread, size_t lower_count, size_t upper_count)
 {
     const size_t x_lower = x[fit_index - 1u];
     const size_t x_upper = x[edge_index];
@@ -179,11 +180,31 @@ static void stats_store_step(stats_step_t *step, const size_t *x, size_t fit_ind
     step->lower_ns = lower;
     step->upper_ns = upper;
     step->ratio = upper / lower;
+    step->lower_spread = lower_spread;
+    step->upper_spread = upper_spread;
+    step->lower_count = lower_count;
+    step->upper_count = upper_count;
 }
 
 static bool stats_same_direction(double prev_lower, double prev_upper, double lower, double upper)
 {
     return ((prev_upper >= prev_lower) == (upper >= lower));
+}
+
+/* True when every point in [begin, end) is strictly above the one before it. */
+static bool stats_monotonic_rising(const double *values, size_t begin, size_t end)
+{
+    size_t i = 0u;
+
+    if (values == NULL || end <= begin) {
+        return false;
+    }
+    for (i = begin + 1u; i < end; i++) {
+        if (!(values[i] > values[i - 1u])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /*
@@ -196,7 +217,14 @@ static bool stats_plateau_between(const double *values, size_t begin, size_t end
     if (values == NULL || end <= begin || (end - begin) < STATS_STEP_WINDOW) {
         return false;
     }
-    return stats_plateau_stable(values + begin, end - begin);
+    if (!stats_plateau_stable(values + begin, end - begin)) {
+        return false;
+    }
+    if (stats_monotonic_rising(values, begin, end) && values[begin] > 0.0 &&
+        (values[end - 1u] / values[begin]) > 1.25) {
+        return false;
+    }
+    return true;
 }
 
 /*
@@ -208,7 +236,8 @@ static bool stats_plateau_between(const double *values, size_t begin, size_t end
  */
 static void stats_add_step(stats_steps_t *steps, size_t *boundaries, size_t *edges, const size_t *x,
                            const double *smoothed, size_t fit, size_t edge, double lower,
-                           double upper, bool is_gradual)
+                           double upper, double lower_spread, double upper_spread,
+                           size_t lower_count, size_t upper_count, bool is_gradual)
 {
     stats_step_t *prev = NULL;
 
@@ -220,6 +249,18 @@ static void stats_add_step(stats_steps_t *steps, size_t *boundaries, size_t *edg
             const size_t gap = (fit > prev_boundary) ? (fit - prev_boundary) : 0u;
             const double x_ratio = (double)x[fit] / (double)x[prev_boundary];
             const bool plateau = stats_plateau_between(smoothed, prev_edge, fit);
+            /*
+             * A previous step that landed on a rising, unstable upper window
+             * did not resolve to a new level; the curve is still climbing out
+             * of the same transition. A later step on that ramp belongs to the
+             * same exit even when the working-set ratio is large.
+             */
+            const bool prev_upper_ramp = (prev->upper_spread > STATS_STEP_PLATEAU_SPREAD_MAX);
+            const bool merge =
+                (gap <= STATS_STEP_MERGE_POINTS) &&
+                (is_gradual
+                     ? (x_ratio < STATS_STEP_MERGE_RATIO)
+                     : (!plateau && ((x_ratio < STATS_STEP_MERGE_RATIO) || prev_upper_ramp)));
 
             /*
              * A smooth gradual ramp belongs to the same level as the step
@@ -227,12 +268,13 @@ static void stats_add_step(stats_steps_t *steps, size_t *boundaries, size_t *edg
              * plateau in between: two real levels separated by even a few flat
              * points must stay separate.
              */
-            if ((gap <= STATS_STEP_MERGE_POINTS) && (x_ratio < STATS_STEP_MERGE_RATIO) &&
-                (is_gradual || !plateau)) {
+            if (merge) {
                 prev->x_upper = x[edge];
                 prev->x = prev->x_lower;
                 prev->upper_ns = upper;
                 prev->ratio = prev->upper_ns / prev->lower_ns;
+                prev->upper_spread = upper_spread;
+                prev->upper_count = upper_count;
                 edges[steps->count - 1u] = edge;
                 return;
             }
@@ -242,7 +284,8 @@ static void stats_add_step(stats_steps_t *steps, size_t *boundaries, size_t *edg
     if (steps->count >= STATS_MAX_STEPS) {
         return;
     }
-    stats_store_step(&steps->items[steps->count], x, fit, edge, lower, upper);
+    stats_store_step(&steps->items[steps->count], x, fit, edge, lower, upper, lower_spread,
+                     upper_spread, lower_count, upper_count);
     boundaries[steps->count] = fit;
     edges[steps->count] = edge;
     steps->count++;
@@ -373,6 +416,50 @@ lb_status_t stats_series_detect_steps(const stats_series_t *series, stats_steps_
         x[i] = series->points[i].x;
         latency[i] = stats_percentile(series->points[i].samples, series->points[i].count,
                                       STATS_NOISE_PERCENTILE);
+    }
+
+    status = stats_detect_steps(x, latency, series->count, steps);
+
+cleanup:
+    free(latency);
+    free(x);
+    return status;
+}
+
+lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_t sample_index,
+                                             stats_steps_t *steps)
+{
+    size_t *x = NULL;
+    double *latency = NULL;
+    size_t i = 0u;
+    lb_status_t status = LB_STATUS_NOMEM;
+
+    if (series == NULL || steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    (void)memset(steps, 0, sizeof(*steps));
+    if (series->count < 4u) {
+        return LB_STATUS_OK;
+    }
+    for (i = 0u; i < series->count; i++) {
+        if (sample_index >= series->points[i].count) {
+            return LB_STATUS_INVALID_ARG;
+        }
+    }
+    if (series->count > SIZE_MAX / sizeof(*x) || series->count > SIZE_MAX / sizeof(*latency)) {
+        return LB_STATUS_NOMEM;
+    }
+
+    x = malloc(series->count * sizeof(*x));
+    latency = malloc(series->count * sizeof(*latency));
+    if (x == NULL || latency == NULL) {
+        goto cleanup;
+    }
+
+    for (i = 0u; i < series->count; i++) {
+        x[i] = series->points[i].x;
+        latency[i] = series->points[i].samples[sample_index];
     }
 
     status = stats_detect_steps(x, latency, series->count, steps);
@@ -557,6 +644,42 @@ static double stats_window_median(const double *values, size_t begin, size_t end
 }
 
 /*
+ * Max/min spread over [begin, end), capped at STATS_STEP_WINDOW points. Returns
+ * a zero spread when the window is empty or contains a non-positive value.
+ */
+static void stats_window_spread(const double *values, size_t begin, size_t end, double *spread_out,
+                                size_t *count_out)
+{
+    size_t count = end - begin;
+    double min_value = 0.0;
+    double max_value = 0.0;
+    size_t i = 0u;
+
+    if (count > STATS_STEP_WINDOW) {
+        count = STATS_STEP_WINDOW;
+    }
+    if (count == 0u) {
+        *spread_out = 0.0;
+        *count_out = 0u;
+        return;
+    }
+
+    min_value = values[begin];
+    max_value = values[begin];
+    for (i = 1u; i < count; i++) {
+        if (values[begin + i] < min_value) {
+            min_value = values[begin + i];
+        }
+        if (values[begin + i] > max_value) {
+            max_value = values[begin + i];
+        }
+    }
+
+    *spread_out = (min_value > 0.0) ? (max_value / min_value) : 0.0;
+    *count_out = count;
+}
+
+/*
  * Measure the plateau immediately below and above a boundary. lower_begin and
  * upper_end delimit the region owned by this step, so a neighbouring step can
  * never leak into either plateau. Each side uses at most STATS_STEP_WINDOW
@@ -564,7 +687,9 @@ static double stats_window_median(const double *values, size_t begin, size_t end
  */
 static void stats_measure_plateaus(const double *values, size_t lower_boundary,
                                    size_t upper_boundary, size_t lower_begin, size_t upper_end,
-                                   double *lower_out, double *upper_out)
+                                   double *lower_out, double *upper_out, double *lower_spread_out,
+                                   double *upper_spread_out, size_t *lower_count_out,
+                                   size_t *upper_count_out)
 {
     size_t lower_start = lower_begin;
     size_t upper_stop = upper_end;
@@ -578,6 +703,8 @@ static void stats_measure_plateaus(const double *values, size_t lower_boundary,
 
     *lower_out = stats_window_median(values, lower_start, lower_boundary);
     *upper_out = stats_window_median(values, upper_boundary, upper_stop);
+    stats_window_spread(values, lower_start, lower_boundary, lower_spread_out, lower_count_out);
+    stats_window_spread(values, upper_boundary, upper_stop, upper_spread_out, upper_count_out);
 }
 
 /*
@@ -824,14 +951,19 @@ lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t
             stats_find_gradual(smoothed, segment_begin, segment_end, min_jump, &gradual)) {
             double lower = 0.0;
             double upper = 0.0;
+            double lower_spread = 0.0;
+            double upper_spread = 0.0;
+            size_t lower_count = 0u;
+            size_t upper_count = 0u;
 
             if (steps->count >= STATS_MAX_STEPS) {
                 break;
             }
             stats_measure_plateaus(smoothed, gradual, gradual, segment_begin, segment_end, &lower,
-                                   &upper);
+                                   &upper, &lower_spread, &upper_spread, &lower_count,
+                                   &upper_count);
             stats_add_step(steps, boundaries, edges, x, smoothed, gradual, gradual, lower, upper,
-                           true);
+                           lower_spread, upper_spread, lower_count, upper_count, true);
         }
 
         if (segment_index == sharp_count) {
@@ -849,9 +981,15 @@ lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t
                 ((segment_index + 1u) < sharp_count) ? sharp[segment_index + 1u] : count;
             double lower = 0.0;
             double upper = 0.0;
+            double lower_spread = 0.0;
+            double upper_spread = 0.0;
+            size_t lower_count = 0u;
+            size_t upper_count = 0u;
 
-            stats_measure_plateaus(smoothed, fit, edge, lower_begin, upper_end, &lower, &upper);
-            stats_add_step(steps, boundaries, edges, x, smoothed, fit, edge, lower, upper, false);
+            stats_measure_plateaus(smoothed, fit, edge, lower_begin, upper_end, &lower, &upper,
+                                   &lower_spread, &upper_spread, &lower_count, &upper_count);
+            stats_add_step(steps, boundaries, edges, x, smoothed, fit, edge, lower, upper,
+                           lower_spread, upper_spread, lower_count, upper_count, false);
         }
         segment_begin = sharp[segment_index];
     }

@@ -146,6 +146,19 @@ static void test_mem_l1i_estimator(void)
         0.748, 0.750, 0.748, 0.863, 0.959, 0.960, 0.968, 1.001, 1.011,
         1.158, 1.180, 1.182, 1.183, 1.182, 1.182, 1.182, 1.186,
     };
+    /* A lone 1.4x step at 12 KiB is a uop-cache exit, not a 12 KiB L1i. */
+    static const double INTEL_UOP_ONLY_12K[17] = {
+        1.00, 1.00, 1.00, 1.00, 1.00, 1.40, 1.40, 1.40, 1.40,
+        1.40, 1.40, 1.40, 1.40, 1.40, 1.40, 1.40, 1.40,
+    };
+    static const double INTEL_UOP_12K_PLUS_L2[17] = {
+        1.00, 1.00, 1.00, 1.00, 1.00, 1.35, 1.35, 1.35, 1.35,
+        1.35, 1.35, 2.50, 2.50, 2.50, 2.50, 2.50, 2.50,
+    };
+    static const double MACOS_FLAT_L1I[17] = {
+        0.45, 0.45, 0.46, 0.45, 0.46, 0.47, 0.46, 0.47, 0.47,
+        0.48, 0.48, 0.48, 0.48, 0.49, 0.49, 0.49, 0.49,
+    };
     static const double RYZEN_FLAT[17] = {
         1.159, 1.157, 1.160, 1.158, 1.161, 1.159, 1.162, 1.160, 1.158,
         1.285, 1.283, 1.284, 1.282, 1.244, 1.246, 1.243, 1.244,
@@ -176,6 +189,15 @@ static void test_mem_l1i_estimator(void)
     check_true(mem_l1i_detect(BYTES, INTEL_REAL, 17u, &uop, &l1i, &l1i_ns) && uop == 4096u &&
                    l1i == 32768u,
                "mem_l1i detects 4 KiB uop-cache exit and 32 KiB L1i on Intel real curve");
+    check_true(!mem_l1i_detect(BYTES, INTEL_UOP_ONLY_12K, 17u, &uop, &l1i, &l1i_ns) &&
+                   uop == 12288u && l1i == 0u,
+               "mem_l1i does not publish a lone 12 KiB uop-cache step as L1i");
+    check_true(!mem_l1i_detect(BYTES, INTEL_UOP_12K_PLUS_L2, 17u, &uop, &l1i, &l1i_ns) &&
+                   uop == 12288u && l1i == 0u,
+               "mem_l1i does not publish 12 KiB uop-cache when paired with >64 KiB L2");
+    check_true(!mem_l1i_detect(BYTES, MACOS_FLAT_L1I, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
+                   l1i == 0u,
+               "mem_l1i reports no threshold on gentle macOS-style flat drift");
     check_true(mem_l1i_detect(BYTES, LUCKFOX_AUTO, 17u, &uop, &l1i, &l1i_ns) && uop == 0u &&
                    l1i == 24576u,
                "mem_l1i keeps Cortex-A7 L1i at 24 KiB despite the 64 KiB L2 step");
@@ -239,6 +261,19 @@ static void test_core_rob_estimator(void)
         68.68,  66.35, 66.39, 98.00,  102.00, 70.96,  120.31, 79.91,
         126.06, 81.14, 85.09, 142.14, 118.55, 130.34, 143.60, 204.77,
     };
+    /*
+     * Noisy VM slope: 1.35x-1.40x steps around the 76..172 filler window that
+     * the old thresholds mistook for a ROB cliff. A real ROB exit jumps by at
+     * least 1.45x from the previous point, so this must stay undetected.
+     */
+    static const double NOISY_SLOPE[16] = {
+        65.0,  65.4,  64.8,  89.2,  123.5, 170.1, 236.4, 239.0,
+        241.2, 238.5, 242.0, 240.1, 243.3, 239.7, 242.8, 244.0,
+    };
+    static const double CACHE_CLIFF[16] = {
+        10.0, 10.1, 10.0, 10.2, 10.1, 10.0, 22.0, 22.5,
+        22.3, 22.6, 22.4, 22.8, 22.5, 22.7, 22.9, 23.0,
+    };
     size_t rob = 0u;
 
     check_true(core_rob_detect(OPS, SKYLAKE, 16u, &rob) && rob == 236u,
@@ -255,10 +290,46 @@ static void test_core_rob_estimator(void)
                "core_rob rejects noisy in-order curve");
     check_true(core_rob_detect(OPS, X4_OSCILLATION, 16u, &rob) && rob == 460u,
                "core_rob ignores transient prefetcher spikes before real ROB cliff");
+    check_true(!core_rob_detect(OPS, NOISY_SLOPE, 16u, &rob),
+               "core_rob rejects a noisy 1.35x-1.40x VM slope");
+    check_true(!core_rob_detect(OPS, CACHE_CLIFF, 16u, &rob),
+               "core_rob rejects a cache-resident (< 20 ns) latency cliff");
     check_true(!core_rob_detect(OPS, FLAT, 16u, &rob), "core_rob rejects flat curve");
     check_true(!core_rob_detect(NULL, FLAT, 16u, &rob), "core_rob rejects NULL ops");
     check_true(!core_rob_detect(OPS, NULL, 16u, &rob), "core_rob rejects NULL latencies");
     check_true(!core_rob_detect(OPS, FLAT, 3u, &rob), "core_rob rejects count < 4");
+}
+
+static void test_dram_row_delta_quality(void)
+{
+    lb_metric_quality_t q = {0};
+
+    dram_row_delta_quality(-5.1, -34.9, &q);
+    check_true(q.status == LB_QUALITY_NO_SIGNAL && strcmp(q.reason, "non_positive_delta") == 0,
+               "dram_row_delta_quality rejects negative row delta");
+
+    (void)memset(&q, 0, sizeof(q));
+    dram_row_delta_quality(0.0, 0.0, &q);
+    check_true(q.status == LB_QUALITY_NO_SIGNAL && strcmp(q.reason, "non_positive_delta") == 0,
+               "dram_row_delta_quality rejects zero row delta");
+
+    (void)memset(&q, 0, sizeof(q));
+    dram_row_delta_quality(1.0, 4.9, &q);
+    check_true(q.status == LB_QUALITY_NOISY && strcmp(q.reason, "small_delta") == 0,
+               "dram_row_delta_quality marks a small positive delta as noisy");
+
+    (void)memset(&q, 0, sizeof(q));
+    dram_row_delta_quality(1.0, 5.0, &q);
+    check_true(q.status == LB_QUALITY_OK && strcmp(q.reason, "measured") == 0,
+               "dram_row_delta_quality accepts a 5 percent row delta");
+
+    (void)memset(&q, 0, sizeof(q));
+    dram_row_delta_quality(10.0, 25.0, &q);
+    check_true(q.status == LB_QUALITY_OK && strcmp(q.reason, "measured") == 0,
+               "dram_row_delta_quality accepts a clear positive row delta");
+
+    dram_row_delta_quality(-1.0, -10.0, NULL);
+    check_true(true, "dram_row_delta_quality tolerates NULL output");
 }
 
 static void test_os_sched_threshold(void)
@@ -308,6 +379,7 @@ int main(void)
     test_sys_freq();
     test_mem_l1i_estimator();
     test_core_rob_estimator();
+    test_dram_row_delta_quality();
     test_os_sched_threshold();
     test_numa_dist_summarize();
 

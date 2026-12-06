@@ -14,10 +14,12 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #include <sched.h>
@@ -957,4 +959,629 @@ lb_status_t pal_numa_current_node(int32_t *node_out)
 #else
     return LB_STATUS_UNSUPPORTED;
 #endif
+}
+
+/* --------------------------------------------------------------- IPC probes */
+
+#define PAL_LINUX_FUTEX_WAIT_PRIVATE 128
+#define PAL_LINUX_FUTEX_WAKE_PRIVATE 129
+#define PAL_LINUX_IPC_PAD_BYTES 128u
+#define PAL_LINUX_EVENTFD_MAX_BYTES 65536u
+
+static int pal_linux_futex_wait(uint32_t *addr, uint32_t expected, uint32_t *stop)
+{
+#if defined(__NR_futex)
+    for (;;) {
+        const uint32_t cur = pal_atomic_load_u32_acquire(addr);
+        long rc = 0l;
+
+        if (cur != expected) {
+            return 0;
+        }
+        if (pal_atomic_load_u32_acquire(stop) != 0u) {
+            return 0;
+        }
+        rc = syscall(__NR_futex, addr, PAL_LINUX_FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0u);
+        if (rc == 0l) {
+            continue;
+        }
+        if (errno == EINTR || errno == EAGAIN) {
+            continue;
+        }
+        if (errno == ENOSYS || errno == EPERM) {
+            return -2;
+        }
+        return -1;
+    }
+#else
+    (void)addr;
+    (void)expected;
+    (void)stop;
+    return -2;
+#endif
+}
+
+static void pal_linux_futex_wake(uint32_t *addr)
+{
+#if defined(__NR_futex)
+    (void)syscall(__NR_futex, addr, PAL_LINUX_FUTEX_WAKE_PRIVATE, 1u, NULL, NULL, 0u);
+#else
+    (void)addr;
+#endif
+}
+
+typedef struct pal_linux_futex_ctx_t {
+    uint32_t seq[2];
+    uint32_t ready;
+    uint32_t stop;
+    uint32_t error;
+} pal_linux_futex_ctx_t;
+
+static void pal_linux_futex_worker(void *arg)
+{
+    pal_linux_futex_ctx_t *ctx = arg;
+    uint32_t seen_ab = 0u;
+    uint32_t seen_ba = 0u;
+
+    if (ctx == NULL) {
+        return;
+    }
+    pal_atomic_store_u32_release(&ctx->ready, 1u);
+    for (;;) {
+        const int rc = pal_linux_futex_wait(&ctx->seq[0], seen_ab, &ctx->stop);
+
+        /* cppcheck-suppress knownConditionTrueFalse */
+        if (rc == -2) {
+            ctx->error = 2u;
+            break;
+        }
+        /* cppcheck-suppress knownConditionTrueFalse */
+        if (rc < 0) {
+            ctx->error = 1u;
+            break;
+        }
+        if (pal_atomic_load_u32_acquire(&ctx->stop) != 0u) {
+            break;
+        }
+        seen_ab = pal_atomic_load_u32_acquire(&ctx->seq[0]);
+        seen_ba++;
+        pal_atomic_store_u32_release(&ctx->seq[1], seen_ba);
+        pal_linux_futex_wake(&ctx->seq[1]);
+    }
+
+    if (ctx->error != 0u) {
+        pal_atomic_store_u32_release(&ctx->stop, 1u);
+        pal_atomic_store_u32_release(&ctx->seq[1], pal_atomic_load_u32_acquire(&ctx->seq[1]) + 1u);
+        pal_linux_futex_wake(&ctx->seq[1]);
+    }
+}
+
+lb_status_t pal_platform_ipc_futex_contended(uint32_t round_trips, uint64_t *elapsed_ns,
+                                             uint64_t *handoffs)
+{
+#if defined(__NR_futex)
+    pal_linux_futex_ctx_t ctx = {0};
+    pal_thread_t *thread = NULL;
+    uint32_t probe = 0u;
+    uint32_t seen_ab = 0u;
+    uint32_t seen_ba = 0u;
+    uint64_t start = 0u;
+    uint64_t end = 0u;
+    uint32_t completed = 0u;
+    uint32_t i = 0u;
+    lb_status_t status = LB_STATUS_ERROR;
+
+    /*
+     * A wait against a value that is already different returns EAGAIN without
+     * sleeping, so this safely detects ENOSYS/EPERM before any thread starts.
+     */
+    if (syscall(__NR_futex, &probe, PAL_LINUX_FUTEX_WAIT_PRIVATE, 1u, NULL, NULL, 0u) != 0l) {
+        if (errno == ENOSYS || errno == EPERM) {
+            return LB_STATUS_UNSUPPORTED;
+        }
+        if (errno != EAGAIN && errno != EINTR) {
+            return LB_STATUS_ERROR;
+        }
+    }
+
+    thread = pal_thread_spawn(pal_linux_futex_worker, &ctx, -1, false);
+    if (thread == NULL) {
+        goto cleanup;
+    }
+    while (pal_atomic_load_u32_acquire(&ctx.ready) == 0u) {
+        /* Wait for the worker to enter its futex wait loop. */
+    }
+
+    start = pal_now_ns();
+    for (i = 0u; i < round_trips; i++) {
+        int rc = 0;
+
+        seen_ab++;
+        pal_atomic_store_u32_release(&ctx.seq[0], seen_ab);
+        pal_linux_futex_wake(&ctx.seq[0]);
+
+        rc = pal_linux_futex_wait(&ctx.seq[1], seen_ba, &ctx.stop);
+        if (rc != 0) {
+            if (rc == -2) {
+                ctx.error = 2u;
+            } else {
+                ctx.error = 1u;
+            }
+            break;
+        }
+        if (pal_atomic_load_u32_acquire(&ctx.stop) != 0u) {
+            break;
+        }
+        seen_ba = pal_atomic_load_u32_acquire(&ctx.seq[1]);
+        completed++;
+    }
+    end = pal_now_ns();
+
+    pal_atomic_store_u32_release(&ctx.stop, 1u);
+    pal_atomic_store_u32_release(&ctx.seq[0], pal_atomic_load_u32_acquire(&ctx.seq[0]) + 1u);
+    pal_atomic_store_u32_release(&ctx.seq[1], pal_atomic_load_u32_acquire(&ctx.seq[1]) + 1u);
+    pal_linux_futex_wake(&ctx.seq[0]);
+    pal_linux_futex_wake(&ctx.seq[1]);
+
+    if (pal_thread_join(thread) == LB_STATUS_OK) {
+        thread = NULL;
+    } else {
+        goto cleanup;
+    }
+    if (ctx.error == 2u) {
+        status = LB_STATUS_UNSUPPORTED;
+        goto cleanup;
+    }
+    if (ctx.error != 0u || completed == 0u) {
+        goto cleanup;
+    }
+
+    *elapsed_ns = (end >= start) ? (end - start) : 0u;
+    *handoffs = (uint64_t)completed * 2u;
+    status = LB_STATUS_OK;
+
+cleanup:
+    if (thread != NULL) {
+        pal_atomic_store_u32_release(&ctx.stop, 1u);
+        pal_atomic_store_u32_release(&ctx.seq[0], pal_atomic_load_u32_acquire(&ctx.seq[0]) + 1u);
+        pal_atomic_store_u32_release(&ctx.seq[1], pal_atomic_load_u32_acquire(&ctx.seq[1]) + 1u);
+        pal_linux_futex_wake(&ctx.seq[0]);
+        pal_linux_futex_wake(&ctx.seq[1]);
+        (void)pal_thread_join(thread);
+    }
+    return status;
+#else
+    (void)round_trips;
+    (void)elapsed_ns;
+    (void)handoffs;
+    return LB_STATUS_UNSUPPORTED;
+#endif
+}
+
+typedef struct pal_linux_eventfd_shm_t {
+    uint32_t seq_ab;
+    /* cppcheck-suppress unusedStructMember */
+    uint8_t pad_ab[PAL_LINUX_IPC_PAD_BYTES - sizeof(uint32_t)];
+    uint32_t seq_ba;
+    /* cppcheck-suppress unusedStructMember */
+    uint8_t pad_ba[PAL_LINUX_IPC_PAD_BYTES - sizeof(uint32_t)];
+    uint8_t data_ab[PAL_LINUX_EVENTFD_MAX_BYTES];
+    uint8_t data_ba[PAL_LINUX_EVENTFD_MAX_BYTES];
+} pal_linux_eventfd_shm_t;
+
+typedef struct pal_linux_eventfd_ctx_t {
+    pal_linux_eventfd_shm_t *shm;
+    int request_fd;
+    int response_fd;
+    size_t bytes;
+    uint32_t ready;
+    uint32_t stop;
+    uint32_t error;
+} pal_linux_eventfd_ctx_t;
+
+static bool pal_linux_eventfd_read(int fd, uint64_t *value)
+{
+    ssize_t count = 0;
+
+    do {
+        count = read(fd, value, sizeof(*value));
+    } while (count < 0 && errno == EINTR);
+    return count == (ssize_t)sizeof(*value);
+}
+
+static bool pal_linux_eventfd_write(int fd, uint64_t value)
+{
+    ssize_t count = 0;
+
+    do {
+        count = write(fd, &value, sizeof(value));
+    } while (count < 0 && errno == EINTR);
+    return count == (ssize_t)sizeof(value);
+}
+
+static void pal_linux_eventfd_worker(void *arg)
+{
+    pal_linux_eventfd_ctx_t *ctx = arg;
+    uint64_t value = 0u;
+
+    if (ctx == NULL) {
+        return;
+    }
+    pal_atomic_store_u32_release(&ctx->ready, 1u);
+    for (;;) {
+        uint32_t seq = 0u;
+
+        if (pal_atomic_load_u32_acquire(&ctx->stop) != 0u) {
+            break;
+        }
+        if (!pal_linux_eventfd_read(ctx->request_fd, &value)) {
+            ctx->error = 1u;
+            break;
+        }
+        if (pal_atomic_load_u32_acquire(&ctx->stop) != 0u) {
+            break;
+        }
+        (void)pal_atomic_load_u32_acquire(&ctx->shm->seq_ab);
+        pal_ipc_touch_buffer(ctx->shm->data_ab, ctx->bytes);
+        memcpy(ctx->shm->data_ba, ctx->shm->data_ab, ctx->bytes);
+        pal_ipc_touch_buffer(ctx->shm->data_ba, ctx->bytes);
+        seq = pal_atomic_load_u32_acquire(&ctx->shm->seq_ba);
+        pal_atomic_store_u32_release(&ctx->shm->seq_ba, seq + 1u);
+        if (!pal_linux_eventfd_write(ctx->response_fd, 1u)) {
+            ctx->error = 1u;
+            break;
+        }
+    }
+
+    if (ctx->error != 0u) {
+        pal_atomic_store_u32_release(&ctx->stop, 1u);
+        (void)pal_linux_eventfd_write(ctx->response_fd, 1u);
+    }
+}
+
+lb_status_t pal_platform_ipc_eventfd_msg(uint32_t round_trips, size_t bytes, uint64_t *elapsed_ns,
+                                         uint64_t *messages)
+{
+#if defined(__NR_eventfd2)
+    const size_t mapping_size = sizeof(pal_linux_eventfd_shm_t);
+    const size_t page = pal_page_size();
+    pal_linux_eventfd_shm_t *shm = MAP_FAILED;
+    pal_linux_eventfd_ctx_t ctx = {0};
+    pal_thread_t *thread = NULL;
+    uint8_t *main_buf = NULL;
+    uint64_t start = 0u;
+    uint64_t end = 0u;
+    uint64_t value = 0u;
+    uint32_t completed = 0u;
+    uint32_t i = 0u;
+    uint32_t seq_ab = 0u;
+    size_t prefault = 0u;
+    int request_fd = -1;
+    int response_fd = -1;
+    long fd = -1l;
+    lb_status_t status = LB_STATUS_ERROR;
+
+    if (bytes == 0u || bytes > (size_t)PAL_LINUX_EVENTFD_MAX_BYTES) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    shm = mmap(NULL, mapping_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shm == MAP_FAILED) {
+        goto cleanup;
+    }
+    if (page > 0u) {
+        for (prefault = 0u; prefault < mapping_size; prefault += page) {
+            ((volatile uint8_t *)shm)[prefault] = 0u;
+        }
+    }
+
+    fd = syscall(__NR_eventfd2, 0u, 0u);
+    if (fd < 0l) {
+        if (errno == ENOSYS || errno == EPERM) {
+            status = LB_STATUS_UNSUPPORTED;
+        }
+        goto cleanup;
+    }
+    request_fd = (int)fd;
+    fd = syscall(__NR_eventfd2, 0u, 0u);
+    if (fd < 0l) {
+        if (errno == ENOSYS || errno == EPERM) {
+            status = LB_STATUS_UNSUPPORTED;
+        }
+        goto cleanup;
+    }
+    response_fd = (int)fd;
+
+    main_buf = malloc(bytes);
+    if (main_buf == NULL) {
+        status = LB_STATUS_NOMEM;
+        goto cleanup;
+    }
+    memset(main_buf, 0x3c, bytes);
+
+    ctx.shm = shm;
+    ctx.request_fd = request_fd;
+    ctx.response_fd = response_fd;
+    ctx.bytes = bytes;
+
+    thread = pal_thread_spawn(pal_linux_eventfd_worker, &ctx, -1, false);
+    if (thread == NULL) {
+        goto cleanup;
+    }
+    while (pal_atomic_load_u32_acquire(&ctx.ready) == 0u) {
+        /* Wait for the worker to enter its eventfd loop. */
+    }
+
+    start = pal_now_ns();
+    for (i = 0u; i < round_trips; i++) {
+        memcpy(shm->data_ab, main_buf, bytes);
+        pal_ipc_touch_buffer(shm->data_ab, bytes);
+        seq_ab++;
+        pal_atomic_store_u32_release(&shm->seq_ab, seq_ab);
+        if (!pal_linux_eventfd_write(request_fd, 1u)) {
+            break;
+        }
+        if (!pal_linux_eventfd_read(response_fd, &value)) {
+            break;
+        }
+        if (pal_atomic_load_u32_acquire(&ctx.stop) != 0u) {
+            break;
+        }
+        (void)pal_atomic_load_u32_acquire(&shm->seq_ba);
+        pal_ipc_touch_buffer(shm->data_ba, bytes);
+        completed++;
+    }
+    end = pal_now_ns();
+
+    pal_atomic_store_u32_release(&ctx.stop, 1u);
+    (void)pal_linux_eventfd_write(request_fd, 1u);
+    (void)pal_linux_eventfd_write(response_fd, 1u);
+
+    if (pal_thread_join(thread) == LB_STATUS_OK) {
+        thread = NULL;
+    } else {
+        goto cleanup;
+    }
+    if (ctx.error != 0u || completed == 0u) {
+        goto cleanup;
+    }
+
+    *elapsed_ns = (end >= start) ? (end - start) : 0u;
+    *messages = (uint64_t)completed * 2u;
+    status = LB_STATUS_OK;
+
+cleanup:
+    if (thread != NULL) {
+        pal_atomic_store_u32_release(&ctx.stop, 1u);
+        if (request_fd >= 0) {
+            (void)pal_linux_eventfd_write(request_fd, 1u);
+        }
+        if (response_fd >= 0) {
+            (void)pal_linux_eventfd_write(response_fd, 1u);
+        }
+        (void)pal_thread_join(thread);
+    }
+    if (request_fd >= 0) {
+        (void)close(request_fd);
+    }
+    if (response_fd >= 0) {
+        (void)close(response_fd);
+    }
+    free(main_buf);
+    if (shm != MAP_FAILED) {
+        (void)munmap(shm, mapping_size);
+    }
+    return status;
+#else
+    (void)round_trips;
+    (void)bytes;
+    (void)elapsed_ns;
+    (void)messages;
+    return LB_STATUS_UNSUPPORTED;
+#endif
+}
+
+lb_status_t pal_platform_ipc_unfair_uncontended(uint32_t iterations, uint64_t *elapsed_ns,
+                                                uint64_t *ops)
+{
+    (void)iterations;
+    if (elapsed_ns != NULL) {
+        *elapsed_ns = 0u;
+    }
+    if (ops != NULL) {
+        *ops = 0u;
+    }
+    return LB_STATUS_UNSUPPORTED;
+}
+
+lb_status_t pal_platform_ipc_dispatch_contended(uint32_t round_trips, uint64_t *elapsed_ns,
+                                                uint64_t *handoffs)
+{
+    (void)round_trips;
+    if (elapsed_ns != NULL) {
+        *elapsed_ns = 0u;
+    }
+    if (handoffs != NULL) {
+        *handoffs = 0u;
+    }
+    return LB_STATUS_UNSUPPORTED;
+}
+
+static bool pal_linux_read_line(const char *path, char *out, size_t capacity)
+{
+    FILE *file = NULL;
+    size_t len = 0u;
+
+    if (out == NULL || capacity == 0u) {
+        return false;
+    }
+    out[0] = '\0';
+    file = fopen(path, "r");
+    if (file == NULL) {
+        return false;
+    }
+    if (fgets(out, (int)capacity, file) == NULL) {
+        (void)fclose(file);
+        return false;
+    }
+    (void)fclose(file);
+    len = strlen(out);
+    while (len > 0u && (out[len - 1u] == '\n' || out[len - 1u] == '\r')) {
+        out[--len] = '\0';
+    }
+    return len > 0u;
+}
+
+static uint64_t pal_linux_parse_cache_size(const char *text)
+{
+    char *end = NULL;
+    unsigned long long value = 0ull;
+    uint64_t mult = 1u;
+
+    if (text == NULL || text[0] < '0' || text[0] > '9') {
+        return 0u;
+    }
+    errno = 0;
+    value = strtoull(text, &end, 10);
+    if (errno == ERANGE || end == text) {
+        return 0u;
+    }
+    if (*end == 'K' || *end == 'k') {
+        mult = UINT64_C(1024);
+    } else if (*end == 'M' || *end == 'm') {
+        mult = UINT64_C(1024) * UINT64_C(1024);
+    } else if (*end == 'G' || *end == 'g') {
+        mult = UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
+    } else if (*end != '\0') {
+        return 0u;
+    }
+    if ((uint64_t)value > (UINT64_MAX / mult)) {
+        return 0u;
+    }
+    return (uint64_t)value * mult;
+}
+
+static uint64_t pal_linux_cache_hint(int32_t cpu_id, unsigned int target_level, bool instruction)
+{
+    const int32_t target_cpu = (cpu_id >= 0) ? cpu_id : 0;
+    uint64_t best = 0u;
+    size_t idx = 0u;
+
+    for (idx = 0u; idx < 16u; idx++) {
+        char path[160] = {0};
+        char buf[64] = {0};
+        char *end = NULL;
+        unsigned long long level = 0ull;
+
+        (void)snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%zu/level",
+                       (int)target_cpu, idx);
+        if (!pal_linux_read_line(path, buf, sizeof(buf))) {
+            if (idx == 0u && target_cpu != 0) {
+                return pal_linux_cache_hint(0, target_level, instruction);
+            }
+            break;
+        }
+        level = strtoull(buf, &end, 10);
+        if (end == buf || level != (unsigned long long)target_level) {
+            continue;
+        }
+
+        (void)snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%zu/type",
+                       (int)target_cpu, idx);
+        if (!pal_linux_read_line(path, buf, sizeof(buf))) {
+            continue;
+        }
+        if (instruction) {
+            if (strcmp(buf, "Instruction") != 0) {
+                continue;
+            }
+        } else if (strcmp(buf, "Instruction") == 0) {
+            continue;
+        }
+
+        (void)snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%zu/size",
+                       (int)target_cpu, idx);
+        if (pal_linux_read_line(path, buf, sizeof(buf))) {
+            const uint64_t bytes = pal_linux_parse_cache_size(buf);
+
+            if (bytes > best) {
+                best = bytes;
+            }
+        }
+    }
+    return best;
+}
+
+/*
+ * The hypervisor CPU flag is the cheapest reliable signal on Linux. DMI strings
+ * catch guests whose kernel hides the flag, and /sys/hypervisor/type covers Xen
+ * dom0-style environments where /proc/cpuinfo may not advertise it either.
+ */
+bool pal_is_virtualized(void)
+{
+    static const char *const DMI_PATHS[] = {
+        "/sys/class/dmi/id/product_name",    "/sys/class/dmi/id/sys_vendor",
+        "/sys/class/dmi/id/board_vendor",    "/sys/class/dmi/id/bios_vendor",
+        "/sys/class/dmi/id/product_version",
+    };
+    static const char *const DMI_MARKERS[] = {
+        "QEMU",
+        "KVM",
+        "VirtualBox",
+        "VMware",
+        "Xen",
+        "Hyper-V",
+        "Parallels",
+        "Bochs",
+        "OpenStack",
+        "Amazon EC2",
+        "Google Compute Engine",
+    };
+    FILE *file = NULL;
+    char line[512];
+    size_t i = 0u;
+
+    file = fopen("/proc/cpuinfo", "r");
+    if (file != NULL) {
+        while (fgets(line, (int)sizeof(line), file) != NULL) {
+            if (pal_linux_contains(line, "hypervisor")) {
+                (void)fclose(file);
+                return true;
+            }
+        }
+        (void)fclose(file);
+    }
+
+    if (pal_linux_read_line("/sys/hypervisor/type", line, sizeof(line))) {
+        return true;
+    }
+
+    for (i = 0u; i < (sizeof(DMI_PATHS) / sizeof(DMI_PATHS[0])); i++) {
+        size_t marker = 0u;
+
+        if (!pal_linux_read_line(DMI_PATHS[i], line, sizeof(line))) {
+            continue;
+        }
+        for (marker = 0u; marker < (sizeof(DMI_MARKERS) / sizeof(DMI_MARKERS[0])); marker++) {
+            if (pal_linux_contains(line, DMI_MARKERS[marker])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+uint64_t pal_l1i_cache_bytes_hint(int32_t cpu_id)
+{
+    return pal_linux_cache_hint(cpu_id, 1u, true);
+}
+
+uint64_t pal_l2_cache_bytes_hint(int32_t cpu_id)
+{
+    return pal_linux_cache_hint(cpu_id, 2u, false);
+}
+
+uint64_t pal_l3_cache_bytes_hint(int32_t cpu_id)
+{
+    return pal_linux_cache_hint(cpu_id, 3u, false);
 }

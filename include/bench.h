@@ -88,6 +88,9 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg);
 lb_status_t dram_row_run(const lb_cfg_t *cfg);
 lb_status_t dram_lat_run(const lb_cfg_t *cfg);
 
+/* Classify a dram row same/cross delta into a quality status and reason. */
+void dram_row_delta_quality(double delta_ns, double delta_pct, lb_metric_quality_t *q_out);
+
 /* Topology atomics, false sharing, and ping-pong, implemented in bench_topo.c. */
 lb_status_t topo_atomic_run(const lb_cfg_t *cfg);
 lb_status_t topo_falseshare_run(const lb_cfg_t *cfg);
@@ -103,6 +106,14 @@ lb_status_t os_sig_run(const lb_cfg_t *cfg);
 lb_status_t os_sleep_run(const lb_cfg_t *cfg);
 lb_status_t os_swap_run(const lb_cfg_t *cfg);
 lb_status_t os_sched_run(const lb_cfg_t *cfg);
+
+/* IPC synchronization and message-transport subtests, implemented in bench_ipc.c. */
+lb_status_t ipc_sync_run(const lb_cfg_t *cfg);
+lb_status_t ipc_msg_run(const lb_cfg_t *cfg);
+
+/* Filesystem read and durability subtests, implemented in src/bench/bench_io.c. */
+lb_status_t io_read_run(const lb_cfg_t *cfg);
+lb_status_t io_fsync_run(const lb_cfg_t *cfg);
 
 /* NUMA latency and bandwidth subtests, implemented in src/bench/bench_numa.c. */
 lb_status_t numa_dist_run(const lb_cfg_t *cfg);

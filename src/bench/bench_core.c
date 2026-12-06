@@ -74,15 +74,17 @@
 #define CORE_OP_REPEATS 3u
 
 /* core rob: two independent L3/DRAM misses separated by N mixed int/FP fillers. */
-#define CORE_ROB_MAX_BYTES (UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024))
-#define CORE_ROB_FAST_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
+#define CORE_ROB_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+#define CORE_ROB_FAST_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define CORE_ROB_MIN_NODES 256u
 #define CORE_ROB_PAIRS UINT64_C(393216)
 #define CORE_ROB_FAST_PAIRS UINT64_C(262144)
-#define CORE_ROB_REPEATS 3u
+#define CORE_ROB_REPEATS 5u
 #define CORE_ROB_CHUNK_OPS 32u
-#define CORE_ROB_POINTS 16u
+#define CORE_ROB_POINTS 19u
 #define CORE_ROB_OVERHEAD_OPS 12u
+#define CORE_ROB_TARGET_FILLER_OPS UINT64_C(64000000)
+#define CORE_ROB_MIN_POINT_PAIRS UINT64_C(8192)
 
 typedef uint64_t (*core_ilp_fn_t)(uint64_t iterations);
 
@@ -109,7 +111,7 @@ static const char *const CORE_STLF_NAMES[CORE_STLF_CASES] = {
 };
 
 static const size_t CORE_ROB_CHUNKS[CORE_ROB_POINTS] = {
-    0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 18u, 20u, 24u,
+    0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u, 18u, 20u, 24u, 32u, 48u, 64u,
 };
 
 /*
@@ -770,7 +772,7 @@ lb_status_t core_align_run(const lb_cfg_t *cfg)
     {
         char human[LB_NAME_MAX] = {0};
 
-        (void)tty_format_bytes((uint64_t)(2u * page_size), human, sizeof(human));
+        (void)tty_format_bytes(2u * (uint64_t)page_size, human, sizeof(human));
         tty_section(cfg, "Unaligned reads");
         tty_kv(cfg, "Page size", "%zu bytes", page_size);
         tty_kv(cfg, "Buffer", "%s", human);
@@ -1052,7 +1054,7 @@ lb_status_t core_stlf_run(const lb_cfg_t *cfg)
     {
         char human[LB_NAME_MAX] = {0};
 
-        (void)tty_format_bytes((uint64_t)(2u * page_size), human, sizeof(human));
+        (void)tty_format_bytes(2u * (uint64_t)page_size, human, sizeof(human));
         tty_section(cfg, "Store-to-load forwarding");
         tty_kv(cfg, "Page size", "%zu bytes", page_size);
         tty_kv(cfg, "Buffer", "%s", human);
@@ -1436,6 +1438,8 @@ static PAL_NOINLINE uint64_t core_rob_walk(const lb_chase_node_t *start_a,
 bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count, size_t *rob_out)
 {
     double base_ns = 0.0;
+    double early[3] = {0.0, 0.0, 0.0};
+    size_t early_count = 0u;
     size_t start_idx = 0u;
     size_t i = 0u;
 
@@ -1449,15 +1453,51 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
     /*
      * When the first point has zero filler chunks, skip its loop-entry delta
      * (0 -> 32) so activating the inner filler loop cannot look like a ROB cliff.
+     * The baseline is the median of the first three shallow points instead of
+     * their minimum: a single low sample in a noisy VM cannot lower the plateau
+     * and make a later 1.35x-1.40x slope look like a 1.6x cliff.
      */
     start_idx = (ops[0] < 32u) ? 1u : 0u;
-    base_ns = ns_per_pair[start_idx];
-    for (i = start_idx + 1u; i < count && ops[i] <= 96u; i++) {
-        if (ns_per_pair[i] > 0.0 && (base_ns <= 0.0 || ns_per_pair[i] < base_ns)) {
-            base_ns = ns_per_pair[i];
+    for (i = start_idx; i < count && ops[i] <= 96u && early_count < 3u; i++) {
+        if (ns_per_pair[i] > 0.0) {
+            early[early_count] = ns_per_pair[i];
+            early_count++;
         }
     }
-    if (!(base_ns > 0.0)) {
+    if (early_count == 0u) {
+        return false;
+    }
+    if (early_count == 2u && early[1] < early[0]) {
+        const double swap = early[0];
+
+        early[0] = early[1];
+        early[1] = swap;
+    } else if (early_count == 3u) {
+        if (early[1] < early[0]) {
+            const double swap = early[0];
+
+            early[0] = early[1];
+            early[1] = swap;
+        }
+        if (early[2] < early[1]) {
+            const double swap = early[1];
+
+            early[1] = early[2];
+            early[2] = swap;
+        }
+        if (early[1] < early[0]) {
+            const double swap = early[0];
+
+            early[0] = early[1];
+            early[1] = swap;
+        }
+    }
+    base_ns = early[early_count / 2u];
+    /*
+     * Two independent cache-resident hits (< 20 ns/pair) cannot expose a ROB
+     * stall on DRAM misses; reject cache-level cliffs early.
+     */
+    if (!(base_ns >= 20.0)) {
         return false;
     }
 
@@ -1469,13 +1509,19 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
         if (prev <= 0.0) {
             continue;
         }
-        if (prev <= (base_ns * 1.45) && cur >= (prev * 1.35) && cur >= (base_ns * 1.35) &&
-            next >= (base_ns * 1.30)) {
+        /*
+         * A real ROB cliff is a sharp, sustained step: every reference curve
+         * rises by at least 1.45x from the previous point and 1.60x from the
+         * plateau, and the whole tail stays at least 1.45x above the plateau.
+         * Softer 1.35x-1.40x slopes on cloud VMs are noise, not a ROB exit.
+         */
+        if (prev <= (base_ns * 1.45) && cur >= (prev * 1.45) && cur >= (base_ns * 1.60) &&
+            next >= (base_ns * 1.45)) {
             bool sustained = true;
             size_t tail = 0u;
 
             for (tail = i + 2u; tail < count; tail++) {
-                if (ns_per_pair[tail] < (base_ns * 1.25)) {
+                if (ns_per_pair[tail] < (base_ns * 1.45)) {
                     sustained = false;
                     break;
                 }
@@ -1506,6 +1552,7 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
     size_t rob_est = 0u;
     bool detected = false;
     uint64_t baseline = 0u;
+    double drift = 0.0;
     size_t point = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -1518,8 +1565,12 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
 
     lb_bench_apply_runtime(cfg);
 
-    arena_bytes =
-        lb_bench_arena_cap(cfg, cfg->fast ? CORE_ROB_FAST_BYTES : CORE_ROB_MAX_BYTES, true);
+    /*
+     * Two independent chains split the arena in half; target 3x L3 so each
+     * chain exceeds L3/2 and clears the 2x L3 validity floor even after rounding.
+     */
+    arena_bytes = lb_bench_working_set_bytes(
+        cfg, cfg->fast ? CORE_ROB_FAST_BYTES : CORE_ROB_MAX_BYTES, 3u, true);
     arena_bytes = (arena_bytes / CORE_MLP_NODE_BYTES) * CORE_MLP_NODE_BYTES;
     node_count = arena_bytes / CORE_MLP_NODE_BYTES;
     half = node_count / 2u;
@@ -1529,6 +1580,7 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
     }
     node_count = half * 2u;
     arena_bytes = node_count * CORE_MLP_NODE_BYTES;
+    lb_passport_mutable()->measurement.core_rob_arena_bytes = (uint64_t)arena_bytes;
     if (pairs > (uint64_t)half) {
         pairs = (uint64_t)half;
     }
@@ -1580,16 +1632,38 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
         const size_t chunks = CORE_ROB_CHUNKS[point];
         const size_t fillers = chunks * (size_t)CORE_ROB_CHUNK_OPS;
         double samples[CORE_ROB_REPEATS] = {0.0};
+        uint64_t point_pairs = pairs;
         size_t repeat = 0u;
+
+        /*
+         * Keep the dense 0..24-chunk window at full precision. Only the new
+         * 32/48/64-chunk tail is time-scaled, where the filler work would
+         * otherwise dominate the run time.
+         */
+        if (chunks > 24u) {
+            const uint64_t filler_ops = (uint64_t)chunks * (uint64_t)CORE_ROB_CHUNK_OPS * 2u;
+
+            point_pairs = CORE_ROB_TARGET_FILLER_OPS / filler_ops;
+            if (point_pairs > pairs) {
+                point_pairs = pairs;
+            }
+            if (point_pairs < CORE_ROB_MIN_POINT_PAIRS) {
+                point_pairs = CORE_ROB_MIN_POINT_PAIRS;
+            }
+        }
+        if (point_pairs > (uint64_t)half) {
+            point_pairs = (uint64_t)half;
+        }
 
         ops_grid[point] = fillers + (size_t)CORE_ROB_OVERHEAD_OPS;
         for (repeat = 0u; repeat < repeats; repeat++) {
             const uint64_t begin = pal_now_ns();
-            const uint64_t sink = core_rob_walk(&nodes[0].head, &nodes[half].head, chunks, pairs);
+            const uint64_t sink =
+                core_rob_walk(&nodes[0].head, &nodes[half].head, chunks, point_pairs);
             const uint64_t end = pal_now_ns();
 
             g_core_sink = sink;
-            samples[repeat] = lb_bench_ns_per_op(begin, end, pairs);
+            samples[repeat] = lb_bench_ns_per_op(begin, end, point_pairs);
         }
         lb_bench_cool(cfg);
         lat[point] = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
@@ -1628,7 +1702,30 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
     tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
-    lb_bench_canary_finish(cfg, baseline, true);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    {
+        lb_passport_t *passport = lb_passport_mutable();
+        const uint64_t l3_hint = pal_l3_cache_bytes_hint(cfg->cpu_id);
+
+        if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &passport->quality.rob)) {
+            if (l3_hint == 0u && lat[0] > 0.0 && lat[0] < 20.0) {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_BELOW_L3,
+                                        "pair_lat_below_20ns");
+            } else if (!detected) {
+                if (pal_is_virtualized()) {
+                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
+                                            "virtualized_noise");
+                } else {
+                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
+                                            "no_rob_cliff");
+                }
+            } else if (drift < -10.0) {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_NOISY, "dvfs_drift");
+            } else {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_OK, "measured");
+            }
+        }
+    }
     status = LB_STATUS_OK;
 
 cleanup:

@@ -38,7 +38,12 @@
 #define NUMA_BW_MIN_SLICE_BYTES 4096u
 #define NUMA_BW_REPEATS 3u
 #define NUMA_BW_FAST_REPEATS 2u
-#define NUMA_BW_READY_TIMEOUT_NS UINT64_C(5000000000)
+/*
+ * Same oversubscription hazard as dram bw: a loaded host can take longer than
+ * 5 s to bring every worker through its warm-up. Sleep while waiting so the
+ * main thread does not compete with the workers for CPU time.
+ */
+#define NUMA_BW_READY_TIMEOUT_NS UINT64_C(30000000000)
 
 typedef struct numa_chase_node_t {
     lb_chase_node_t head;
@@ -467,6 +472,7 @@ static lb_status_t numa_bw_measure_pair(const pal_numa_node_t *cpu_node, const p
                 status = LB_STATUS_ERROR;
                 goto release;
             }
+            pal_sleep_ms(1u);
         }
     }
 

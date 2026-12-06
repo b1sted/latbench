@@ -27,6 +27,7 @@
 #
 # Environment defaults (used when the matching option is not given):
 #   RUN_CLANG, RUN_LEAKS, RUN_ALL_PROBES, RUN_AUTO, RUN_EXTRA, RDIR
+#   AUTO_REPEATS (full=5, live=3; smoke=5 in CI, else 1), AUTO_COOL_MS (0)
 
 set -euo pipefail
 
@@ -71,6 +72,7 @@ Options:
 
 Environment:
   RUN_CLANG, RUN_LEAKS, RUN_ALL_PROBES, RUN_AUTO, RUN_EXTRA, RDIR
+  AUTO_REPEATS (full=5, live=3; smoke=5 in CI, else 1), AUTO_COOL_MS (0)
 EOF
 }
 
@@ -169,7 +171,33 @@ AUTO="${AUTO:-$(bool_or_default "${RUN_AUTO:-}" "$default_auto")}"
 EXTRA="${EXTRA:-$(bool_or_default "${RUN_EXTRA:-}" "$default_extra")}"
 RDIR="${RDIR_OPT:-${RDIR:-$default_rdir}}"
 
+ci_auto_repeats=1
+case "${CI:-}" in
+true | TRUE | 1 | yes | on) ci_auto_repeats=5 ;;
+esac
+case "$PROFILE" in
+full) default_auto_repeats=5 ;;
+live) default_auto_repeats=3 ;;
+smoke) default_auto_repeats=$ci_auto_repeats ;;
+*) default_auto_repeats=1 ;;
+esac
+AUTO_REPEATS="${AUTO_REPEATS:-$default_auto_repeats}"
+AUTO_COOL_MS="${AUTO_COOL_MS:-0}"
+case "$AUTO_REPEATS" in
+'' | *[!0-9]*) die "AUTO_REPEATS must be an integer in 1..64" ;;
+esac
+[ "$AUTO_REPEATS" -ge 1 ] && [ "$AUTO_REPEATS" -le 64 ] ||
+    die "AUTO_REPEATS must be in 1..64 (got $AUTO_REPEATS)"
+case "$AUTO_COOL_MS" in
+'' | *[!0-9]*) die "AUTO_COOL_MS must be a non-negative integer" ;;
+esac
+AUTO_REPEAT_ARGS=(--repeat "$AUTO_REPEATS")
+if [ "$AUTO_COOL_MS" -gt 0 ]; then
+    AUTO_REPEAT_ARGS+=(--cool-ms "$AUTO_COOL_MS")
+fi
+
 mkdir -p "$RDIR"
+: >"$RDIR/summary.log"
 
 require_tools() {
     local tool
@@ -212,18 +240,21 @@ collect_env() {
 
 run_build_matrix() {
     step "Running style, lint, -O3, static, Clang, and GCC checks"
-    make style-check
+    make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
 
     if command -v clang-format >/dev/null 2>&1; then
-        make format-check
+        make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
     else
-        echo "clang-format not installed, skipping format-check"
+        log "SKIP: format-check (clang-format not installed)"
     fi
     if command -v clang-format >/dev/null 2>&1 &&
         { command -v clang-tidy >/dev/null 2>&1 || command -v cppcheck >/dev/null 2>&1; }; then
-        make lint
+        make lint 2>&1 | tee "$RDIR/lint.txt"
+        log "PASS: lint"
     else
-        echo "clang-format plus clang-tidy or cppcheck required, skipping lint"
+        log "SKIP: lint (clang-format plus clang-tidy or cppcheck required)"
     fi
 
     make clean
@@ -245,8 +276,9 @@ run_build_matrix() {
             make clean
             CC=clang make dev
             CC=clang make test 2>&1 | tee "$RDIR/test-clang.txt"
+            log "PASS: Clang build and tests"
         else
-            echo "warning: clang requested but not installed, skipping Clang matrix" >&2
+            log "SKIP: Clang matrix (clang not installed)"
         fi
     fi
 
@@ -284,11 +316,11 @@ run_cli_contract() {
     local log_file="$RDIR/cli-checks.txt"
     local cli_err="$RDIR/cli.err"
     : >"$log_file"
-    FAILS=0
+    local cli_fails=0
 
     record_fail() {
         echo "FAIL: $*" | tee -a "$log_file"
-        FAILS=$((FAILS + 1))
+        cli_fails=$((cli_fails + 1))
     }
 
     check_ok0() {
@@ -323,7 +355,7 @@ run_cli_contract() {
     check_ok0 "$BIN" --version
     check_ok0 "$BIN" auto --help
     check_ok0 "$BIN" selftest --help
-    for mod in sys mem tlb core branch dram topo os numa; do
+    for mod in sys mem tlb core branch dram topo os numa ipc io; do
         check_ok0 "$BIN" "$mod"
         check_ok0 "$BIN" "$mod" --help
     done
@@ -378,6 +410,10 @@ run_cli_contract() {
     check_fail2 "$BIN" auto --no-timing
     check_fail2 "$BIN" auto extra_subtest
     check_fail2 "$BIN" selftest extra_subtest
+    check_fail2 "$BIN" mem size --io-dir /tmp
+    check_fail2 "$BIN" io read --io-dir
+    check_fail2 "$BIN" auto --io-dir /tmp
+    check_fail2 "$BIN" io read --io-dir ""
     rm -f "$cli_err"
 
     if command -v script >/dev/null 2>&1; then
@@ -398,11 +434,51 @@ run_cli_contract() {
         echo "script not installed, skipping PTY checks" | tee -a "$log_file"
     fi
 
-    if [ "$FAILS" -ne 0 ]; then
-        echo "error: CLI contract failed ($FAILS checks)" >&2
+    if [ "$cli_fails" -ne 0 ]; then
+        echo "error: CLI contract failed ($cli_fails checks)" >&2
+        FAILS=$((FAILS + cli_fails))
         exit 1
     fi
     echo "CLI contract: ALL OK" | tee -a "$log_file"
+}
+
+summarize_auto_quality() {
+    local json_file=$1
+    local summary=""
+    local rc=0
+
+    [ -s "$json_file" ] || return 0
+    if ! command -v python3 >/dev/null 2>&1; then
+        log "quality: unavailable (python3 not installed)"
+        return 0
+    fi
+    if summary="$(python3 "$REPO_ROOT/tools/verify/summarize_quality.py" \
+        --platform riscv64 --arch "$(uname -m 2>/dev/null || echo riscv64)" \
+        --profile "$PROFILE" "$json_file" 2>&1)"; then
+        rc=0
+    else
+        rc=$?
+    fi
+
+    if [ -n "$summary" ]; then
+        printf '%s\n' "$summary" | tee -a "$RDIR/summary.log"
+    fi
+
+    case "$rc" in
+    0) ;;
+    1) log "quality: unavailable (invalid auto JSON)" ;;
+    2)
+        if [ "$PROFILE" = "full" ]; then
+            rec_fail "auto JSON missing quality/measurement metadata"
+        fi
+        ;;
+    3)
+        if [ "$PROFILE" = "full" ]; then
+            rec_fail "stable auto quality metrics failed"
+        fi
+        ;;
+    *) log "quality: unavailable (invalid auto JSON)" ;;
+    esac
 }
 
 run_auto_profiles() {
@@ -410,19 +486,20 @@ run_auto_profiles() {
     local qos_warns
     "$BIN" -V | tee "$RDIR/version.txt"
 
-    "$BIN" auto --no-color 2>&1 | tee "$RDIR/auto.txt"
-    "$BIN" auto --csv >"$RDIR/auto.csv" 2>"$RDIR/auto-csv.err"
-    "$BIN" auto --json >"$RDIR/auto.json" 2>"$RDIR/auto-json.err"
+    "$BIN" auto "${AUTO_REPEAT_ARGS[@]}" --out-dir "$RDIR" --emit text,csv,json \
+        --no-color >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
+    rm -f "$RDIR/auto-stdout.txt"
 
-    python3 -m json.tool "$RDIR/auto.json" >/dev/null
+    if ! python3 -m json.tool "$RDIR/auto.json" >/dev/null; then
+        rec_fail "auto JSON invalid"
+    fi
     if grep -q "$ESC" "$RDIR/auto.csv" "$RDIR/auto.json"; then
-        echo "error: ANSI escape leaked into auto CSV/JSON stdout" >&2
-        exit 1
+        rec_fail "ANSI escape leaked into auto CSV/JSON stdout"
     fi
     if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
-        echo "error: prose leaked into auto CSV/JSON stdout" >&2
-        exit 1
+        rec_fail "prose leaked into auto CSV/JSON stdout"
     fi
+    summarize_auto_quality "$RDIR/auto.json"
 
     {
         echo "=== auto --qos perf (expect exactly 1 QoS warning on Linux) ==="
@@ -499,6 +576,10 @@ run_probes() {
         "os sleep"
         "os swap"
         "os sched"
+        "ipc sync"
+        "ipc msg"
+        "io read"
+        "io fsync"
     )
     local subtests=(
         "sys info" "sys timer" "sys freq" "sys throttle"
@@ -512,6 +593,7 @@ run_probes() {
         "numa dist" "numa bw"
         "os syscall" "os ctx" "os ctx --mode thread" "os ctx --mode proc"
         "os wakeup" "os shootdown" "os fork" "os sig" "os sleep" "os swap" "os sched"
+        "ipc sync" "ipc msg" "io read" "io fsync"
     )
     local min_mem_probes=(
         "mem size" "mem line" "mem assoc" "mem prefetch"
@@ -524,7 +606,7 @@ run_probes() {
 
     : >"$RDIR/probes.txt"
     : >"$RDIR/edge-matrix.txt"
-    FAILS=0
+    local probe_fails=0
     avail_cpus="$(nproc 2>/dev/null || echo 1)"
 
     for probe in "${probes[@]}"; do
@@ -541,7 +623,7 @@ run_probes() {
         fi
         if [ "$rc" -ne 0 ]; then
             echo "FAIL (exit $rc): $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
     done
 
@@ -556,14 +638,14 @@ run_probes() {
         "$BIN" $probe $extra --json >"$RDIR/p.json" 2>"$RDIR/p.err" || rc=$?
         if [ "$rc" -ne 0 ]; then
             echo "FAIL JSON exit=$rc: $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         elif ! python3 -c 'import json, math, sys; json.load(open(sys.argv[1]), parse_constant=lambda c: sys.exit("non-finite: " + c), parse_float=lambda s: float(s) if math.isfinite(float(s)) else sys.exit("non-finite: " + s))' "$RDIR/p.json" 2>>"$RDIR/edge-matrix.txt"; then
             echo "FAIL JSON invalid: $probe" | tee -a "$RDIR/edge-matrix.txt"
             cat "$RDIR/p.json" >>"$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         elif grep -q "$ESC" "$RDIR/p.json"; then
             echo "FAIL JSON ANSI leak: $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
 
         rc=0
@@ -571,7 +653,7 @@ run_probes() {
         "$BIN" $probe $extra --csv >"$RDIR/p.csv" 2>"$RDIR/p.err" || rc=$?
         if [ "$rc" -ne 0 ]; then
             echo "FAIL CSV exit=$rc: $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         elif [ ! -s "$RDIR/p.csv" ]; then
             if [ "$avail_cpus" -lt 2 ]; then
                 case "$probe" in
@@ -580,16 +662,16 @@ run_probes() {
                     ;;
                 *)
                     echo "FAIL CSV empty: $probe" | tee -a "$RDIR/edge-matrix.txt"
-                    FAILS=$((FAILS + 1))
+                    probe_fails=$((probe_fails + 1))
                     ;;
                 esac
             else
                 echo "FAIL CSV empty: $probe" | tee -a "$RDIR/edge-matrix.txt"
-                FAILS=$((FAILS + 1))
+                probe_fails=$((probe_fails + 1))
             fi
         elif grep -q "$ESC" "$RDIR/p.csv"; then
             echo "FAIL CSV ANSI leak: $probe" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
     done
 
@@ -600,7 +682,7 @@ run_probes() {
         echo "max-mem=1 rc=$rc: $probe" >>"$RDIR/edge-matrix.txt"
         if [ "$rc" -ne 0 ]; then
             cat "$RDIR/p.err" >>"$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
     done
 
@@ -611,7 +693,7 @@ run_probes() {
         echo "batch-ms=0 rc=$rc: $probe" >>"$RDIR/edge-matrix.txt"
         if [ "$rc" -ne 0 ]; then
             cat "$RDIR/p.err" >>"$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         fi
     done
 
@@ -637,24 +719,33 @@ run_probes() {
             fi
         } >"$RDIR/taskset.txt" 2>&1 || {
             echo "FAIL taskset edge checks" | tee -a "$RDIR/edge-matrix.txt"
-            FAILS=$((FAILS + 1))
+            probe_fails=$((probe_fails + 1))
         }
     else
         echo "taskset not installed, skipping cpuset checks" | tee -a "$RDIR/edge-matrix.txt"
     fi
 
     rm -f "$RDIR/p.out" "$RDIR/p.err" "$RDIR/p.json" "$RDIR/p.csv"
-    echo "Edge matrix failures: $FAILS" | tee -a "$RDIR/edge-matrix.txt"
-    [ "$FAILS" -eq 0 ] || exit 1
+    echo "Edge matrix failures: $probe_fails" | tee -a "$RDIR/edge-matrix.txt"
+    FAILS=$((FAILS + probe_fails))
+    [ "$probe_fails" -eq 0 ] || exit 1
 }
 
 run_smoke() {
     step "Building and running unit tests"
     make clean
-    make style-check
-    make dev
-    make
-    make test
+    make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
+    if command -v clang-format >/dev/null 2>&1; then
+        make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
+    else
+        log "SKIP: format-check (clang-format not installed)"
+    fi
+    make dev 2>&1 | tee "$RDIR/test-dev.txt"
+    make 2>&1 | tee -a "$RDIR/test-dev.txt"
+    make test 2>&1 | tee -a "$RDIR/test-dev.txt"
+    log "PASS: dev, release, and unit tests"
 
     step "Running CLI and auto smoke checks"
     "$BIN" -V
@@ -672,18 +763,24 @@ run_smoke() {
 
     "$BIN" sys info --no-color | tee "$RDIR/sys-info.txt"
     "$BIN" sys timer --no-color | tee "$RDIR/sys-timer.txt"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --no-color 2>&1 | tee "$RDIR/auto.txt"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --csv >"$RDIR/auto.csv" 2>"$RDIR/csv.err"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --json >"$RDIR/auto.json" 2>"$RDIR/json.err"
+    "$BIN" auto "${AUTO_REPEAT_ARGS[@]}" --batch-ms 1 --max-mem 4 --out-dir "$RDIR" \
+        --emit text,csv,json --no-color --quiet 2>"$RDIR/auto.err"
 
     grep -q '^module,subtest,metric,value,unit$' "$RDIR/auto.csv"
     grep -q '^auto,passport,freq_ghz,' "$RDIR/auto.csv"
+    if grep -q "$ESC" "$RDIR/auto.csv" "$RDIR/auto.json"; then
+        rec_fail "ANSI escape leaked into auto CSV/JSON stdout"
+    fi
+    if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
+        rec_fail "prose leaked into auto CSV/JSON stdout"
+    fi
 
     if command -v python3 >/dev/null 2>&1; then
         python3 -m json.tool "$RDIR/auto.json" >/dev/null
     else
         grep -q '^{.*"mode":"auto","passport":{.*}}$' "$RDIR/auto.json"
     fi
+    summarize_auto_quality "$RDIR/auto.json"
     rm -f "$RDIR/err.txt"
 }
 
@@ -720,7 +817,18 @@ run_live_extra() {
 
 run_live() {
     step "Building and running strict tests"
-    make clean && make style-check && make dev && make test
+    make clean
+    make style-check 2>&1 | tee "$RDIR/build.txt"
+    log "PASS: style-check"
+    if command -v clang-format >/dev/null 2>&1; then
+        make format-check 2>&1 | tee -a "$RDIR/build.txt"
+        log "PASS: format-check"
+    else
+        log "SKIP: format-check (clang-format not installed)"
+    fi
+    make dev 2>&1 | tee "$RDIR/test-dev.txt"
+    make test 2>&1 | tee -a "$RDIR/test-dev.txt"
+    log "PASS: strict dev build and tests"
     collect_env
 
     if [ "$LEAKS" -eq 1 ]; then
@@ -733,9 +841,12 @@ run_live() {
             "$BIN" -V
             "$BIN" sys info --no-color
             "$BIN" sys timer --no-color
-            "$BIN" auto --no-color
-        } >"$RDIR/auto.txt" 2>&1
-        "$BIN" auto --csv >"$RDIR/passport.csv"
+        } >"$RDIR/live-info.txt" 2>&1
+        "$BIN" auto "${AUTO_REPEAT_ARGS[@]}" --out-dir "$RDIR" --emit text,csv,json \
+            --no-color >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
+        rm -f "$RDIR/auto-stdout.txt"
+        cp "$RDIR/auto.csv" "$RDIR/passport.csv"
+        summarize_auto_quality "$RDIR/auto.json"
     fi
 
     if [ "$EXTRA" -eq 1 ]; then
@@ -771,4 +882,5 @@ full)
     ;;
 esac
 
-log "RISC-V $PROFILE verification finished; reports in $RDIR"
+log "RISC-V $PROFILE verification finished ($PROFILE): $FAILS failure(s); reports in $RDIR"
+[ "$FAILS" -eq 0 ]

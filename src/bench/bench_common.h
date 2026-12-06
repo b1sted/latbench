@@ -15,6 +15,9 @@
 /* Arena policy when the platform cannot report the amount of physical RAM. */
 #define LB_BENCH_FALLBACK_BUDGET_BYTES (UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024))
 
+/* Default working-set multiplier over the advisory LLC hint for DRAM probes. */
+#define LB_BENCH_DEFAULT_DRAM_SCALE 4u
+
 /* Minimal pointer-chase node shared by strided and page-offset probes. */
 typedef struct lb_chase_node_t {
     struct lb_chase_node_t *next;
@@ -34,6 +37,15 @@ void lb_bench_apply_runtime(const lb_cfg_t *cfg);
  */
 size_t lb_bench_arena_cap(const lb_cfg_t *cfg, uint64_t limit_bytes, bool reserve_indices);
 
+/*
+ * Adaptive working-set planner. When --max-mem is unset (0), scales
+ * default_cap_bytes up to llc_mult * LLC hint (still bounded by 25% of RAM).
+ * When --max-mem is set explicitly, honors the user's cap without inflating it
+ * and still clips to 25% of RAM.
+ */
+size_t lb_bench_working_set_bytes(const lb_cfg_t *cfg, uint64_t default_cap_bytes,
+                                  uint32_t llc_mult, bool reserve_indices);
+
 /* Translate the --thp / --no-thp policy into pal_mem_alloc() flags. */
 uint32_t lb_bench_arena_flags(const lb_cfg_t *cfg);
 
@@ -47,6 +59,22 @@ void lb_bench_cool(const lb_cfg_t *cfg);
  * skip the [WARN] line.
  */
 void lb_bench_canary_finish(const lb_cfg_t *cfg, uint64_t baseline, bool warn_drift);
+
+/*
+ * Finish the canary, fold the drift into the passport measurement statistics,
+ * and return the measured drift percentage. warn_drift has the same meaning as
+ * in lb_bench_canary_finish().
+ */
+double lb_bench_canary_finish_drift(const lb_cfg_t *cfg, uint64_t baseline, bool warn_drift);
+
+/*
+ * Validate that arena_bytes clears mult * L3/L2 hints (or an 8 MiB floor when
+ * no hint is available). On failure q_out receives the invalid status and a
+ * non-empty reason; on success q_out is left untouched. Returns true when the
+ * arena clears the hints.
+ */
+bool lb_bench_check_above_llc(const lb_cfg_t *cfg, size_t arena_bytes, uint32_t mult,
+                              lb_metric_quality_t *q_out);
 
 /* Convert a [begin, end] clock interval into ns/op, clamping zero-tick spans. */
 static inline double lb_bench_ns_per_op(uint64_t begin, uint64_t end, uint64_t ops)
