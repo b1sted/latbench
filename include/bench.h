@@ -88,6 +88,9 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg);
 lb_status_t dram_row_run(const lb_cfg_t *cfg);
 lb_status_t dram_lat_run(const lb_cfg_t *cfg);
 
+/* Classify a dram row same/cross delta into a quality status and reason. */
+void dram_row_delta_quality(double delta_ns, double delta_pct, lb_metric_quality_t *q_out);
+
 /* Topology atomics, false sharing, and ping-pong, implemented in bench_topo.c. */
 lb_status_t topo_atomic_run(const lb_cfg_t *cfg);
 lb_status_t topo_falseshare_run(const lb_cfg_t *cfg);
