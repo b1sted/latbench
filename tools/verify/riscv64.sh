@@ -27,6 +27,7 @@
 #
 # Environment defaults (used when the matching option is not given):
 #   RUN_CLANG, RUN_LEAKS, RUN_ALL_PROBES, RUN_AUTO, RUN_EXTRA, RDIR
+#   AUTO_REPEATS (full=5, live=3; smoke=5 in CI, else 1), AUTO_COOL_MS (0)
 
 set -euo pipefail
 
@@ -71,6 +72,7 @@ Options:
 
 Environment:
   RUN_CLANG, RUN_LEAKS, RUN_ALL_PROBES, RUN_AUTO, RUN_EXTRA, RDIR
+  AUTO_REPEATS (full=5, live=3; smoke=5 in CI, else 1), AUTO_COOL_MS (0)
 EOF
 }
 
@@ -168,6 +170,31 @@ ALL_PROBES="${ALL_PROBES:-$(bool_or_default "${RUN_ALL_PROBES:-}" "$default_all_
 AUTO="${AUTO:-$(bool_or_default "${RUN_AUTO:-}" "$default_auto")}"
 EXTRA="${EXTRA:-$(bool_or_default "${RUN_EXTRA:-}" "$default_extra")}"
 RDIR="${RDIR_OPT:-${RDIR:-$default_rdir}}"
+
+ci_auto_repeats=1
+case "${CI:-}" in
+true | TRUE | 1 | yes | on) ci_auto_repeats=5 ;;
+esac
+case "$PROFILE" in
+full) default_auto_repeats=5 ;;
+live) default_auto_repeats=3 ;;
+smoke) default_auto_repeats=$ci_auto_repeats ;;
+*) default_auto_repeats=1 ;;
+esac
+AUTO_REPEATS="${AUTO_REPEATS:-$default_auto_repeats}"
+AUTO_COOL_MS="${AUTO_COOL_MS:-0}"
+case "$AUTO_REPEATS" in
+'' | *[!0-9]*) die "AUTO_REPEATS must be an integer in 1..64" ;;
+esac
+[ "$AUTO_REPEATS" -ge 1 ] && [ "$AUTO_REPEATS" -le 64 ] ||
+    die "AUTO_REPEATS must be in 1..64 (got $AUTO_REPEATS)"
+case "$AUTO_COOL_MS" in
+'' | *[!0-9]*) die "AUTO_COOL_MS must be a non-negative integer" ;;
+esac
+AUTO_REPEAT_ARGS=(--repeat "$AUTO_REPEATS")
+if [ "$AUTO_COOL_MS" -gt 0 ]; then
+    AUTO_REPEAT_ARGS+=(--cool-ms "$AUTO_COOL_MS")
+fi
 
 mkdir -p "$RDIR"
 : >"$RDIR/summary.log"
@@ -425,45 +452,9 @@ summarize_auto_quality() {
         log "quality: unavailable (python3 not installed)"
         return 0
     fi
-    if summary="$(python3 - "$json_file" <<'PY'
-import json
-import sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        data = json.load(handle)
-except Exception:  # noqa: BLE001 - any parse failure is reported as unavailable
-    print("quality: unavailable (invalid auto JSON)")
-    sys.exit(1)
-
-quality = data.get("quality")
-measurement = data.get("measurement")
-if (
-    not isinstance(quality, dict)
-    or not quality
-    or not isinstance(measurement, dict)
-    or not measurement
-    or "drift_warnings" not in measurement
-):
-    print("quality: unavailable (missing metadata)")
-    sys.exit(2)
-
-issues = []
-for key, value in quality.items():
-    if not isinstance(value, dict) or value.get("status") is None:
-        issues.append("%s=missing" % key)
-        continue
-    status = value.get("status")
-    if status not in ("ok", "unset"):
-        issues.append("%s=%s" % (key, status))
-
-drift_warns = int(measurement.get("drift_warnings", 0))
-if issues:
-    print("quality: %s (drift_warnings=%d)" % (", ".join(issues), drift_warns))
-else:
-    print("quality: all ok (drift_warnings=%d)" % (drift_warns,))
-PY
-    )"; then
+    if summary="$(python3 "$REPO_ROOT/tools/verify/summarize_quality.py" \
+        --platform riscv64 --arch "$(uname -m 2>/dev/null || echo riscv64)" \
+        --profile "$PROFILE" "$json_file" 2>&1)"; then
         rc=0
     else
         rc=$?
@@ -475,10 +466,15 @@ PY
 
     case "$rc" in
     0) ;;
-    1) [ -n "$summary" ] || log "quality: unavailable (invalid auto JSON)" ;;
+    1) log "quality: unavailable (invalid auto JSON)" ;;
     2)
         if [ "$PROFILE" = "full" ]; then
             rec_fail "auto JSON missing quality/measurement metadata"
+        fi
+        ;;
+    3)
+        if [ "$PROFILE" = "full" ]; then
+            rec_fail "stable auto quality metrics failed"
         fi
         ;;
     *) log "quality: unavailable (invalid auto JSON)" ;;
@@ -490,8 +486,8 @@ run_auto_profiles() {
     local qos_warns
     "$BIN" -V | tee "$RDIR/version.txt"
 
-    "$BIN" auto --repeat 3 --out-dir "$RDIR" --emit text,csv,json --no-color \
-        >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
+    "$BIN" auto "${AUTO_REPEAT_ARGS[@]}" --out-dir "$RDIR" --emit text,csv,json \
+        --no-color >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
     rm -f "$RDIR/auto-stdout.txt"
 
     if ! python3 -m json.tool "$RDIR/auto.json" >/dev/null; then
@@ -767,8 +763,8 @@ run_smoke() {
 
     "$BIN" sys info --no-color | tee "$RDIR/sys-info.txt"
     "$BIN" sys timer --no-color | tee "$RDIR/sys-timer.txt"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --out-dir "$RDIR" --emit text,csv,json \
-        --no-color --quiet 2>"$RDIR/auto.err"
+    "$BIN" auto "${AUTO_REPEAT_ARGS[@]}" --batch-ms 1 --max-mem 4 --out-dir "$RDIR" \
+        --emit text,csv,json --no-color --quiet 2>"$RDIR/auto.err"
 
     grep -q '^module,subtest,metric,value,unit$' "$RDIR/auto.csv"
     grep -q '^auto,passport,freq_ghz,' "$RDIR/auto.csv"
@@ -846,8 +842,8 @@ run_live() {
             "$BIN" sys info --no-color
             "$BIN" sys timer --no-color
         } >"$RDIR/live-info.txt" 2>&1
-        "$BIN" auto --out-dir "$RDIR" --emit text,csv,json --no-color \
-            >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
+        "$BIN" auto "${AUTO_REPEAT_ARGS[@]}" --out-dir "$RDIR" --emit text,csv,json \
+            --no-color >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
         rm -f "$RDIR/auto-stdout.txt"
         cp "$RDIR/auto.csv" "$RDIR/passport.csv"
         summarize_auto_quality "$RDIR/auto.json"

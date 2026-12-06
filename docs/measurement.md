@@ -115,6 +115,73 @@ auto,quality,l3,suspect,differs_gt_2x_L3_hint_32.0 MiB
 | `not_detected` | The sweep completed but no step was found for this metric. For L1i this is paired with `uop_cache_only`, `l1i_hint_mismatch`, or `flat_or_noisy`; an undetected L1i is never published as `l1i_bytes = 0` measured data. |
 | `unsupported` | The host or platform does not provide the probe, or the ROB cliff could not be distinguished from virtualized noise (`virtualized_noise`) or was absent (`no_rob_cliff`). |
 
+## CI policy: stable vs advisory
+
+The verification harnesses parse `auto.json` and write a policy block to
+`summary.log`:
+
+```text
+quality: noisy=1 suspect=0 not_detected=2 ok=7 unset=0 other=0 (drift_warnings=0)
+quality: policy platform=linux arch=x86_64 profile=full virtualized=yes stable=l1d,l2,ram,dram_bw,dram_row,coherence_line advisory=l1i,l3,rob,rsb,btb
+quality: advisory l1i=not_detected (flat_or_noisy), l3=noisy (dvfs_drift)
+quality: stable metrics ok
+```
+
+Only the `full` profile gates stable metrics. `smoke` and `live` still print the
+counts, but they label stable problems as `stable issues (not gated)` and do
+not turn a quality flag into a failure. A missing `quality`/`measurement`
+object, or a missing `drift_warnings` field, fails the full profile.
+
+| Platform | Stable metrics | Advisory metrics |
+| --- | --- | --- |
+| amd64 (`x86_64`) | coherence line, `l1d`, `l2`, `ram`, `dram_bw`, `dram_row` | `l1i`, `l3`, `rob`, `rsb`, `btb` |
+| arm64 (`aarch64`) | `ram`, `dram_bw`, `dram_row`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `rob`, `rsb`, `btb` |
+| RISC-V 64 | none by default | all metrics |
+
+A stable metric with any status other than `ok` or `unset` fails the full
+profile. An advisory `noisy`, `suspect`, or `not_detected` flag is counted and
+printed, but never fails CI. This is the intended distinction between a real
+regression and an honest "the guest cannot expose this counter" result.
+
+### Why L1i, L3, and ROB may be `not_detected`
+
+* **L1i** can be hidden by the µop cache, so the instruction footprint never
+  reaches L1i before the µop-cache exit. The probe then reports
+  `uop_cache_only` or `flat_or_noisy` instead of publishing a false size. A
+  virtualized guest may also see a flat curve because the host front end is
+  shared or the cache geometry is not exposed.
+* **L3** is often shared or aggregated in the guest. The sysfs/sysctl hint can
+  describe the host package rather than the guest slice, and a noisy upper
+  plateau cannot be separated from DRAM. These cases are reported as
+  `below_l3`, `arena_too_small`, `noisy`, or `not_detected`; on a virtualized
+  host the `>2x` hint mismatch is downgraded to `ok` with a
+  `virtualized_l3_hint_*` reason.
+* **ROB** depends on a sharp, sustained latency cliff. Hypervisor scheduling,
+  CPU steal, and DVFS can turn it into a gradual slope. A 1.35x–1.40x slope is
+  explicitly rejected; only a sustained step of at least 1.45x from the
+  previous point and 1.60x from the plateau is published. Otherwise the result
+  is `not_detected`, `no_rob_cliff`, or `virtualized_noise`.
+
+An advisory `not_detected` is not a measurement of zero. The corresponding
+passport value remains zero or unset and must not be used as a cache or ROB
+size.
+
+### Repeatability and noise thresholds
+
+The full host harnesses default to `AUTO_REPEATS=5`. The `smoke` profile also
+uses `5` when `CI` is set (`true`, `1`, `yes`, or `on`) and `1` locally; the
+RISC-V `live` profile uses `3`. Set `AUTO_REPEATS` to override this, or set
+`AUTO_COOL_MS` to a positive value to pass `--cool-ms` between repeated runs.
+The defaults reduce macOS and RISC-V DVFS drift on virtual machines without
+turning a single noisy run into a stable-metric failure.
+
+The existing thresholds remain explicit:
+
+* a canary drift below `-10%` is `noisy` with `dvfs_drift`;
+* a run-to-run spread above `1.5x` is `noisy` with `high_run_spread`;
+* a mix of detected and undetected runs is `noisy` with
+  `intermittent_detection`.
+
 ### Interaction with `--repeat`
 
 Aggregation keeps the most informative failure instead of averaging it away:

@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0
+"""Summarize `latbench auto` quality flags for the verification harnesses.
+
+The full verification profile gates only the metrics that are expected to be
+stable on the current architecture.  Everything else is reported as advisory:
+the counts still appear in summary.log, but a noisy/suspect/not_detected flag
+does not fail CI.  This is what keeps L1i, L3, and ROB failures on virtualized
+runners from turning an honest quality flag into a false CI failure.
+
+Exit codes:
+    0  valid JSON and no stable-metric failures
+    1  invalid auto JSON
+    2  missing quality/measurement metadata
+    3  at least one stable metric is not ok
+"""
+
+import argparse
+import json
+import sys
+from collections import Counter
+
+# Stable metrics are deliberately narrow and architecture-specific.  The
+# probes listed here are the ones that remain meaningful on shared CI runners.
+STABLE_METRICS = {
+    "x86_64": frozenset({"coherence_line", "l1d", "l2", "ram", "dram_bw", "dram_row"}),
+    "aarch64": frozenset({"ram", "dram_bw", "dram_row", "syscall", "ctx"}),
+    "riscv64": frozenset(),
+}
+
+KNOWN_METRICS = (
+    "l1d",
+    "l1i",
+    "l2",
+    "l3",
+    "ram",
+    "dram_bw",
+    "dram_row",
+    "rob",
+    "rsb",
+    "btb",
+    "coherence_line",
+    "syscall",
+    "ctx",
+)
+
+# Metrics that are not part of the quality object but are derived from the
+# passport.  They are only added to the summary when the platform policy makes
+# them stable.
+PSEUDO_METRICS = ("coherence_line", "syscall", "ctx")
+
+OK_STATUSES = frozenset({"ok", "unset"})
+
+
+def normalize_arch(arch):
+    value = (arch or "").strip().lower()
+    if value in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    if value in ("aarch64", "arm64", "armv8", "armv8l"):
+        return "aarch64"
+    if value in ("riscv64", "riscv"):
+        return "riscv64"
+    return value or "unknown"
+
+
+def as_number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def pseudo_quality(data, metric):
+    """Derive a status for a stable passport value that has no quality entry."""
+    passport = data.get("passport")
+    if not isinstance(passport, dict):
+        return "not_detected", "missing_passport"
+
+    if metric == "coherence_line":
+        cache_tlb = passport.get("cache_tlb")
+        if not isinstance(cache_tlb, dict):
+            return "not_detected", "missing_cache_tlb"
+        value = as_number(cache_tlb.get("coherence_line_bytes"))
+        return ("ok", "measured") if value > 0.0 else ("not_detected", "missing_value")
+
+    if metric == "syscall":
+        os_data = passport.get("os")
+        if not isinstance(os_data, dict):
+            return "not_detected", "missing_os"
+        value = as_number(os_data.get("syscall_ns"))
+        return ("ok", "measured") if value > 0.0 else ("not_detected", "missing_value")
+
+    if metric == "ctx":
+        os_data = passport.get("os")
+        if not isinstance(os_data, dict):
+            return "not_detected", "missing_os"
+        thread_us = as_number(os_data.get("ctx_thread_us"))
+        proc_us = as_number(os_data.get("ctx_proc_us"))
+        if thread_us > 0.0 or proc_us > 0.0:
+            return "ok", "measured"
+        return "not_detected", "missing_value"
+
+    return "unset", "unset"
+
+
+def format_entry(name, status, reason):
+    if reason and reason != status:
+        return "%s=%s (%s)" % (name, status, reason)
+    return "%s=%s" % (name, status)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("json_file", help="auto JSON emitted by --out-dir")
+    parser.add_argument("--platform", default="unknown", help="linux, macos, or riscv64")
+    parser.add_argument("--arch", default="unknown", help="uname -m value")
+    parser.add_argument("--profile", default="full", help="smoke, live, or full")
+    args = parser.parse_args(argv)
+
+    try:
+        with open(args.json_file, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:  # noqa: BLE001 - any parse failure is reported as unavailable
+        print("quality: unavailable (invalid auto JSON)")
+        return 1
+
+    quality = data.get("quality")
+    measurement = data.get("measurement")
+    if (
+        not isinstance(quality, dict)
+        or not quality
+        or not isinstance(measurement, dict)
+        or not measurement
+        or "drift_warnings" not in measurement
+    ):
+        print("quality: unavailable (missing metadata)")
+        return 2
+
+    arch = normalize_arch(args.arch)
+    stable = set(STABLE_METRICS.get(arch, frozenset()))
+    entries = {}
+
+    for name, value in quality.items():
+        if not isinstance(value, dict) or value.get("status") is None:
+            entries[name] = ("missing", "missing_status")
+            continue
+        entries[name] = (str(value.get("status")), str(value.get("reason") or ""))
+
+    for name in sorted(stable - set(entries) - set(PSEUDO_METRICS)):
+        entries[name] = ("not_detected", "missing_quality_entry")
+
+    for name in PSEUDO_METRICS:
+        if name in stable:
+            entries[name] = pseudo_quality(data, name)
+
+    ordered = [name for name in KNOWN_METRICS if name in entries]
+    ordered.extend(name for name in sorted(entries) if name not in ordered)
+
+    counts = Counter(entries[name][0] for name in ordered)
+    drift_warnings = int(as_number(measurement.get("drift_warnings", 0)))
+    virtualized = bool(measurement.get("virtualized", False))
+
+    print(
+        "quality: noisy=%d suspect=%d not_detected=%d ok=%d unset=%d other=%d "
+        "(drift_warnings=%d)"
+        % (
+            counts.get("noisy", 0),
+            counts.get("suspect", 0),
+            counts.get("not_detected", 0),
+            counts.get("ok", 0),
+            counts.get("unset", 0),
+            sum(
+                count
+                for status, count in counts.items()
+                if status not in ("noisy", "suspect", "not_detected", "ok", "unset")
+            ),
+            drift_warnings,
+        )
+    )
+
+    advisory = [name for name in ordered if name not in stable]
+    print(
+        "quality: policy platform=%s arch=%s profile=%s virtualized=%s stable=%s advisory=%s"
+        % (
+            args.platform,
+            arch,
+            args.profile,
+            "yes" if virtualized else "no",
+            ",".join(name for name in ordered if name in stable) or "none",
+            ",".join(advisory) or "none",
+        )
+    )
+
+    advisory_issues = []
+    stable_issues = []
+    for name in ordered:
+        status, reason = entries[name]
+        if status in OK_STATUSES:
+            continue
+        formatted = format_entry(name, status, reason)
+        if name in stable:
+            stable_issues.append(formatted)
+        else:
+            advisory_issues.append(formatted)
+
+    if advisory_issues:
+        print("quality: advisory " + ", ".join(advisory_issues))
+    if stable_issues:
+        if args.profile == "full":
+            print("quality: stable failures " + ", ".join(stable_issues))
+            return 3
+        print("quality: stable issues (not gated) " + ", ".join(stable_issues))
+        return 0
+    print("quality: stable metrics ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
