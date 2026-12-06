@@ -515,31 +515,68 @@ run_cli_contract() {
 
 summarize_auto_quality() {
     local json_file=$1
+    local summary=""
+    local rc=0
 
     [ -s "$json_file" ] || return 0
-    if ! python3 - "$json_file" <<'PY' | tee -a "$RDIR/summary.log"
+    if summary="$(python3 - "$json_file" <<'PY'
 import json
 import sys
 
-with open(sys.argv[1], encoding="utf-8") as handle:
-    data = json.load(handle)
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception:  # noqa: BLE001 - any parse failure is reported as unavailable
+    print("quality: unavailable (invalid auto JSON)")
+    sys.exit(1)
 
-quality = data.get("quality", {})
-issues = [
-    "%s=%s" % (k, v.get("status", "unknown"))
-    for k, v in quality.items()
-    if isinstance(v, dict) and v.get("status") not in (None, "ok", "unset")
-]
-m = data.get("measurement", {})
-drift_warns = int(m.get("drift_warnings", 0))
+quality = data.get("quality")
+measurement = data.get("measurement")
+if (
+    not isinstance(quality, dict)
+    or not quality
+    or not isinstance(measurement, dict)
+    or not measurement
+    or "drift_warnings" not in measurement
+):
+    print("quality: unavailable (missing metadata)")
+    sys.exit(2)
+
+issues = []
+for key, value in quality.items():
+    if not isinstance(value, dict) or value.get("status") is None:
+        issues.append("%s=missing" % key)
+        continue
+    status = value.get("status")
+    if status not in ("ok", "unset"):
+        issues.append("%s=%s" % (key, status))
+
+drift_warns = int(measurement.get("drift_warnings", 0))
 if issues:
     print("quality: %s (drift_warnings=%d)" % (", ".join(issues), drift_warns))
 else:
     print("quality: all ok (drift_warnings=%d)" % (drift_warns,))
 PY
-    then
-        log "quality: unavailable (invalid auto JSON)"
+    )"; then
+        rc=0
+    else
+        rc=$?
     fi
+
+    if [ -n "$summary" ]; then
+        printf '%s\n' "$summary" | tee -a "$RDIR/summary.log"
+    fi
+
+    case "$rc" in
+    0) ;;
+    1) [ -n "$summary" ] || log "quality: unavailable (invalid auto JSON)" ;;
+    2)
+        if [ "$PROFILE" = "full" ]; then
+            rec_fail "auto JSON missing quality/measurement metadata"
+        fi
+        ;;
+    *) log "quality: unavailable (invalid auto JSON)" ;;
+    esac
 }
 
 # 4a. Smoke auto formats: text, CSV, and JSON with structural validation.
