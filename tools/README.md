@@ -46,7 +46,7 @@ RUN_LEAKS=0 RUN_BUDGET=0 RUN_PERF=0 tools/verify/linux.sh full
 - `perf-stability.csv` (`probe,metric,min,p50,max,unit`, five runs)
 - a best-effort `tools/perf/profile.sh --stat` report (`perf-stat.txt`); a
   restricted PMU or `kernel.perf_event_paranoid` is reported as `SKIP`
-- `tools/perf/budget.sh`, `summary.log`, and a residual-file check for
+- `tools/perf/budget.sh --full`, `summary.log`, and a residual-file check for
   `.latbench-io-*` / `test_*_capture.*`
 
 Options: `--rdir <dir>`, `-h`/`--help`. Environment: `RDIR`, `RUN_LEAKS`,
@@ -183,10 +183,12 @@ Checks the deterministic resource ceilings in `perf/limits.env`:
 - worst stack frame from `make stack-usage`
 - peak RSS and wall time of `auto --batch-ms 1 --max-mem 4`
 - DRAM worker count at `--threads 64`
+- with `--full`, also `auto --max-mem 0` wall time and the 25% RAM RSS cap
 
 ```sh
 tools/perf/budget.sh
 tools/perf/budget.sh --clean --static
+tools/perf/budget.sh --full
 ```
 
 The checks target the harness, not the measured workload: the probes are

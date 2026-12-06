@@ -132,7 +132,7 @@ run_perf_record() {
     if ! perf record --call-graph fp -o "$data" -- \
         "$PROF_BIN" "${TARGET[@]}" \
         >"$PROFILE_DIR/perf-record.out" 2>"$err_file"; then
-        if grep -qiE 'permission|paranoid|not permitted|not supported|no PMU|sys_perf_event_open' \
+        if grep -qiE 'permission|paranoid|not permitted|not supported|no supported events|unable to find pmu|bad event or pmu|event syntax error|no PMU|sys_perf_event_open' \
             "$err_file"; then
             log "hint: check kernel.perf_event_paranoid (try 1) or run with more privileges"
             printf 'SKIP: perf record unavailable on this host\n' \
@@ -145,6 +145,19 @@ run_perf_record() {
     perf report --stdio --no-children -i "$data" \
         >"$PROFILE_DIR/perf-report.txt" 2>&1 || true
     log "perf report -> $PROFILE_DIR/perf-report.txt"
+}
+
+# A successful `perf stat` can still contain only "<not supported>" event
+# lines, for example on arm64 hosts without a usable PMU. Ignore the elapsed
+# time summary and require at least one numeric counter value.
+perf_stat_has_numeric_counter() {
+    awk '
+        /^[[:space:]]*$/ { next }
+        /Performance counter stats/ { next }
+        /seconds (time elapsed|user|sys)/ { next }
+        /^[[:space:]]*[0-9][0-9,.]*[[:space:]]/ { found = 1; exit }
+        END { exit(found ? 0 : 1) }
+    ' "$1"
 }
 
 run_perf_stat() {
@@ -161,7 +174,7 @@ run_perf_stat() {
         log "perf stat -d failed, retrying without -d"
         if ! perf stat -- "$PROF_BIN" "${TARGET[@]}" \
             >/dev/null 2>"$out"; then
-            if grep -qiE 'permission|paranoid|not permitted|not supported|access to performance monitoring|no PMU|sys_perf_event_open' \
+            if grep -qiE 'permission|paranoid|not permitted|not supported|no supported events|unable to find pmu|bad event or pmu|event syntax error|access to performance monitoring|no PMU|sys_perf_event_open' \
                 "$out"; then
                 local tmp="$out.tmp"
                 {
@@ -175,6 +188,16 @@ run_perf_stat() {
             log "perf stat failed; see $out"
             return 1
         fi
+    fi
+    if ! perf_stat_has_numeric_counter "$out"; then
+        local tmp="$out.tmp"
+        {
+            echo "SKIP: perf stat unsupported on this host"
+            cat "$out"
+        } >"$tmp"
+        mv "$tmp" "$out"
+        skip "perf stat unsupported (no numeric counters)"
+        return 2
     fi
     log "perf stat report -> $out"
 }

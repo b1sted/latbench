@@ -300,6 +300,38 @@ static void test_core_rob_estimator(void)
     check_true(!core_rob_detect(OPS, FLAT, 3u, &rob), "core_rob rejects count < 4");
 }
 
+static void test_dram_row_delta_quality(void)
+{
+    lb_metric_quality_t q = {0};
+
+    dram_row_delta_quality(-5.1, -34.9, &q);
+    check_true(q.status == LB_QUALITY_NO_SIGNAL && strcmp(q.reason, "non_positive_delta") == 0,
+               "dram_row_delta_quality rejects negative row delta");
+
+    (void)memset(&q, 0, sizeof(q));
+    dram_row_delta_quality(0.0, 0.0, &q);
+    check_true(q.status == LB_QUALITY_NO_SIGNAL && strcmp(q.reason, "non_positive_delta") == 0,
+               "dram_row_delta_quality rejects zero row delta");
+
+    (void)memset(&q, 0, sizeof(q));
+    dram_row_delta_quality(1.0, 4.9, &q);
+    check_true(q.status == LB_QUALITY_NOISY && strcmp(q.reason, "small_delta") == 0,
+               "dram_row_delta_quality marks a small positive delta as noisy");
+
+    (void)memset(&q, 0, sizeof(q));
+    dram_row_delta_quality(1.0, 5.0, &q);
+    check_true(q.status == LB_QUALITY_OK && strcmp(q.reason, "measured") == 0,
+               "dram_row_delta_quality accepts a 5 percent row delta");
+
+    (void)memset(&q, 0, sizeof(q));
+    dram_row_delta_quality(10.0, 25.0, &q);
+    check_true(q.status == LB_QUALITY_OK && strcmp(q.reason, "measured") == 0,
+               "dram_row_delta_quality accepts a clear positive row delta");
+
+    dram_row_delta_quality(-1.0, -10.0, NULL);
+    check_true(true, "dram_row_delta_quality tolerates NULL output");
+}
+
 static void test_os_sched_threshold(void)
 {
     check_true(os_sched_threshold_ns(0u, 0u) == UINT64_C(2000),
@@ -347,6 +379,7 @@ int main(void)
     test_sys_freq();
     test_mem_l1i_estimator();
     test_core_rob_estimator();
+    test_dram_row_delta_quality();
     test_os_sched_threshold();
     test_numa_dist_summarize();
 

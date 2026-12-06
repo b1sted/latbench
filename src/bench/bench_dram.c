@@ -653,6 +653,26 @@ static void dram_row_link_sequence(dram_node_t *nodes, const size_t *order, size
     }
 }
 
+/*
+ * Classify the same-row versus cross-row delta. A non-positive delta means the
+ * probe did not observe row-buffer locality at all; a small positive delta is
+ * indistinguishable from normal run-to-run noise. Only a clearly positive
+ * delta may be published as a usable row-buffer signal.
+ */
+void dram_row_delta_quality(double delta_ns, double delta_pct, lb_metric_quality_t *q_out)
+{
+    if (q_out == NULL) {
+        return;
+    }
+    if (delta_ns <= 0.0) {
+        lb_passport_set_quality(q_out, LB_QUALITY_NO_SIGNAL, "non_positive_delta");
+    } else if (delta_pct < 5.0) {
+        lb_passport_set_quality(q_out, LB_QUALITY_NOISY, "small_delta");
+    } else {
+        lb_passport_set_quality(q_out, LB_QUALITY_OK, "measured");
+    }
+}
+
 lb_status_t dram_row_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -804,9 +824,16 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     tty_blank(cfg);
     drift = lb_bench_canary_finish_drift(cfg, baseline, true);
     if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_row)) {
-        lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row,
-                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
-                                (drift < -10.0) ? "dvfs_drift" : "measured");
+        lb_metric_quality_t delta_quality = {0};
+
+        dram_row_delta_quality(delta_ns, delta_pct, &delta_quality);
+        if (delta_quality.status == LB_QUALITY_OK && drift < -10.0) {
+            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, LB_QUALITY_NOISY,
+                                    "dvfs_drift");
+        } else {
+            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, delta_quality.status,
+                                    delta_quality.reason);
+        }
     }
     status = LB_STATUS_OK;
 
