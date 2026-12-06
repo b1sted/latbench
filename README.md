@@ -429,6 +429,22 @@ the git-ignored `results/` directory:
 
 See [`tools/README.md`](tools/README.md) for requirements and usage.
 
+The host harnesses write a quality policy block to `summary.log`. It counts
+`noisy`, `suspect`, and `not_detected` flags, but only gates the metrics that
+are expected to be stable on the current architecture: coherence line, L1d,
+and L2 on amd64; RAM/DRAM on amd64 and arm64; and syscall/context-switch
+latency on arm64. L1i, L3, and ROB are advisory on virtual machines, so an
+honest `not_detected` there does not fail CI. This is important because
+hypervisors can hide L1i behind a µop cache, report a shared/aggregate L3, or
+turn the ROB cliff into a gradual noisy slope. See
+[`docs/measurement.md`](docs/measurement.md#ci-policy-stable-vs-advisory) for
+the full status table and thresholds.
+
+The full profiles and CI `smoke` runs default to `AUTO_REPEATS=5` to reduce
+macOS and RISC-V DVFS drift; local `smoke` runs use `1`. Set `AUTO_REPEATS` to
+override this, or set `AUTO_COOL_MS` to a positive value to add `--cool-ms`
+between runs.
+
 CI is split into two workflows that delegate to the reusable `b1sted/ci`
 workflows:
 

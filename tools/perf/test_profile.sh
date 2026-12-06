@@ -98,6 +98,53 @@ run_case() {
     pass "$name"
 }
 
+run_perf_record_case() {
+    local name=$1
+    local status=$2
+    local fixture_text=$3
+    local expected_report=$4
+    local fixture="$TMP_ROOT/$name.fixture"
+    local rdir="$TMP_ROOT/$name-rdir"
+    local report="$rdir/profiles/perf-report.txt"
+    local output=""
+    local rc=0
+
+    printf '%s\n' "$fixture_text" >"$fixture"
+
+    set +e
+    output="$(
+        cd "$FAKE_REPO" &&
+            PATH="$FAKE_BIN:$PATH" \
+                LB_PERF_FIXTURE="$fixture" \
+                LB_PERF_STATUS="$status" \
+                RDIR="$rdir" \
+                ./tools/perf/profile.sh --perf -- auto --batch-ms 1 --max-mem 4 --json 2>&1
+    )"
+    rc=$?
+    set -e
+
+    if [ "$rc" -ne 0 ]; then
+        fail "$name: profile.sh exit=$rc"
+        printf '%s\n' "$output" >&2
+        return
+    fi
+    if [ ! -s "$report" ]; then
+        fail "$name: perf-report.txt is missing or empty"
+        return
+    fi
+    if ! grep -qF "$expected_report" "$report"; then
+        fail "$name: expected '$expected_report' in perf-report.txt"
+        cat "$report" >&2
+        return
+    fi
+    if ! grep -qE "0 failure\\(s\\), 1 skipped" <<<"$output"; then
+        fail "$name: unexpected summary"
+        printf '%s\n' "$output" >&2
+        return
+    fi
+    pass "$name"
+}
+
 run_case "topdown-error" 1 \
     'Error:
 Failed to read topdown.slots: No supported events found' \
@@ -125,6 +172,10 @@ run_case "numeric-counters" 0 \
 
        0.031932000 seconds time elapsed' \
     '1,234,567      cycles' 0
+
+run_perf_record_case "perf-record-permission" 1 \
+    'perf_event_open: Permission denied' \
+    'SKIP: perf record unavailable on this host'
 
 if [ "$FAILS" -ne 0 ]; then
     printf 'test_profile: %d failure(s)\n' "$FAILS" >&2

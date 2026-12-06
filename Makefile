@@ -195,6 +195,10 @@ test: $(BIN) $(TEST_BINS)
 	@./$(BIN) selftest --no-timing
 	@echo "RUN tools/perf/test_profile.sh"
 	@bash tools/perf/test_profile.sh
+	@echo "RUN tools/verify/test_quality_summary.sh"
+	@bash tools/verify/test_quality_summary.sh
+	@echo "RUN tools/perf/test_budget.sh"
+	@bash tools/perf/test_budget.sh
 
 leaks: $(LEAKS_BIN) $(LEAKS_TEST_BINS)
 	@set -e; \

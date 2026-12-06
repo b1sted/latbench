@@ -37,7 +37,8 @@ RUN_LEAKS=0 RUN_BUDGET=0 RUN_PERF=0 tools/verify/linux.sh full
 - `make leaks` plus `latbench-asan` runs of `selftest`, `auto`, `ipc sync/msg`,
   and `io read/fsync`
 - the full CLI contract and PTY `script` checks
-- `auto` in all formats plus edge flags; CPU clusters; every probe in text form
+- `auto` in all formats with five repeats (override with `AUTO_REPEATS`) plus
+  edge flags; CPU clusters; every probe in text form
 - the JSON/CSV matrix over every subtest, including `--io-dir`
 - boundary flags (`--max-mem 1`, `--batch-ms 0`) and `taskset`/NUMA checks
 - a 100x `ipc sync` and 20x `ipc msg` race stress test with a Python timeout
@@ -50,7 +51,9 @@ RUN_LEAKS=0 RUN_BUDGET=0 RUN_PERF=0 tools/verify/linux.sh full
   `.latbench-io-*` / `test_*_capture.*`
 
 Options: `--rdir <dir>`, `-h`/`--help`. Environment: `RDIR`, `RUN_LEAKS`,
-`RUN_BUDGET`, `RUN_PERF`. Reports go to `results/linux-<host>-<arch>/`.
+`RUN_BUDGET`, `RUN_PERF`, `AUTO_REPEATS` (default `full=5`; `smoke=5` in CI, else `1`), and
+`AUTO_COOL_MS` (default `0`; a positive value adds `--cool-ms`). Reports go to
+`results/linux-<host>-<arch>/`.
 
 Requirements: Linux, GNU `make`, Python 3. Clang, `clang-format`,
 `clang-tidy`, `cppcheck`, `numactl`, `taskset`, and `script` are used when
@@ -74,16 +77,54 @@ text/CSV/JSON form, and quick `ipc sync/msg` and `io read/fsync` probes.
 
 `full` adds the `-O3` selftest, the Clang/release test matrix, `make leaks`
 with ASan+UBSan (LeakSanitizer is unavailable on macOS), the full CLI contract
-with BSD `script -q /dev/null ...` PTY checks, `auto` with `--qos perf/bg` and
-edge flags, every probe in text/CSV/JSON form, and macOS-specific assertions
-for `os_unfair_lock`, `dispatch_sem`, `F_NOCACHE`, and `fsync`/`F_FULLFSYNC`.
+with BSD `script -q /dev/null ...` PTY checks, five-repeat `auto` with
+`--qos perf/bg` and edge flags, every probe in text/CSV/JSON form, and
+macOS-specific assertions for `os_unfair_lock`, `dispatch_sem`, `F_NOCACHE`,
+and `fsync`/`F_FULLFSYNC`.
 It also runs 50x `ipc sync` and 15x `ipc msg` stress tests, writes
 `perf-probes.csv` and `perf-stability.csv` (with `ru_maxrss` converted from
 bytes to KiB), runs `tools/perf/budget.sh`, and ends with `summary.log` and a
 residual-file check. `STATIC=1` and `taskset` are never attempted on macOS.
 
 Options: `--rdir <dir>`, `-h`/`--help`. Environment: `RDIR`, `RUN_LEAKS`,
-`RUN_BUDGET`, `RUN_PERF`. Reports go to `results/macos-<host>-<arch>/`.
+`RUN_BUDGET`, `RUN_PERF`, `AUTO_REPEATS` (default `full=5`; `smoke=5` in CI, else `1`), and
+`AUTO_COOL_MS` (default `0`; a positive value adds `--cool-ms`). Reports go to
+`results/macos-<host>-<arch>/`.
+
+### Quality summary and CI policy
+
+All host harnesses parse the `auto` JSON and append a policy block to
+`summary.log`:
+
+```text
+quality: noisy=0 suspect=0 not_detected=1 ok=8 unset=0 other=0 (drift_warnings=0)
+quality: policy platform=linux arch=x86_64 profile=full virtualized=yes stable=l1d,l2,ram,dram_bw,dram_row,coherence_line advisory=l1i,l3,rob,rsb,btb
+quality: advisory l1i=not_detected (flat_or_noisy)
+quality: stable metrics ok
+```
+
+The full profile gates only the stable metrics:
+
+| Platform | Stable | Advisory |
+| --- | --- | --- |
+| amd64 (`x86_64`) | coherence line, `l1d`, `l2`, `ram`, `dram_bw`, `dram_row` | `l1i`, `l3`, `rob`, `rsb`, `btb` |
+| arm64 (`aarch64`) | `ram`, `dram_bw`, `dram_row`, `syscall`, `ctx` | `l1d`, `l2`, `l1i`, `l3`, `rob`, `rsb`, `btb` |
+| RISC-V 64 | none by default | all metrics |
+
+`noisy`, `suspect`, and `not_detected` are counted for every metric, but only a
+non-ok stable metric fails the full profile. Advisory L1i, L3, and ROB flags on
+virtual machines are therefore visible without producing false CI failures.
+Missing `quality`/`measurement` metadata still fails the full profile; `smoke`
+and `live` print the summary (with stable problems labelled `not gated`)
+without gating it.
+
+The full profile defaults to five `auto` repeats (`AUTO_REPEATS=5`) so macOS
+and RISC-V DVFS drift is either reduced or explicitly reported as `noisy` with
+the documented thresholds (`dvfs_drift` below `-10%`, `high_run_spread` above
+`1.5x`, `intermittent_detection` for mixed runs). See
+[`../docs/measurement.md`](../docs/measurement.md) for the full status table.
+`make test` runs `tools/verify/test_quality_summary.sh`, which covers the
+stable/advisory split and the missing-metadata path.
 
 ## Fake NUMA
 
@@ -132,10 +173,11 @@ RUN_LEAKS=false RUN_ALL_PROBES=false tools/verify/riscv64.sh full
 
 The optional stages can also be controlled with `--clang`/`--no-clang`,
 `--leaks`/`--no-leaks`, `--all-probes`/`--no-all-probes`,
-`--auto`/`--no-auto`, and `--extra`/`--no-extra`. Reports go to
+`--auto`/`--no-auto`, and `--extra`/`--no-extra`. `AUTO_REPEATS` defaults to
+`full=5`, `live=3`, and `smoke=5` in CI (`1` locally); `AUTO_COOL_MS` defaults to `0`. Reports go to
 `results/riscv64-<profile>/`.
 
-`smoke` and `full` run `auto` once with `--out-dir` and validate the resulting
+`smoke` and `full` run `auto` with `--out-dir` and validate the resulting
 `auto.txt`, `auto.csv`, and `auto.json`. `live` keeps its combined calibration
 log in `live-info.txt`, writes the same three auto files, and preserves
 `passport.csv` as a copy of `auto.csv`. `summary.log` records `PASS`/`SKIP`
@@ -200,7 +242,9 @@ machine-to-machine noise. Reports go to `results/perf-<host>-<arch>/`.
 under `build/obj/stack/`.
 
 Requirements: Linux or macOS, GNU `make`, a C compiler, and Python 3 (for
-peak-RSS measurement). `--static` is Linux-only.
+peak-RSS measurement). `--static` is Linux-only. `make test` runs
+`tools/perf/test_budget.sh`, which exercises the `--full` path with fake build
+and probe commands.
 
 ## Profiling
 
@@ -222,6 +266,9 @@ profile of `auto` is dominated by intentional cache and DRAM misses. Use it
 for setup/teardown, statistics, and formatting paths, or to understand a
 specific probe. `perf` may need `kernel.perf_event_paranoid <= 1`; `massif`
 needs Valgrind. Reports go to `results/perf-<host>-<arch>/profiles/`.
+`make test` runs `tools/perf/test_profile.sh`, which verifies that restricted
+PMU, permission, and unsupported-counter cases become `SKIP` instead of
+failures.
 
 ## Repository checks
 

@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0
+#
+# Regression test for tools/verify/summarize_quality.py.
+#
+# It checks the stable/advisory split, the noisy/suspect/not_detected counts,
+# and the missing-metadata path used by the verification harnesses.  The test
+# uses small synthetic auto JSON files, so it does not run any benchmarks.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HELPER="$SCRIPT_DIR/summarize_quality.py"
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/latbench-quality-test.XXXXXX")"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+python3 - "$TMP_ROOT" <<'PY'
+import copy
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+base = {
+    "passport": {
+        "cache_tlb": {"coherence_line_bytes": 64},
+        "os": {"syscall_ns": 250.0, "ctx_thread_us": 3.0, "ctx_proc_us": 4.0},
+    },
+    "measurement": {"drift_warnings": 0, "virtualized": True},
+    "quality": {
+        "l1d": {"status": "ok", "reason": "measured"},
+        "l1i": {"status": "not_detected", "reason": "flat_or_noisy"},
+        "l2": {"status": "ok", "reason": "measured"},
+        "l3": {"status": "noisy", "reason": "dvfs_drift"},
+        "ram": {"status": "ok", "reason": "measured"},
+        "dram_bw": {"status": "ok", "reason": "measured"},
+        "dram_row": {"status": "ok", "reason": "measured"},
+        "rob": {"status": "suspect", "reason": "differs_gt_2x"},
+        "rsb": {"status": "ok", "reason": "measured"},
+        "btb": {"status": "ok", "reason": "measured"},
+    },
+}
+
+
+def write(name, data):
+    (root / name).write_text(json.dumps(data), encoding="utf-8")
+
+
+write("base.json", base)
+
+arm64 = copy.deepcopy(base)
+arm64["quality"]["l1d"] = {"status": "noisy", "reason": "dvfs_drift"}
+arm64["quality"]["l2"] = {"status": "suspect", "reason": "differs_gt_2x_L2_hint"}
+write("arm64-advisory.json", arm64)
+
+stable_failure = copy.deepcopy(base)
+stable_failure["quality"]["l1d"] = {"status": "noisy", "reason": "dvfs_drift"}
+write("stable-failure.json", stable_failure)
+
+missing_coherence = copy.deepcopy(base)
+missing_coherence["passport"]["cache_tlb"]["coherence_line_bytes"] = 0
+write("missing-coherence.json", missing_coherence)
+
+missing_quality = copy.deepcopy(base)
+del missing_quality["quality"]
+write("missing-quality.json", missing_quality)
+
+missing_stable = copy.deepcopy(base)
+del missing_stable["quality"]["l1d"]
+write("missing-stable.json", missing_stable)
+
+missing_measurement = copy.deepcopy(base)
+del missing_measurement["measurement"]
+write("missing-measurement.json", missing_measurement)
+
+missing_drift = copy.deepcopy(base)
+del missing_drift["measurement"]["drift_warnings"]
+write("missing-drift.json", missing_drift)
+
+(root / "invalid.json").write_text("{not json\n", encoding="utf-8")
+PY
+
+FAILS=0
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    FAILS=$((FAILS + 1))
+}
+pass() { printf 'PASS: %s\n' "$*"; }
+
+run_case() {
+    local name=$1
+    local expected_rc=$2
+    local arch=$3
+    local fixture=$4
+    local profile=${CASE_PROFILE:-full}
+    local output=""
+    local rc=0
+    local pattern
+
+    shift 4
+    set +e
+    output="$(python3 "$HELPER" --platform linux --arch "$arch" --profile "$profile" \
+        "$TMP_ROOT/$fixture" 2>&1)"
+    rc=$?
+    set -e
+
+    if [ "$rc" -ne "$expected_rc" ]; then
+        fail "$name: exit=$rc (expected $expected_rc)"
+        printf '%s\n' "$output" >&2
+        return
+    fi
+    for pattern in "$@"; do
+        if ! grep -qF "$pattern" <<<"$output"; then
+            fail "$name: missing '$pattern'"
+            printf '%s\n' "$output" >&2
+            return
+        fi
+    done
+    pass "$name"
+}
+
+run_case "advisory-only issues" 0 x86_64 base.json \
+    "quality: noisy=1 suspect=1 not_detected=1" \
+    "quality: stable metrics ok" \
+    "quality: advisory l1i=not_detected (flat_or_noisy)" \
+    "l3=noisy (dvfs_drift)" \
+    "rob=suspect (differs_gt_2x)"
+
+run_case "arm64 L1d/L2 are advisory" 0 aarch64 arm64-advisory.json \
+    "quality: stable metrics ok" \
+    "l1d=noisy (dvfs_drift)" \
+    "l2=suspect (differs_gt_2x_L2_hint)"
+
+run_case "stable L1d failure" 3 x86_64 stable-failure.json \
+    "quality: stable failures l1d=noisy (dvfs_drift)"
+
+CASE_PROFILE=smoke run_case "smoke does not gate stable issues" 0 x86_64 stable-failure.json \
+    "quality: stable issues (not gated) l1d=noisy (dvfs_drift)"
+
+run_case "stable coherence-line failure" 3 x86_64 missing-coherence.json \
+    "quality: stable failures coherence_line=not_detected (missing_value)"
+
+run_case "missing quality metadata" 2 x86_64 missing-quality.json \
+    "quality: unavailable (missing metadata)"
+
+run_case "missing stable quality entry" 3 x86_64 missing-stable.json \
+    "quality: stable failures l1d=not_detected (missing_quality_entry)"
+
+run_case "missing measurement metadata" 2 x86_64 missing-measurement.json \
+    "quality: unavailable (missing metadata)"
+
+run_case "missing drift metadata" 2 x86_64 missing-drift.json \
+    "quality: unavailable (missing metadata)"
+
+run_case "invalid JSON" 1 x86_64 invalid.json \
+    "quality: unavailable (invalid auto JSON)"
+
+if [ "$FAILS" -ne 0 ]; then
+    printf 'test_quality_summary: %d failure(s)\n' "$FAILS" >&2
+    exit 1
+fi
+
+printf 'test_quality_summary: all checks passed\n'

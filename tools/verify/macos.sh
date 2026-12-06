@@ -23,6 +23,8 @@
 #   RUN_LEAKS   Set to 0 to skip ASan+UBSan in the full profile (default: 1)
 #   RUN_BUDGET  Set to 0 to skip the resource budget checks (default: 1)
 #   RUN_PERF    Set to 0 to skip perf probes and stability (default: 1)
+#   AUTO_REPEATS  auto --repeat count (default: full=5; smoke=5 in CI, else 1)
+#   AUTO_COOL_MS  auto --cool-ms value, applied when greater than 0 (default: 0)
 #
 # Only built-in macOS tools are used: clang, make, python3, and script.
 # STATIC=1 and taskset are Linux-only and are never attempted.
@@ -69,6 +71,8 @@ Environment:
   RUN_LEAKS   Set to 0 to skip ASan+UBSan in the full profile (default: 1).
   RUN_BUDGET  Set to 0 to skip resource budget checks (default: 1).
   RUN_PERF    Set to 0 to skip perf probes and stability (default: 1).
+  AUTO_REPEATS  auto --repeat count (default: full=5; smoke=5 in CI, else 1).
+  AUTO_COOL_MS  auto --cool-ms value, applied when greater than 0 (default: 0).
 EOF
 }
 
@@ -104,6 +108,30 @@ done
 PROFILE="${PROFILE:-full}"
 if [ -n "$RDIR_ARG" ]; then
     RDIR="$RDIR_ARG"
+fi
+
+ci_auto_repeats=1
+case "${CI:-}" in
+true | TRUE | 1 | yes | on) ci_auto_repeats=5 ;;
+esac
+case "$PROFILE" in
+full) default_auto_repeats=5 ;;
+smoke) default_auto_repeats=$ci_auto_repeats ;;
+*) default_auto_repeats=1 ;;
+esac
+AUTO_REPEATS="${AUTO_REPEATS:-$default_auto_repeats}"
+AUTO_COOL_MS="${AUTO_COOL_MS:-0}"
+case "$AUTO_REPEATS" in
+'' | *[!0-9]*) die "AUTO_REPEATS must be an integer in 1..64" ;;
+esac
+[ "$AUTO_REPEATS" -ge 1 ] && [ "$AUTO_REPEATS" -le 64 ] ||
+    die "AUTO_REPEATS must be in 1..64 (got $AUTO_REPEATS)"
+case "$AUTO_COOL_MS" in
+'' | *[!0-9]*) die "AUTO_COOL_MS must be a non-negative integer" ;;
+esac
+AUTO_REPEAT_ARGS=(--repeat "$AUTO_REPEATS")
+if [ "$AUTO_COOL_MS" -gt 0 ]; then
+    AUTO_REPEAT_ARGS+=(--cool-ms "$AUTO_COOL_MS")
 fi
 
 [ "$(uname -s)" = "Darwin" ] || die "this script is for macOS (Darwin)"
@@ -653,45 +681,9 @@ summarize_auto_quality() {
     local rc=0
 
     [ -s "$json_file" ] || return 0
-    if summary="$(python3 - "$json_file" <<'PY'
-import json
-import sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        data = json.load(handle)
-except Exception:  # noqa: BLE001 - any parse failure is reported as unavailable
-    print("quality: unavailable (invalid auto JSON)")
-    sys.exit(1)
-
-quality = data.get("quality")
-measurement = data.get("measurement")
-if (
-    not isinstance(quality, dict)
-    or not quality
-    or not isinstance(measurement, dict)
-    or not measurement
-    or "drift_warnings" not in measurement
-):
-    print("quality: unavailable (missing metadata)")
-    sys.exit(2)
-
-issues = []
-for key, value in quality.items():
-    if not isinstance(value, dict) or value.get("status") is None:
-        issues.append("%s=missing" % key)
-        continue
-    status = value.get("status")
-    if status not in ("ok", "unset"):
-        issues.append("%s=%s" % (key, status))
-
-drift_warns = int(measurement.get("drift_warnings", 0))
-if issues:
-    print("quality: %s (drift_warnings=%d)" % (", ".join(issues), drift_warns))
-else:
-    print("quality: all ok (drift_warnings=%d)" % (drift_warns,))
-PY
-    )"; then
+    if summary="$(python3 "$REPO_ROOT/tools/verify/summarize_quality.py" \
+        --platform macos --arch "$(uname -m 2>/dev/null || echo unknown)" \
+        --profile "$PROFILE" "$json_file" 2>&1)"; then
         rc=0
     else
         rc=$?
@@ -703,10 +695,15 @@ PY
 
     case "$rc" in
     0) ;;
-    1) [ -n "$summary" ] || log "quality: unavailable (invalid auto JSON)" ;;
+    1) log "quality: unavailable (invalid auto JSON)" ;;
     2)
         if [ "$PROFILE" = "full" ]; then
             rec_fail "auto JSON missing quality/measurement metadata"
+        fi
+        ;;
+    3)
+        if [ "$PROFILE" = "full" ]; then
+            rec_fail "stable auto quality metrics failed"
         fi
         ;;
     *) log "quality: unavailable (invalid auto JSON)" ;;
@@ -716,8 +713,8 @@ PY
 # 4a. Smoke auto formats.
 run_smoke_auto_formats() {
     step "Auto calibration output (smoke)"
-    "$BIN" auto --batch-ms 1 --max-mem 4 --out-dir "$RDIR" --emit text,csv,json \
-        --no-color --quiet 2>"$RDIR/auto.err"
+    "$BIN" auto "${AUTO_REPEAT_ARGS[@]}" --batch-ms 1 --max-mem 4 --out-dir "$RDIR" \
+        --emit text,csv,json --no-color --quiet 2>"$RDIR/auto.err"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV" 5 "auto"
     if grep -qE 'auto: |Passport:' "$RDIR/auto.csv" "$RDIR/auto.json"; then
@@ -729,8 +726,8 @@ run_smoke_auto_formats() {
 # 4b. Full auto formats, QoS requests, and edge flags.
 run_auto_formats() {
     step "Auto calibration output"
-    "$BIN" auto --repeat 3 --out-dir "$RDIR" --emit text,csv,json --no-color \
-        >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
+    "$BIN" auto "${AUTO_REPEAT_ARGS[@]}" --out-dir "$RDIR" --emit text,csv,json \
+        --no-color >"$RDIR/auto-stdout.txt" 2>"$RDIR/auto.err"
     validate_json_file "$RDIR/auto.json" "auto JSON"
     validate_csv_file "$RDIR/auto.csv" "auto CSV" 5 "auto"
     summarize_auto_quality "$RDIR/auto.json"
