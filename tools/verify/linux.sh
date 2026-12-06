@@ -1254,7 +1254,7 @@ run_resource_budget() {
         log "NOTE: RUN_BUDGET=0, skipping resource budgets"
         return
     fi
-    if ! RDIR="$RDIR/perf" tools/perf/budget.sh 2>&1 | tee "$RDIR/perf-budget.txt"; then
+    if ! RDIR="$RDIR/perf" tools/perf/budget.sh --full 2>&1 | tee "$RDIR/perf-budget.txt"; then
         rec_fail "resource budgets"
     fi
 }
