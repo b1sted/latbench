@@ -264,11 +264,15 @@ tools/perf/profile.sh --stat -- dram bw --threads 4 --max-mem 8
 This is not a CI gate and not a license to rewrite measurement loops: a
 profile of `auto` is dominated by intentional cache and DRAM misses. Use it
 for setup/teardown, statistics, and formatting paths, or to understand a
-specific probe. `perf` may need `kernel.perf_event_paranoid <= 1`; `massif`
-needs Valgrind. Reports go to `results/perf-<host>-<arch>/profiles/`.
-`make test` runs `tools/perf/test_profile.sh`, which verifies that restricted
-PMU, permission, and unsupported-counter cases become `SKIP` instead of
-failures.
+specific probe. `perf stat` first tries rich default counters, then explicit
+generic events (`-e cycles,instructions,...`), then `-e cycles`; this avoids
+the missing ``Default`` metric group on some arm64 guests. Every attempt is
+kept in `profiles/perf-stat-attempts.txt` for diagnosis. `perf` may need
+`kernel.perf_event_paranoid <= 1`; `massif` needs Valgrind. Reports go to
+`results/perf-<host>-<arch>/profiles/`. `make test` runs
+`tools/perf/test_profile.sh`, which verifies that restricted PMU, permission,
+missing-metric-group, and unsupported-counter cases become `SKIP` instead of
+failures, while unexpected errors still fail.
 
 ## Repository checks
 
