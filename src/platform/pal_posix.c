@@ -1015,50 +1015,25 @@ cleanup:
     return status;
 }
 
-static lb_status_t pal_ipc_msg_pipe(uint32_t round_trips, size_t bytes, uint64_t *elapsed_ns,
-                                    uint64_t *messages)
+static bool pal_ipc_msg_make_pair(bool use_socketpair, int pair[2])
 {
-    int request[2] = {-1, -1};
-    int response[2] = {-1, -1};
-    lb_status_t status = LB_STATUS_ERROR;
-
-    if (pipe(request) != 0) {
-        goto cleanup;
+    if (use_socketpair) {
+        return socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0;
     }
-    if (pipe(response) != 0) {
-        goto cleanup;
-    }
-    status = pal_ipc_msg_run(round_trips, bytes, request[0], request[1], response[0], response[1],
-                             elapsed_ns, messages);
-    return status;
-
-cleanup:
-    if (request[0] >= 0) {
-        (void)close(request[0]);
-    }
-    if (request[1] >= 0) {
-        (void)close(request[1]);
-    }
-    if (response[0] >= 0) {
-        (void)close(response[0]);
-    }
-    if (response[1] >= 0) {
-        (void)close(response[1]);
-    }
-    return status;
+    return pipe(pair) == 0;
 }
 
-static lb_status_t pal_ipc_msg_socketpair(uint32_t round_trips, size_t bytes, uint64_t *elapsed_ns,
-                                          uint64_t *messages)
+static lb_status_t pal_ipc_msg_pair(bool use_socketpair, uint32_t round_trips, size_t bytes,
+                                    uint64_t *elapsed_ns, uint64_t *messages)
 {
     int request[2] = {-1, -1};
     int response[2] = {-1, -1};
     lb_status_t status = LB_STATUS_ERROR;
 
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, request) != 0) {
+    if (!pal_ipc_msg_make_pair(use_socketpair, request)) {
         goto cleanup;
     }
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, response) != 0) {
+    if (!pal_ipc_msg_make_pair(use_socketpair, response)) {
         goto cleanup;
     }
     status = pal_ipc_msg_run(round_trips, bytes, request[0], request[1], response[0], response[1],
@@ -1344,11 +1319,11 @@ lb_status_t pal_ipc_msg(uint32_t round_trips, pal_ipc_msg_result_t *out)
 
             entry->bytes = (uint64_t)pal_ipc_msg_size_bytes(size_index);
             if (channel == (uint32_t)LB_IPC_MSG_CHANNEL_PIPE) {
-                status =
-                    pal_ipc_msg_pipe(round_trips, (size_t)entry->bytes, &elapsed_ns, &messages);
+                status = pal_ipc_msg_pair(false, round_trips, (size_t)entry->bytes, &elapsed_ns,
+                                          &messages);
             } else if (channel == (uint32_t)LB_IPC_MSG_CHANNEL_SOCKETPAIR) {
-                status = pal_ipc_msg_socketpair(round_trips, (size_t)entry->bytes, &elapsed_ns,
-                                                &messages);
+                status = pal_ipc_msg_pair(true, round_trips, (size_t)entry->bytes, &elapsed_ns,
+                                          &messages);
             } else if (channel == (uint32_t)LB_IPC_MSG_CHANNEL_SHM) {
                 if (!out->shm_skipped) {
                     status =
