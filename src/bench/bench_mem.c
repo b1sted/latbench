@@ -622,6 +622,81 @@ static bool mem_steps_have_match(const stats_steps_t *steps, const stats_steps_t
     return false;
 }
 
+/*
+ * Verify the post-sweep cache steps and publish quality for each level. This
+ * covers the absolute/hint-based L3 floor, read/write agreement, per-repeat
+ * step visibility, and the per-level quality classification.
+ */
+static lb_status_t
+mem_size_evaluate_quality(const stats_steps_t *steps, const stats_steps_t *steps_read,
+                          const stats_steps_t *steps_write, const stats_series_t *primary_series,
+                          size_t sample_count, size_t min_support, size_t arena_bytes, double drift,
+                          uint64_t l2_hint, uint64_t l3_hint, bool virtualized)
+{
+    bool l3_below_floor = false;
+    bool repeat_stable[3] = {true, true, true};
+    bool read_write_diverged[3] = {false, false, false};
+    size_t support[3] = {0u};
+    lb_passport_t *passport = lb_passport_mutable();
+    size_t level = 0u;
+
+    /*
+     * A step below the 8 MiB absolute floor, or below a quarter of a trusted
+     * physical L3 hint, is not an L3 capacity. Publish below_l3 instead of a
+     * misleading number. On a VM the physical hint may describe the host, so
+     * only the absolute floor applies there.
+     */
+    if (steps->count > 2u && steps->items[2].x > 0u) {
+        const uint64_t measured_l3 = (uint64_t)steps->items[2].x;
+
+        if (measured_l3 < MEM_SIZE_L3_FLOOR_BYTES ||
+            (!virtualized && l3_hint > 0u && measured_l3 < (l3_hint / 4u))) {
+            l3_below_floor = true;
+            passport->l3_bytes = 0u;
+            passport->l3_ns = 0.0;
+        }
+    }
+
+    /*
+     * Read and write walks must resolve the same L2/L3 boundaries. A >2x
+     * disagreement means the transition is a measurement artefact, not a
+     * cache level.
+     */
+    read_write_diverged[1] = !mem_steps_have_match(steps, steps_write, 1u) ||
+                             !mem_steps_have_match(steps, steps_read, 1u);
+    read_write_diverged[2] = !mem_steps_have_match(steps, steps_write, 2u) ||
+                             !mem_steps_have_match(steps, steps_read, 2u);
+
+    /* A detected step must also be visible in most individual repeats. */
+    for (level = 0u; level < sample_count; level++) {
+        stats_steps_t sample_steps = {0};
+        size_t index = 0u;
+        lb_status_t status = stats_series_detect_steps_sample(primary_series, level, &sample_steps);
+
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+        for (index = 0u; index < LB_ARRAY_SIZE(support); index++) {
+            if (mem_steps_have_match(steps, &sample_steps, index)) {
+                support[index]++;
+            }
+        }
+    }
+    for (level = 0u; level < LB_ARRAY_SIZE(repeat_stable); level++) {
+        repeat_stable[level] = (level >= steps->count) || (support[level] >= min_support);
+    }
+
+    mem_publish_step_quality(&passport->quality.l1d, passport->l1d_bytes, steps, 0u, arena_bytes,
+                             drift, l2_hint, l3_hint, false, virtualized, false,
+                             read_write_diverged[0], repeat_stable[0]);
+    mem_publish_step_quality(&passport->quality.l2, passport->l2_bytes, steps, 1u, arena_bytes,
+                             drift, l2_hint, l3_hint, false, virtualized, false,
+                             read_write_diverged[1], repeat_stable[1]);
+    mem_publish_step_quality(&passport->quality.l3, passport->l3_bytes, steps, 2u, arena_bytes,
+                             drift, l2_hint, l3_hint, true, virtualized, l3_below_floor,
+                             read_write_diverged[2], repeat_stable[2]);
+    return LB_STATUS_OK;
+}
 
 lb_status_t mem_size_run(const lb_cfg_t *cfg)
 {
@@ -636,7 +711,6 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
     stats_steps_t steps_write = {0};
     size_t sizes[MEM_SIZE_MAX_POINTS] = {0u};
     double samples[MEM_SIZE_SAMPLES] = {0.0};
-    size_t support[3] = {0u};
     size_t sample_count = 0u;
     uint32_t batch_ms = 0u;
     uint64_t size_limit = 0u;
@@ -649,9 +723,6 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
     uint64_t l3_hint = 0u;
     double drift = 0.0;
     bool virtualized = false;
-    bool l3_below_floor = false;
-    bool repeat_stable[3] = {true, true, true};
-    bool read_write_diverged[3] = {false, false, false};
     size_t min_support = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -789,72 +860,11 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
     tty_blank(cfg);
     drift = lb_bench_canary_finish_drift(cfg, baseline, true);
 
-    /*
-     * A step below the 8 MiB absolute floor, or below a quarter of a trusted
-     * physical L3 hint, is not an L3 capacity. Publish below_l3 instead of a
-     * misleading number. On a VM the physical hint may describe the host, so
-     * only the absolute floor applies there.
-     */
-    if (steps.count > 2u && steps.items[2].x > 0u) {
-        const uint64_t measured_l3 = (uint64_t)steps.items[2].x;
-
-        if (measured_l3 < MEM_SIZE_L3_FLOOR_BYTES ||
-            (!virtualized && l3_hint > 0u && measured_l3 < (l3_hint / 4u))) {
-            l3_below_floor = true;
-            lb_passport_mutable()->l3_bytes = 0u;
-            lb_passport_mutable()->l3_ns = 0.0;
-        }
-    }
-
-    /*
-     * Read and write walks must resolve the same L2/L3 boundaries. A >2x
-     * disagreement means the transition is a measurement artefact, not a
-     * cache level.
-     */
-    read_write_diverged[1] = !mem_steps_have_match(&steps, &steps_write, 1u) ||
-                             !mem_steps_have_match(&steps, &steps_read, 1u);
-    read_write_diverged[2] = !mem_steps_have_match(&steps, &steps_write, 2u) ||
-                             !mem_steps_have_match(&steps, &steps_read, 2u);
-
-    /* A detected step must also be visible in most individual repeats. */
-    {
-        size_t repeat = 0u;
-
-        for (repeat = 0u; repeat < sample_count; repeat++) {
-            stats_steps_t sample_steps = {0};
-            size_t level = 0u;
-
-            status = stats_series_detect_steps_sample(primary_series, repeat, &sample_steps);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-            for (level = 0u; level < LB_ARRAY_SIZE(support); level++) {
-                if (mem_steps_have_match(&steps, &sample_steps, level)) {
-                    support[level]++;
-                }
-            }
-        }
-    }
-    {
-        size_t level = 0u;
-
-        for (level = 0u; level < LB_ARRAY_SIZE(repeat_stable); level++) {
-            repeat_stable[level] = (level >= steps.count) || (support[level] >= min_support);
-        }
-    }
-
-    {
-        lb_passport_t *passport = lb_passport_mutable();
-
-        mem_publish_step_quality(&passport->quality.l1d, passport->l1d_bytes, &steps, 0u,
-                                 arena_bytes, drift, l2_hint, l3_hint, false, virtualized, false,
-                                 read_write_diverged[0], repeat_stable[0]);
-        mem_publish_step_quality(&passport->quality.l2, passport->l2_bytes, &steps, 1u, arena_bytes,
-                                 drift, l2_hint, l3_hint, false, virtualized, false,
-                                 read_write_diverged[1], repeat_stable[1]);
-        mem_publish_step_quality(&passport->quality.l3, passport->l3_bytes, &steps, 2u, arena_bytes,
-                                 drift, l2_hint, l3_hint, true, virtualized, l3_below_floor,
-                                 read_write_diverged[2], repeat_stable[2]);
+    status =
+        mem_size_evaluate_quality(&steps, &steps_read, &steps_write, primary_series, sample_count,
+                                  min_support, arena_bytes, drift, l2_hint, l3_hint, virtualized);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
     status = LB_STATUS_OK;
 
@@ -1315,6 +1325,51 @@ static void mem_assoc_table(const lb_cfg_t *cfg, double latencies[][MEM_ASSOC_MA
     }
 }
 
+static lb_status_t mem_assoc_measure_stride(const lb_cfg_t *cfg, uint8_t *base, size_t stride,
+                                            size_t nodes, size_t accesses, size_t repeats,
+                                            double *latency_row)
+{
+    size_t node_count = 1u;
+
+    for (node_count = 1u; node_count <= nodes; node_count++) {
+        size_t order[MEM_ASSOC_MAX_NODES] = {0u};
+        double samples[MEM_ASSOC_REPEATS] = {0.0};
+        size_t i = 0u;
+        size_t repeat = 0u;
+        const uint64_t seed =
+            UINT64_C(0x243f6a8885a308d3) ^ ((uint64_t)stride << 24u) ^ (uint64_t)node_count;
+        lb_status_t status = LB_STATUS_OK;
+
+        status = util_sattolo_indices(order, node_count, seed);
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+        for (i = 0u; i < node_count; i++) {
+            mem_node_t *const node = (mem_node_t *)(void *)(base + (i * stride));
+            mem_node_t *const next = (mem_node_t *)(void *)(base + (order[i] * stride));
+
+            node->next = next;
+            node->payload = (uint64_t)i;
+        }
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = mem_chase_hops((mem_node_t *)(void *)base, accesses);
+            uint64_t end = pal_now_ns();
+
+            g_mem_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
+        }
+        lb_bench_cool(cfg);
+
+        latency_row[node_count - 1u] = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+
+        tty_csv_row(cfg, "mem,assoc,%zu,%zu,%.3f", stride, node_count,
+                    latency_row[node_count - 1u]);
+    }
+    return LB_STATUS_OK;
+}
+
 lb_status_t mem_assoc_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -1386,45 +1441,10 @@ lb_status_t mem_assoc_run(const lb_cfg_t *cfg)
             continue;
         }
 
-        {
-            size_t node_count = 1u;
-
-            for (node_count = 1u; node_count <= nodes; node_count++) {
-                size_t order[MEM_ASSOC_MAX_NODES] = {0u};
-                double samples[MEM_ASSOC_REPEATS] = {0.0};
-                size_t i = 0u;
-                size_t repeat = 0u;
-                const uint64_t seed =
-                    UINT64_C(0x243f6a8885a308d3) ^ ((uint64_t)stride << 24u) ^ (uint64_t)node_count;
-
-                status = util_sattolo_indices(order, node_count, seed);
-                if (status != LB_STATUS_OK) {
-                    goto cleanup;
-                }
-                for (i = 0u; i < node_count; i++) {
-                    mem_node_t *const node = (mem_node_t *)(void *)(base + (i * stride));
-                    mem_node_t *const next = (mem_node_t *)(void *)(base + (order[i] * stride));
-
-                    node->next = next;
-                    node->payload = (uint64_t)i;
-                }
-
-                for (repeat = 0u; repeat < repeats; repeat++) {
-                    const uint64_t begin = pal_now_ns();
-                    const uint64_t sink = mem_chase_hops((mem_node_t *)(void *)base, accesses);
-                    uint64_t end = pal_now_ns();
-
-                    g_mem_sink = sink;
-                    samples[repeat] = lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
-                }
-                lb_bench_cool(cfg);
-
-                latencies[stride_index][node_count - 1u] =
-                    stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
-
-                tty_csv_row(cfg, "mem,assoc,%zu,%zu,%.3f", stride, node_count,
-                            latencies[stride_index][node_count - 1u]);
-            }
+        status = mem_assoc_measure_stride(cfg, base, stride, nodes, accesses, repeats,
+                                          latencies[stride_index]);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
         }
     }
 
@@ -2114,23 +2134,14 @@ static bool mem_l1i_window_stats(const double *values, size_t begin, double *med
  * single transition point between two plateaus may be skipped so one outlier
  * at the uop-cache overflow does not hide both steps.
  */
-static lb_status_t mem_l1i_find_steps(const size_t *bytes, const double *p10_ns, size_t count,
-                                      stats_steps_t *steps)
+static lb_status_t mem_l1i_find_low_noise_steps(const size_t *bytes, const double *p10_ns,
+                                                size_t count, stats_steps_t *steps)
 {
     double *smoothed = NULL;
     size_t last_edge = 0u;
     size_t index = 0u;
     lb_status_t status = LB_STATUS_INVALID_ARG;
 
-    if (steps == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-
-    status = stats_detect_steps(bytes, p10_ns, count, steps);
-    if (status != LB_STATUS_OK || steps->count > 0u ||
-        count < ((size_t)2u * MEM_L1I_LOW_NOISE_WINDOW)) {
-        return status;
-    }
     if (count > SIZE_MAX / sizeof(*smoothed)) {
         return LB_STATUS_NOMEM;
     }
@@ -2215,6 +2226,23 @@ static lb_status_t mem_l1i_find_steps(const size_t *bytes, const double *p10_ns,
     return LB_STATUS_OK;
 }
 
+static lb_status_t mem_l1i_find_steps(const size_t *bytes, const double *p10_ns, size_t count,
+                                      stats_steps_t *steps)
+{
+    lb_status_t status = LB_STATUS_INVALID_ARG;
+
+    if (steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    status = stats_detect_steps(bytes, p10_ns, count, steps);
+    if (status != LB_STATUS_OK || steps->count > 0u ||
+        count < ((size_t)2u * MEM_L1I_LOW_NOISE_WINDOW)) {
+        return status;
+    }
+    return mem_l1i_find_low_noise_steps(bytes, p10_ns, count, steps);
+}
+
 bool mem_l1i_detect(const size_t *bytes, const double *ns_per_line, size_t count,
                     size_t *uop_bytes_out, size_t *l1i_bytes_out, double *l1i_ns_out)
 {
@@ -2239,6 +2267,53 @@ bool mem_l1i_detect(const size_t *bytes, const double *ns_per_line, size_t count
         return false;
     }
     return mem_l1i_classify_steps(&steps, uop_bytes_out, l1i_bytes_out, l1i_ns_out);
+}
+
+static void mem_l1i_print_summary(const lb_cfg_t *cfg, uint64_t l1i_hint, size_t uop_bytes,
+                                  size_t l1i_bytes, double l1i_ns, bool l1i_hint_mismatch)
+{
+    tty_blank(cfg);
+    if (l1i_hint > 0u) {
+        char hint_str[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes(l1i_hint, hint_str, sizeof(hint_str));
+        tty_kv(cfg, "L1i hint", "%s (sysfs/sysctl, advisory only)", hint_str);
+    }
+    if (uop_bytes > 0u) {
+        char uop_str[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes((uint64_t)uop_bytes, uop_str, sizeof(uop_str));
+        tty_kv(cfg, "uop-cache est.", "~%s", uop_str);
+    }
+    if (l1i_bytes > 0u) {
+        char l1i_str[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes((uint64_t)l1i_bytes, l1i_str, sizeof(l1i_str));
+        tty_kv(cfg, "L1i est.", "~%s (%.2f ns/line)", l1i_str, l1i_ns);
+    } else if (l1i_hint_mismatch) {
+        tty_kv(cfg, "L1i est.", "not detected (hint mismatch; uop-cache only)");
+    } else {
+        tty_kv(cfg, "L1i est.", "not detected");
+    }
+    tty_blank(cfg);
+}
+
+static void mem_l1i_publish_quality(double drift, size_t uop_bytes, size_t l1i_bytes,
+                                    bool l1i_hint_mismatch)
+{
+    lb_passport_t *passport = lb_passport_mutable();
+
+    if (l1i_bytes > 0u) {
+        lb_passport_set_quality(&passport->quality.l1i,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    } else if (l1i_hint_mismatch) {
+        lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
+                                (uop_bytes > 0u) ? "uop_cache_only" : "l1i_hint_mismatch");
+    } else {
+        lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
+                                (uop_bytes > 0u) ? "uop_cache_only" : "flat_or_noisy");
+    }
 }
 
 lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
@@ -2355,47 +2430,9 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
         goto cleanup;
     }
 
-    tty_blank(cfg);
-    if (l1i_hint > 0u) {
-        char hint_str[LB_NAME_MAX] = {0};
-
-        (void)tty_format_bytes(l1i_hint, hint_str, sizeof(hint_str));
-        tty_kv(cfg, "L1i hint", "%s (sysfs/sysctl, advisory only)", hint_str);
-    }
-    if (uop_bytes > 0u) {
-        char uop_str[LB_NAME_MAX] = {0};
-
-        (void)tty_format_bytes((uint64_t)uop_bytes, uop_str, sizeof(uop_str));
-        tty_kv(cfg, "uop-cache est.", "~%s", uop_str);
-    }
-    if (l1i_bytes > 0u) {
-        char l1i_str[LB_NAME_MAX] = {0};
-
-        (void)tty_format_bytes((uint64_t)l1i_bytes, l1i_str, sizeof(l1i_str));
-        tty_kv(cfg, "L1i est.", "~%s (%.2f ns/line)", l1i_str, l1i_ns);
-    } else if (l1i_hint_mismatch) {
-        tty_kv(cfg, "L1i est.", "not detected (hint mismatch; uop-cache only)");
-    } else {
-        tty_kv(cfg, "L1i est.", "not detected");
-    }
-
-    tty_blank(cfg);
+    mem_l1i_print_summary(cfg, l1i_hint, uop_bytes, l1i_bytes, l1i_ns, l1i_hint_mismatch);
     drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    {
-        lb_passport_t *passport = lb_passport_mutable();
-
-        if (l1i_bytes > 0u) {
-            lb_passport_set_quality(&passport->quality.l1i,
-                                    (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
-                                    (drift < -10.0) ? "dvfs_drift" : "measured");
-        } else if (l1i_hint_mismatch) {
-            lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
-                                    (uop_bytes > 0u) ? "uop_cache_only" : "l1i_hint_mismatch");
-        } else {
-            lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
-                                    (uop_bytes > 0u) ? "uop_cache_only" : "flat_or_noisy");
-        }
-    }
+    mem_l1i_publish_quality(drift, uop_bytes, l1i_bytes, l1i_hint_mismatch);
     status = LB_STATUS_OK;
 
 cleanup:
