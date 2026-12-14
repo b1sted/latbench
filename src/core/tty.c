@@ -671,6 +671,132 @@ static int tty_latency_precision(double max_value)
     return 0;
 }
 
+static void tty_plot_series_json(const char *label, const stats_point_summary_t *summaries,
+                                 size_t count, const stats_steps_t *steps,
+                                 const char *const *level_names, size_t level_name_count)
+{
+    FILE *json_stream = tty_out_stream();
+
+    (void)fputs("{\"test\":", json_stream);
+    tty_json_print_str(json_stream, label);
+    (void)fputs(",\"points\":[", json_stream);
+    for (size_t i = 0u; i < count; i++) {
+        (void)fprintf(json_stream,
+                      "%s{\"x\":%zu,\"p10_ns\":%.3f,\"min_ns\":%.3f,\"p50_ns\":%.3f,"
+                      "\"p90_ns\":%.3f,\"p99_ns\":%.3f,\"samples\":%zu}",
+                      (i == 0u) ? "" : ",", summaries[i].x, tty_json_finite(summaries[i].p10_ns),
+                      tty_json_finite(summaries[i].min_ns), tty_json_finite(summaries[i].p50_ns),
+                      tty_json_finite(summaries[i].p90_ns), tty_json_finite(summaries[i].p99_ns),
+                      summaries[i].sample_count);
+    }
+    (void)fputs("],\"steps\":[", json_stream);
+    if (steps != NULL) {
+        for (size_t i = 0u; i < steps->count && i < STATS_MAX_STEPS; i++) {
+            char fallback[LB_NAME_MAX] = {0};
+            const char *name =
+                tty_threshold_name(level_names, level_name_count, i, fallback, sizeof(fallback));
+
+            (void)fprintf(json_stream, "%s{\"label\":", (i == 0u) ? "" : ",");
+            tty_json_print_str(json_stream, name);
+            (void)fprintf(json_stream,
+                          ",\"x\":%zu,\"x_lower\":%zu,\"x_upper\":%zu,"
+                          "\"lower_ns\":%.3f,\"upper_ns\":%.3f,\"ratio\":%.3f}",
+                          steps->items[i].x, steps->items[i].x_lower, steps->items[i].x_upper,
+                          tty_json_finite(steps->items[i].lower_ns),
+                          tty_json_finite(steps->items[i].upper_ns),
+                          tty_json_finite(steps->items[i].ratio));
+        }
+    }
+    (void)fputs("]}\n", json_stream);
+}
+
+static void tty_plot_series_csv(const lb_cfg_t *cfg, const char *label_field,
+                                const stats_point_summary_t *summaries, size_t count)
+{
+    if (!g_tty_csv_series_header) {
+        tty_csv_row(cfg, "test,x,p10_ns,min_ns,p50_ns,p90_ns,p99_ns,samples");
+        g_tty_csv_series_header = true;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        tty_csv_row(cfg, "%s,%zu,%.2f,%.2f,%.2f,%.2f,%.2f,%zu", label_field, summaries[i].x,
+                    summaries[i].p10_ns, summaries[i].min_ns, summaries[i].p50_ns,
+                    summaries[i].p90_ns, summaries[i].p99_ns, summaries[i].sample_count);
+    }
+}
+
+static void tty_plot_series_table(const lb_cfg_t *cfg, const stats_point_summary_t *summaries,
+                                  size_t count, size_t page_size)
+{
+    char header[LB_LINE_MAX] = {0};
+    double min_value = 0.0;
+    double max_value = 0.0;
+    bool have_value = false;
+    bool flat_scale = false;
+    int precision = 0;
+
+    for (size_t i = 0u; i < count; i++) {
+        const double value = summaries[i].p10_ns;
+
+        if (!(value > 0.0)) {
+            continue;
+        }
+        if (!have_value || value < min_value) {
+            min_value = value;
+        }
+        if (!have_value || value > max_value) {
+            max_value = value;
+        }
+        have_value = true;
+    }
+    if (have_value && (min_value > 0.0)) {
+        flat_scale = (max_value / min_value) < TTY_PLOT_FLAT_RATIO;
+    }
+    precision = tty_latency_precision(have_value ? max_value : 0.0);
+
+    if (page_size > 0u) {
+        (void)snprintf(header, sizeof(header), "  %*s %*s %*s %*s %*s  %s", TTY_PLOT_FIELD_WIDTH,
+                       "Size", TTY_PLOT_FIELD_WIDTH, "p10 ns", TTY_PLOT_FIELD_WIDTH, "p50 ns",
+                       TTY_PLOT_FIELD_WIDTH, "p90 ns", TTY_PLOT_FIELD_WIDTH, "Pages",
+                       "Latency (log)");
+    } else {
+        (void)snprintf(header, sizeof(header), "  %*s %*s %*s %*s  %s", TTY_PLOT_FIELD_WIDTH,
+                       "Size", TTY_PLOT_FIELD_WIDTH, "p10 ns", TTY_PLOT_FIELD_WIDTH, "p50 ns",
+                       TTY_PLOT_FIELD_WIDTH, "p90 ns", "Latency (log)");
+    }
+    tty_header(cfg, "%s", header);
+
+    for (size_t i = 0u; i < count; i++) {
+        char size[32] = {0};
+        char p10[32] = {0};
+        char p50[32] = {0};
+        char p90[32] = {0};
+        char pages[32] = {0};
+        char bar[TTY_PLOT_BAR_WIDTH + 1u] = {0};
+        char line[LB_LINE_MAX] = {0};
+
+        (void)tty_format_bytes((uint64_t)summaries[i].x, size, sizeof(size));
+        (void)snprintf(p10, sizeof(p10), "%.*f", precision, summaries[i].p10_ns);
+        (void)snprintf(p50, sizeof(p50), "%.*f", precision, summaries[i].p50_ns);
+        (void)snprintf(p90, sizeof(p90), "%.*f", precision, summaries[i].p90_ns);
+        (void)snprintf(pages, sizeof(pages), "%zu", tty_pages_for_bytes(summaries[i].x, page_size));
+        if (have_value) {
+            (void)tty_format_bar(summaries[i].p10_ns, min_value, max_value, flat_scale, bar,
+                                 sizeof(bar));
+        }
+
+        if (page_size > 0u) {
+            (void)snprintf(line, sizeof(line), "  %*s %*s %*s %*s %*s  %s", TTY_PLOT_FIELD_WIDTH,
+                           size, TTY_PLOT_FIELD_WIDTH, p10, TTY_PLOT_FIELD_WIDTH, p50,
+                           TTY_PLOT_FIELD_WIDTH, p90, TTY_PLOT_FIELD_WIDTH, pages, bar);
+        } else {
+            (void)snprintf(line, sizeof(line), "  %*s %*s %*s %*s  %s", TTY_PLOT_FIELD_WIDTH, size,
+                           TTY_PLOT_FIELD_WIDTH, p10, TTY_PLOT_FIELD_WIDTH, p50,
+                           TTY_PLOT_FIELD_WIDTH, p90, bar);
+        }
+        tty_header(cfg, "%s", line);
+    }
+}
+
 lb_status_t tty_plot_series_ex(const lb_cfg_t *cfg, const stats_series_t *series,
                                const stats_steps_t *steps, const char *const *level_names,
                                size_t level_name_count, size_t page_size, bool print_section)
@@ -717,125 +843,16 @@ lb_status_t tty_plot_series_ex(const lb_cfg_t *cfg, const stats_series_t *series
     }
 
     if (cfg != NULL && cfg->json) {
-        FILE *json_stream = tty_out_stream();
-
-        (void)fputs("{\"test\":", json_stream);
-        tty_json_print_str(json_stream, label);
-        (void)fputs(",\"points\":[", json_stream);
-        for (size_t i = 0u; i < count; i++) {
-            (void)fprintf(
-                json_stream,
-                "%s{\"x\":%zu,\"p10_ns\":%.3f,\"min_ns\":%.3f,\"p50_ns\":%.3f,"
-                "\"p90_ns\":%.3f,\"p99_ns\":%.3f,\"samples\":%zu}",
-                (i == 0u) ? "" : ",", summaries[i].x, tty_json_finite(summaries[i].p10_ns),
-                tty_json_finite(summaries[i].min_ns), tty_json_finite(summaries[i].p50_ns),
-                tty_json_finite(summaries[i].p90_ns), tty_json_finite(summaries[i].p99_ns),
-                summaries[i].sample_count);
-        }
-        (void)fputs("],\"steps\":[", json_stream);
-        if (steps != NULL) {
-            for (size_t i = 0u; i < steps->count && i < STATS_MAX_STEPS; i++) {
-                char fallback[LB_NAME_MAX] = {0};
-                const char *name = tty_threshold_name(level_names, level_name_count, i, fallback,
-                                                      sizeof(fallback));
-
-                (void)fprintf(json_stream, "%s{\"label\":", (i == 0u) ? "" : ",");
-                tty_json_print_str(json_stream, name);
-                (void)fprintf(json_stream,
-                              ",\"x\":%zu,\"x_lower\":%zu,\"x_upper\":%zu,"
-                              "\"lower_ns\":%.3f,\"upper_ns\":%.3f,\"ratio\":%.3f}",
-                              steps->items[i].x, steps->items[i].x_lower, steps->items[i].x_upper,
-                              tty_json_finite(steps->items[i].lower_ns),
-                              tty_json_finite(steps->items[i].upper_ns),
-                              tty_json_finite(steps->items[i].ratio));
-            }
-        }
-        (void)fputs("]}\n", json_stream);
+        tty_plot_series_json(label, summaries, count, steps, level_names, level_name_count);
         goto cleanup;
     }
 
     if (cfg != NULL && cfg->csv) {
-        if (!g_tty_csv_series_header) {
-            tty_csv_row(cfg, "test,x,p10_ns,min_ns,p50_ns,p90_ns,p99_ns,samples");
-            g_tty_csv_series_header = true;
-        }
-        for (size_t i = 0u; i < count; i++) {
-            tty_csv_row(cfg, "%s,%zu,%.2f,%.2f,%.2f,%.2f,%.2f,%zu", label_field, summaries[i].x,
-                        summaries[i].p10_ns, summaries[i].min_ns, summaries[i].p50_ns,
-                        summaries[i].p90_ns, summaries[i].p99_ns, summaries[i].sample_count);
-        }
+        tty_plot_series_csv(cfg, label_field, summaries, count);
     } else if (count == 0u) {
         tty_header(cfg, "  (no points)");
     } else {
-        char header[LB_LINE_MAX] = {0};
-        double min_value = 0.0;
-        double max_value = 0.0;
-        bool have_value = false;
-        bool flat_scale = false;
-
-        for (size_t i = 0u; i < count; i++) {
-            const double value = summaries[i].p10_ns;
-
-            if (!(value > 0.0)) {
-                continue;
-            }
-            if (!have_value || value < min_value) {
-                min_value = value;
-            }
-            if (!have_value || value > max_value) {
-                max_value = value;
-            }
-            have_value = true;
-        }
-        if (have_value && (min_value > 0.0)) {
-            flat_scale = (max_value / min_value) < TTY_PLOT_FLAT_RATIO;
-        }
-        const int precision = tty_latency_precision(have_value ? max_value : 0.0);
-
-        if (page_size > 0u) {
-            (void)snprintf(header, sizeof(header), "  %*s %*s %*s %*s %*s  %s",
-                           TTY_PLOT_FIELD_WIDTH, "Size", TTY_PLOT_FIELD_WIDTH, "p10 ns",
-                           TTY_PLOT_FIELD_WIDTH, "p50 ns", TTY_PLOT_FIELD_WIDTH, "p90 ns",
-                           TTY_PLOT_FIELD_WIDTH, "Pages", "Latency (log)");
-        } else {
-            (void)snprintf(header, sizeof(header), "  %*s %*s %*s %*s  %s", TTY_PLOT_FIELD_WIDTH,
-                           "Size", TTY_PLOT_FIELD_WIDTH, "p10 ns", TTY_PLOT_FIELD_WIDTH, "p50 ns",
-                           TTY_PLOT_FIELD_WIDTH, "p90 ns", "Latency (log)");
-        }
-        tty_header(cfg, "%s", header);
-
-        for (size_t i = 0u; i < count; i++) {
-            char size[32] = {0};
-            char p10[32] = {0};
-            char p50[32] = {0};
-            char p90[32] = {0};
-            char pages[32] = {0};
-            char bar[TTY_PLOT_BAR_WIDTH + 1u] = {0};
-            char line[LB_LINE_MAX] = {0};
-
-            (void)tty_format_bytes((uint64_t)summaries[i].x, size, sizeof(size));
-            (void)snprintf(p10, sizeof(p10), "%.*f", precision, summaries[i].p10_ns);
-            (void)snprintf(p50, sizeof(p50), "%.*f", precision, summaries[i].p50_ns);
-            (void)snprintf(p90, sizeof(p90), "%.*f", precision, summaries[i].p90_ns);
-            (void)snprintf(pages, sizeof(pages), "%zu",
-                           tty_pages_for_bytes(summaries[i].x, page_size));
-            if (have_value) {
-                (void)tty_format_bar(summaries[i].p10_ns, min_value, max_value, flat_scale, bar,
-                                     sizeof(bar));
-            }
-
-            if (page_size > 0u) {
-                (void)snprintf(line, sizeof(line), "  %*s %*s %*s %*s %*s  %s",
-                               TTY_PLOT_FIELD_WIDTH, size, TTY_PLOT_FIELD_WIDTH, p10,
-                               TTY_PLOT_FIELD_WIDTH, p50, TTY_PLOT_FIELD_WIDTH, p90,
-                               TTY_PLOT_FIELD_WIDTH, pages, bar);
-            } else {
-                (void)snprintf(line, sizeof(line), "  %*s %*s %*s %*s  %s", TTY_PLOT_FIELD_WIDTH,
-                               size, TTY_PLOT_FIELD_WIDTH, p10, TTY_PLOT_FIELD_WIDTH, p50,
-                               TTY_PLOT_FIELD_WIDTH, p90, bar);
-            }
-            tty_header(cfg, "%s", line);
-        }
+        tty_plot_series_table(cfg, summaries, count, page_size);
     }
 
     if (steps != NULL) {
