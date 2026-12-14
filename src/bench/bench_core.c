@@ -75,7 +75,6 @@
 
 /* core rob: two independent L3/DRAM misses separated by N mixed int/FP fillers. */
 #define CORE_ROB_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
-#define CORE_ROB_FAST_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define CORE_ROB_MIN_NODES 256u
 #define CORE_ROB_PAIRS UINT64_C(393216)
 #define CORE_ROB_FAST_PAIRS UINT64_C(262144)
@@ -1697,8 +1696,7 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
      * Two independent chains split the arena in half; target 3x L3 so each
      * chain exceeds L3/2 and clears the 2x L3 validity floor even after rounding.
      */
-    arena_bytes = lb_bench_working_set_bytes(
-        cfg, cfg->fast ? CORE_ROB_FAST_BYTES : CORE_ROB_MAX_BYTES, 3u, true);
+    arena_bytes = lb_bench_working_set_bytes(cfg, CORE_ROB_MAX_BYTES, 3u, true);
     arena_bytes = (arena_bytes / CORE_MLP_NODE_BYTES) * CORE_MLP_NODE_BYTES;
     node_count = arena_bytes / CORE_MLP_NODE_BYTES;
     half = node_count / 2u;

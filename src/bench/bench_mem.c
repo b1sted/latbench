@@ -62,7 +62,6 @@ static const size_t MEM_SIZE_GRID_KIB[] = {
  * Compact auto mode: a fine 1.25x sweep with a short batch keeps the whole
  * passport run short while still resolving the 32 KiB L1d boundary.
  */
-#define MEM_FAST_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define MEM_FAST_BATCH_MS 10u
 #define MEM_ASSOC_FAST_MAX_BYTES (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024))
 #define MEM_ASSOC_FAST_ACCESSES 32768u
@@ -737,7 +736,7 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
     sample_count = MEM_SIZE_SAMPLES;
     min_support = (sample_count + 1u) / 2u;
     batch_ms = lb_bench_batch_ms(cfg, MEM_FAST_BATCH_MS);
-    size_limit = cfg->fast ? MEM_FAST_MAX_BYTES : MEM_SIZE_AUTO_MAX_BYTES;
+    size_limit = MEM_SIZE_AUTO_MAX_BYTES;
     virtualized = pal_is_virtualized();
 
     lb_bench_apply_runtime(cfg);
