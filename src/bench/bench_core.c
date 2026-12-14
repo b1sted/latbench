@@ -528,6 +528,38 @@ static double core_mlp_sample(const lb_chase_node_t *const starts[], size_t chai
     return lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
 }
 
+static void core_mlp_report_saturation(const lb_cfg_t *cfg, const double *throughput,
+                                       size_t chain_count, double peak)
+{
+    size_t saturated = 0u;
+    size_t chain_index = 0u;
+    bool saturated_found = false;
+
+    if (chain_count == 0u || !(peak > 0.0)) {
+        return;
+    }
+
+    tty_blank(cfg);
+    for (chain_index = 1u; chain_index < chain_count; chain_index++) {
+        if (throughput[chain_index] <
+            (throughput[chain_index - 1u] * (1.0 + (CORE_MLP_GAIN_MIN_PCT / 100.0)))) {
+            saturated = chain_index - 1u;
+            saturated_found = true;
+            break;
+        }
+    }
+
+    if (saturated_found) {
+        tty_header(cfg,
+                   "  Saturation: ~%zu chains (next step gains under %.0f%%, peak "
+                   "%.1f M accesses/s)",
+                   CORE_MLP_CHAINS[saturated], CORE_MLP_GAIN_MIN_PCT, peak);
+    } else {
+        tty_header(cfg, "  Saturation: not reached within %zu chains (peak %.1f M accesses/s)",
+                   CORE_MLP_CHAINS[chain_count - 1u], peak);
+    }
+}
+
 lb_status_t core_mlp_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -541,8 +573,6 @@ lb_status_t core_mlp_run(const lb_cfg_t *cfg)
     size_t arena_bytes = 0u;
     size_t node_count = 0u;
     size_t chain_index = 0u;
-    size_t saturated = 0u;
-    bool saturated_found = false;
     double peak = 0.0;
     uint64_t baseline = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
@@ -643,27 +673,7 @@ lb_status_t core_mlp_run(const lb_cfg_t *cfg)
         tty_json_printf(cfg, "],\"peak_m_accesses_per_s\":%.2f}\n", tty_json_finite(peak));
     }
 
-    if (chain_count > 0u && peak > 0.0) {
-        tty_blank(cfg);
-        for (chain_index = 1u; chain_index < chain_count; chain_index++) {
-            if (throughput[chain_index] <
-                (throughput[chain_index - 1u] * (1.0 + (CORE_MLP_GAIN_MIN_PCT / 100.0)))) {
-                saturated = chain_index - 1u;
-                saturated_found = true;
-                break;
-            }
-        }
-
-        if (saturated_found) {
-            tty_header(cfg,
-                       "  Saturation: ~%zu chains (next step gains under %.0f%%, peak "
-                       "%.1f M accesses/s)",
-                       CORE_MLP_CHAINS[saturated], CORE_MLP_GAIN_MIN_PCT, peak);
-        } else {
-            tty_header(cfg, "  Saturation: not reached within %zu chains (peak %.1f M accesses/s)",
-                       CORE_MLP_CHAINS[chain_count - 1u], peak);
-        }
-    }
+    core_mlp_report_saturation(cfg, throughput, chain_count, peak);
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
