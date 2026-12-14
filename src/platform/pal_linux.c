@@ -518,6 +518,68 @@ static void pal_linux_swap_fill(void *base, size_t actual_pages, size_t page_siz
     }
 }
 
+static lb_status_t pal_linux_swap_page_budget(uint64_t swap_free_kib, size_t page_size,
+                                              size_t max_pages, size_t *actual_pages,
+                                              size_t *base_size)
+{
+    const uint64_t auto_budget = pal_safe_max_mem_bytes(0u);
+    uint64_t limit_pages = 0u;
+
+    if (page_size < 1024u) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+
+    /* Never use more than 25% of free swap or the automatic memory budget. */
+    if (swap_free_kib > (UINT64_MAX / 1024u)) {
+        limit_pages = UINT64_MAX / (uint64_t)page_size;
+    } else {
+        const uint64_t swap_bytes = (swap_free_kib / 4u) * 1024u;
+
+        limit_pages = swap_bytes / (uint64_t)page_size;
+    }
+    if (limit_pages > (auto_budget / (uint64_t)page_size)) {
+        limit_pages = auto_budget / (uint64_t)page_size;
+    }
+    if ((uint64_t)max_pages < limit_pages) {
+        limit_pages = (uint64_t)max_pages;
+    }
+    if (limit_pages == 0u) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+    if (limit_pages > (uint64_t)(SIZE_MAX / page_size)) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+    *actual_pages = (size_t)limit_pages;
+    *base_size = *actual_pages * page_size;
+    return LB_STATUS_OK;
+}
+
+static void pal_linux_swap_measure_faults(const void *base, const size_t *order,
+                                          size_t actual_pages, size_t page_size,
+                                          uint64_t *samples_ns, uint64_t *elapsed_ns)
+{
+    const volatile unsigned char *view = base;
+    uint64_t acc = 0u;
+    uint64_t total_start = 0u;
+    uint64_t total_end = 0u;
+    size_t i = 0u;
+
+    total_start = pal_now_ns();
+    for (i = 0u; i < actual_pages; i++) {
+        const size_t idx = order[i];
+        const size_t offset = idx * page_size + ((idx * 64u) % page_size);
+        uint64_t start = pal_now_ns();
+        uint64_t end = 0u;
+
+        acc += (uint64_t)view[offset];
+        end = pal_now_ns();
+        samples_ns[i] = (end >= start) ? (end - start) : 0u;
+        PAL_KEEP_INT(acc);
+    }
+    total_end = pal_now_ns();
+    *elapsed_ns = (total_end >= total_start) ? (total_end - total_start) : 0u;
+}
+
 lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t capacity,
                               size_t *out_count, pal_os_swap_result_t *out)
 {
@@ -527,11 +589,8 @@ lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t cap
     struct rusage ru_before = {0};
     struct rusage ru_after = {0};
     uint64_t swap_free_kib = 0u;
-    uint64_t limit_pages = 0u;
     uint64_t state = 0u;
-    uint64_t acc = 0u;
-    uint64_t total_start = 0u;
-    uint64_t total_end = 0u;
+    uint64_t elapsed_ns = 0u;
     size_t actual_pages = 0u;
     size_t base_size = 0u;
     size_t i = 0u;
@@ -556,32 +615,11 @@ lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t cap
     if (status != LB_STATUS_OK) {
         return status;
     }
-    if (page_size < 1024u) {
-        return LB_STATUS_UNSUPPORTED;
+    status =
+        pal_linux_swap_page_budget(swap_free_kib, page_size, max_pages, &actual_pages, &base_size);
+    if (status != LB_STATUS_OK) {
+        return status;
     }
-
-    /* Never use more than 25% of free swap or the automatic memory budget. */
-    if (swap_free_kib > (UINT64_MAX / 1024u)) {
-        limit_pages = UINT64_MAX / (uint64_t)page_size;
-    } else {
-        const uint64_t swap_bytes = (swap_free_kib / 4u) * 1024u;
-
-        limit_pages = swap_bytes / (uint64_t)page_size;
-    }
-    if (limit_pages > (pal_safe_max_mem_bytes(0u) / (uint64_t)page_size)) {
-        limit_pages = pal_safe_max_mem_bytes(0u) / (uint64_t)page_size;
-    }
-    if ((uint64_t)max_pages < limit_pages) {
-        limit_pages = (uint64_t)max_pages;
-    }
-    if (limit_pages == 0u) {
-        return LB_STATUS_UNSUPPORTED;
-    }
-    if (limit_pages > (uint64_t)(SIZE_MAX / page_size)) {
-        return LB_STATUS_UNSUPPORTED;
-    }
-    actual_pages = (size_t)limit_pages;
-    base_size = actual_pages * page_size;
 
     base = mmap(NULL, base_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) {
@@ -619,29 +657,13 @@ lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t cap
         goto cleanup;
     }
 
-    {
-        const volatile unsigned char *view = base;
-
-        total_start = pal_now_ns();
-        for (i = 0u; i < actual_pages; i++) {
-            const size_t idx = order[i];
-            const size_t offset = idx * page_size + ((idx * 64u) % page_size);
-            uint64_t start = pal_now_ns();
-            uint64_t end = 0u;
-
-            acc += (uint64_t)view[offset];
-            end = pal_now_ns();
-            samples_ns[i] = (end >= start) ? (end - start) : 0u;
-            PAL_KEEP_INT(acc);
-        }
-        total_end = pal_now_ns();
-    }
+    pal_linux_swap_measure_faults(base, order, actual_pages, page_size, samples_ns, &elapsed_ns);
 
     if (getrusage(RUSAGE_SELF, &ru_after) != 0) {
         goto cleanup;
     }
 
-    out->elapsed_ns = (total_end >= total_start) ? (total_end - total_start) : 0u;
+    out->elapsed_ns = elapsed_ns;
     out->pages = (uint64_t)actual_pages;
     out->major_faults = (ru_after.ru_majflt >= ru_before.ru_majflt)
                             ? (uint64_t)(ru_after.ru_majflt - ru_before.ru_majflt)
@@ -665,6 +687,24 @@ cleanup:
 
 #define PAL_NUMA_SCAN_CPUS 1024u
 #define PAL_NUMA_MASK_MAX_NODES 128u
+
+static void
+pal_linux_mark_id_range(bool *present, size_t limit,
+                        /* NOLINTNEXTLINE(google-runtime-int): bounds come from strtoul. */
+                        unsigned long start,
+                        /* NOLINTNEXTLINE(google-runtime-int): bounds come from strtoul. */
+                        unsigned long finish)
+{
+    /* NOLINTNEXTLINE(google-runtime-int): bounds come from strtoul. */
+    for (unsigned long id = start; id <= finish; id++) {
+        if (id < (unsigned long)limit) {
+            present[(size_t)id] = true;
+        }
+        if (id == ULONG_MAX) {
+            break;
+        }
+    }
+}
 
 static bool pal_linux_parse_id_list(const char *path, bool *present, size_t limit)
 {
@@ -710,15 +750,7 @@ static bool pal_linux_parse_id_list(const char *path, bool *present, size_t limi
             if (finish < start) {
                 continue;
             }
-            /* NOLINTNEXTLINE(google-runtime-int): bounds come from strtoul. */
-            for (unsigned long id = start; id <= finish; id++) {
-                if (id < (unsigned long)limit) {
-                    present[(size_t)id] = true;
-                }
-                if (id == ULONG_MAX) {
-                    break;
-                }
-            }
+            pal_linux_mark_id_range(present, limit, start, finish);
         }
     }
     (void)fclose(file);
@@ -764,6 +796,33 @@ static bool pal_linux_numa_mask(int32_t node_id,
 }
 #endif
 
+static void pal_linux_populate_node_cpus(pal_numa_node_t *node, size_t node_idx,
+                                         const int32_t *allowed, size_t allowed_count)
+{
+    bool cpu_present[PAL_NUMA_SCAN_CPUS] = {false};
+    char path[128] = {0};
+    size_t i = 0u;
+
+    node->node_id = (int32_t)node_idx;
+    node->rep_cpu = -1;
+    node->cpu_count = 0u;
+
+    (void)snprintf(path, sizeof(path), "/sys/devices/system/node/node%zu/cpulist", node_idx);
+    if (!pal_linux_parse_id_list(path, cpu_present, (size_t)PAL_NUMA_SCAN_CPUS)) {
+        return;
+    }
+    for (i = 0u; i < allowed_count; i++) {
+        const int32_t cpu = allowed[i];
+
+        if (cpu >= 0 && (size_t)cpu < (size_t)PAL_NUMA_SCAN_CPUS && cpu_present[(size_t)cpu]) {
+            if (node->cpu_count < (size_t)PAL_NUMA_MAX_CPUS_PER_NODE) {
+                node->cpus[node->cpu_count] = cpu;
+                node->cpu_count++;
+            }
+        }
+    }
+}
+
 lb_status_t pal_numa_topology(pal_numa_topo_t *out)
 {
     bool node_present[PAL_NUMA_MAX_NODES] = {false};
@@ -801,34 +860,13 @@ lb_status_t pal_numa_topology(pal_numa_topo_t *out)
     }
 
     for (node_idx = 0u; node_idx < (size_t)PAL_NUMA_MAX_NODES; node_idx++) {
-        bool cpu_present[PAL_NUMA_SCAN_CPUS] = {false};
-        char path[128] = {0};
         pal_numa_node_t *node = NULL;
 
         if (!node_present[node_idx]) {
             continue;
         }
         node = &out->nodes[out->node_count];
-        node->node_id = (int32_t)node_idx;
-        node->rep_cpu = -1;
-        node->cpu_count = 0u;
-
-        (void)snprintf(path, sizeof(path), "/sys/devices/system/node/node%zu/cpulist", node_idx);
-        if (pal_linux_parse_id_list(path, cpu_present, (size_t)PAL_NUMA_SCAN_CPUS)) {
-            size_t i = 0u;
-
-            for (i = 0u; i < allowed_count; i++) {
-                const int32_t cpu = allowed[i];
-
-                if (cpu >= 0 && (size_t)cpu < (size_t)PAL_NUMA_SCAN_CPUS &&
-                    cpu_present[(size_t)cpu]) {
-                    if (node->cpu_count < (size_t)PAL_NUMA_MAX_CPUS_PER_NODE) {
-                        node->cpus[node->cpu_count] = cpu;
-                        node->cpu_count++;
-                    }
-                }
-            }
-        }
+        pal_linux_populate_node_cpus(node, node_idx, allowed, allowed_count);
         if (node->cpu_count > 0u) {
             node->rep_cpu = node->cpus[0];
             out->active_nodes++;
@@ -1239,6 +1277,81 @@ static void pal_linux_eventfd_worker(void *arg)
     }
 }
 
+#if defined(__NR_eventfd2)
+static lb_status_t pal_linux_eventfd_pair_open(int *request_fd, int *response_fd)
+{
+    int fds[2] = {-1, -1};
+    size_t i = 0u;
+
+    for (i = 0u; i < 2u; i++) {
+        const long fd = syscall(__NR_eventfd2, 0u, 0u);
+
+        if (fd < 0l) {
+            const int err = errno;
+
+            if (fds[0] >= 0) {
+                (void)close(fds[0]);
+            }
+            if (err == ENOSYS || err == EPERM) {
+                return LB_STATUS_UNSUPPORTED;
+            }
+            return LB_STATUS_ERROR;
+        }
+        fds[i] = (int)fd;
+    }
+    *request_fd = fds[0];
+    *response_fd = fds[1];
+    return LB_STATUS_OK;
+}
+
+static void pal_linux_eventfd_pair_close(int *request_fd, int *response_fd)
+{
+    if (*response_fd >= 0) {
+        (void)close(*response_fd);
+        *response_fd = -1;
+    }
+    if (*request_fd >= 0) {
+        (void)close(*request_fd);
+        *request_fd = -1;
+    }
+}
+
+static uint32_t pal_linux_eventfd_round_trips(pal_linux_eventfd_ctx_t *ctx, const uint8_t *main_buf,
+                                              uint32_t round_trips, uint64_t *elapsed_ns)
+{
+    pal_linux_eventfd_shm_t *shm = ctx->shm;
+    uint64_t start = 0u;
+    uint64_t end = 0u;
+    uint64_t value = 0u;
+    uint32_t completed = 0u;
+    uint32_t i = 0u;
+    uint32_t seq_ab = 0u;
+
+    start = pal_now_ns();
+    for (i = 0u; i < round_trips; i++) {
+        memcpy(shm->data_ab, main_buf, ctx->bytes);
+        pal_ipc_touch_buffer(shm->data_ab, ctx->bytes);
+        seq_ab++;
+        pal_atomic_store_u32_release(&shm->seq_ab, seq_ab);
+        if (!pal_linux_eventfd_write(ctx->request_fd, 1u)) {
+            break;
+        }
+        if (!pal_linux_eventfd_read(ctx->response_fd, &value)) {
+            break;
+        }
+        if (pal_atomic_load_u32_acquire(&ctx->stop) != 0u) {
+            break;
+        }
+        (void)pal_atomic_load_u32_acquire(&shm->seq_ba);
+        pal_ipc_touch_buffer(shm->data_ba, ctx->bytes);
+        completed++;
+    }
+    end = pal_now_ns();
+    *elapsed_ns = (end >= start) ? (end - start) : 0u;
+    return completed;
+}
+#endif
+
 lb_status_t pal_platform_ipc_eventfd_msg(uint32_t round_trips, size_t bytes, uint64_t *elapsed_ns,
                                          uint64_t *messages)
 {
@@ -1249,16 +1362,11 @@ lb_status_t pal_platform_ipc_eventfd_msg(uint32_t round_trips, size_t bytes, uin
     pal_linux_eventfd_ctx_t ctx = {0};
     pal_thread_t *thread = NULL;
     uint8_t *main_buf = NULL;
-    uint64_t start = 0u;
-    uint64_t end = 0u;
-    uint64_t value = 0u;
+    uint64_t elapsed = 0u;
     uint32_t completed = 0u;
-    uint32_t i = 0u;
-    uint32_t seq_ab = 0u;
     size_t prefault = 0u;
     int request_fd = -1;
     int response_fd = -1;
-    long fd = -1l;
     lb_status_t status = LB_STATUS_ERROR;
 
     if (bytes == 0u || bytes > (size_t)PAL_LINUX_EVENTFD_MAX_BYTES) {
@@ -1275,22 +1383,10 @@ lb_status_t pal_platform_ipc_eventfd_msg(uint32_t round_trips, size_t bytes, uin
         }
     }
 
-    fd = syscall(__NR_eventfd2, 0u, 0u);
-    if (fd < 0l) {
-        if (errno == ENOSYS || errno == EPERM) {
-            status = LB_STATUS_UNSUPPORTED;
-        }
+    status = pal_linux_eventfd_pair_open(&request_fd, &response_fd);
+    if (status != LB_STATUS_OK) {
         goto cleanup;
     }
-    request_fd = (int)fd;
-    fd = syscall(__NR_eventfd2, 0u, 0u);
-    if (fd < 0l) {
-        if (errno == ENOSYS || errno == EPERM) {
-            status = LB_STATUS_UNSUPPORTED;
-        }
-        goto cleanup;
-    }
-    response_fd = (int)fd;
 
     main_buf = malloc(bytes);
     if (main_buf == NULL) {
@@ -1306,32 +1402,14 @@ lb_status_t pal_platform_ipc_eventfd_msg(uint32_t round_trips, size_t bytes, uin
 
     thread = pal_thread_spawn(pal_linux_eventfd_worker, &ctx, -1, false);
     if (thread == NULL) {
+        status = LB_STATUS_ERROR;
         goto cleanup;
     }
     while (pal_atomic_load_u32_acquire(&ctx.ready) == 0u) {
         /* Wait for the worker to enter its eventfd loop. */
     }
 
-    start = pal_now_ns();
-    for (i = 0u; i < round_trips; i++) {
-        memcpy(shm->data_ab, main_buf, bytes);
-        pal_ipc_touch_buffer(shm->data_ab, bytes);
-        seq_ab++;
-        pal_atomic_store_u32_release(&shm->seq_ab, seq_ab);
-        if (!pal_linux_eventfd_write(request_fd, 1u)) {
-            break;
-        }
-        if (!pal_linux_eventfd_read(response_fd, &value)) {
-            break;
-        }
-        if (pal_atomic_load_u32_acquire(&ctx.stop) != 0u) {
-            break;
-        }
-        (void)pal_atomic_load_u32_acquire(&shm->seq_ba);
-        pal_ipc_touch_buffer(shm->data_ba, bytes);
-        completed++;
-    }
-    end = pal_now_ns();
+    completed = pal_linux_eventfd_round_trips(&ctx, main_buf, round_trips, &elapsed);
 
     pal_atomic_store_u32_release(&ctx.stop, 1u);
     (void)pal_linux_eventfd_write(request_fd, 1u);
@@ -1346,7 +1424,7 @@ lb_status_t pal_platform_ipc_eventfd_msg(uint32_t round_trips, size_t bytes, uin
         goto cleanup;
     }
 
-    *elapsed_ns = (end >= start) ? (end - start) : 0u;
+    *elapsed_ns = elapsed;
     *messages = (uint64_t)completed * 2u;
     status = LB_STATUS_OK;
 
@@ -1361,12 +1439,7 @@ cleanup:
         }
         (void)pal_thread_join(thread);
     }
-    if (request_fd >= 0) {
-        (void)close(request_fd);
-    }
-    if (response_fd >= 0) {
-        (void)close(response_fd);
-    }
+    pal_linux_eventfd_pair_close(&request_fd, &response_fd);
     free(main_buf);
     if (shm != MAP_FAILED) {
         (void)munmap(shm, mapping_size);
