@@ -1325,6 +1325,51 @@ static void mem_assoc_table(const lb_cfg_t *cfg, double latencies[][MEM_ASSOC_MA
     }
 }
 
+static lb_status_t mem_assoc_measure_stride(const lb_cfg_t *cfg, uint8_t *base, size_t stride,
+                                            size_t nodes, size_t accesses, size_t repeats,
+                                            double *latency_row)
+{
+    size_t node_count = 1u;
+
+    for (node_count = 1u; node_count <= nodes; node_count++) {
+        size_t order[MEM_ASSOC_MAX_NODES] = {0u};
+        double samples[MEM_ASSOC_REPEATS] = {0.0};
+        size_t i = 0u;
+        size_t repeat = 0u;
+        const uint64_t seed =
+            UINT64_C(0x243f6a8885a308d3) ^ ((uint64_t)stride << 24u) ^ (uint64_t)node_count;
+        lb_status_t status = LB_STATUS_OK;
+
+        status = util_sattolo_indices(order, node_count, seed);
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+        for (i = 0u; i < node_count; i++) {
+            mem_node_t *const node = (mem_node_t *)(void *)(base + (i * stride));
+            mem_node_t *const next = (mem_node_t *)(void *)(base + (order[i] * stride));
+
+            node->next = next;
+            node->payload = (uint64_t)i;
+        }
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = mem_chase_hops((mem_node_t *)(void *)base, accesses);
+            uint64_t end = pal_now_ns();
+
+            g_mem_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
+        }
+        lb_bench_cool(cfg);
+
+        latency_row[node_count - 1u] = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+
+        tty_csv_row(cfg, "mem,assoc,%zu,%zu,%.3f", stride, node_count,
+                    latency_row[node_count - 1u]);
+    }
+    return LB_STATUS_OK;
+}
+
 lb_status_t mem_assoc_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -1396,45 +1441,10 @@ lb_status_t mem_assoc_run(const lb_cfg_t *cfg)
             continue;
         }
 
-        {
-            size_t node_count = 1u;
-
-            for (node_count = 1u; node_count <= nodes; node_count++) {
-                size_t order[MEM_ASSOC_MAX_NODES] = {0u};
-                double samples[MEM_ASSOC_REPEATS] = {0.0};
-                size_t i = 0u;
-                size_t repeat = 0u;
-                const uint64_t seed =
-                    UINT64_C(0x243f6a8885a308d3) ^ ((uint64_t)stride << 24u) ^ (uint64_t)node_count;
-
-                status = util_sattolo_indices(order, node_count, seed);
-                if (status != LB_STATUS_OK) {
-                    goto cleanup;
-                }
-                for (i = 0u; i < node_count; i++) {
-                    mem_node_t *const node = (mem_node_t *)(void *)(base + (i * stride));
-                    mem_node_t *const next = (mem_node_t *)(void *)(base + (order[i] * stride));
-
-                    node->next = next;
-                    node->payload = (uint64_t)i;
-                }
-
-                for (repeat = 0u; repeat < repeats; repeat++) {
-                    const uint64_t begin = pal_now_ns();
-                    const uint64_t sink = mem_chase_hops((mem_node_t *)(void *)base, accesses);
-                    uint64_t end = pal_now_ns();
-
-                    g_mem_sink = sink;
-                    samples[repeat] = lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
-                }
-                lb_bench_cool(cfg);
-
-                latencies[stride_index][node_count - 1u] =
-                    stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
-
-                tty_csv_row(cfg, "mem,assoc,%zu,%zu,%.3f", stride, node_count,
-                            latencies[stride_index][node_count - 1u]);
-            }
+        status = mem_assoc_measure_stride(cfg, base, stride, nodes, accesses, repeats,
+                                          latencies[stride_index]);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
         }
     }
 
