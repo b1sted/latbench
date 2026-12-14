@@ -1931,6 +1931,48 @@ static int pal_io_datasync(int fd)
 #endif
 }
 
+static lb_status_t pal_io_timed_pwrite_and_sync(int fd, uint8_t *write_buf, uint64_t *state,
+                                                uint64_t *pwrite_samples_ns, size_t pwrite_capacity,
+                                                uint32_t *pwrite_count, bool use_datasync,
+                                                uint64_t *sync_samples_ns, size_t sync_capacity,
+                                                uint32_t *sync_count, bool *datasync_enabled)
+{
+    uint64_t write_begin = 0u;
+    uint64_t write_end = 0u;
+    uint64_t begin = 0u;
+    uint64_t end = 0u;
+    int rc = 0;
+
+    pal_io_fill_nonzero(write_buf, PAL_IPC_MSG_ALIGN, state);
+    write_begin = pal_now_ns();
+    if (!pal_io_pwrite_all(fd, write_buf, PAL_IPC_MSG_ALIGN, (off_t)0)) {
+        return LB_STATUS_IO;
+    }
+    write_end = pal_now_ns();
+    if ((size_t)*pwrite_count < pwrite_capacity) {
+        pwrite_samples_ns[*pwrite_count] =
+            (write_end >= write_begin) ? (write_end - write_begin) : 0u;
+        (*pwrite_count)++;
+    }
+
+    begin = pal_now_ns();
+    rc = use_datasync ? pal_io_datasync(fd) : fsync(fd);
+    end = pal_now_ns();
+    if (rc != 0) {
+        if (use_datasync &&
+            (errno == EINVAL || errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP)) {
+            *datasync_enabled = false;
+            return LB_STATUS_OK;
+        }
+        return LB_STATUS_IO;
+    }
+    if ((size_t)*sync_count < sync_capacity) {
+        sync_samples_ns[*sync_count] = (end >= begin) ? (end - begin) : 0u;
+        (*sync_count)++;
+    }
+    return LB_STATUS_OK;
+}
+
 lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t min_samples,
                                uint64_t *fsync_samples_ns, uint64_t *datasync_samples_ns,
                                uint64_t *pwrite_samples_ns, size_t pwrite_capacity, size_t capacity,
@@ -2021,78 +2063,28 @@ lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t 
         const bool need_fsync = (fsync_count < needed) || (elapsed < target_ns);
         const bool need_datasync =
             datasync_enabled && ((datasync_count < needed) || (elapsed < target_ns));
+        const bool fsync_room = (size_t)fsync_count < capacity;
+        const bool datasync_room = datasync_enabled && (size_t)datasync_count < capacity;
 
-        if (now >= deadline) {
-            break;
-        }
-        if (!need_fsync && !need_datasync) {
-            break;
-        }
-        if ((size_t)fsync_count >= capacity &&
-            (!datasync_enabled || (size_t)datasync_count >= capacity)) {
+        if (now >= deadline || (!need_fsync && !need_datasync) || (!fsync_room && !datasync_room)) {
             break;
         }
 
-        if (need_fsync && (size_t)fsync_count < capacity) {
-            uint64_t write_begin = 0u;
-            uint64_t write_end = 0u;
-            uint64_t begin = 0u;
-            uint64_t end = 0u;
-
-            pal_io_fill_nonzero(write_buf, PAL_IPC_MSG_ALIGN, &state);
-            write_begin = pal_now_ns();
-            if (!pal_io_pwrite_all(fd, write_buf, PAL_IPC_MSG_ALIGN, (off_t)0)) {
-                status = LB_STATUS_IO;
+        if (need_fsync && fsync_room) {
+            status = pal_io_timed_pwrite_and_sync(
+                fd, write_buf, &state, pwrite_samples_ns, pwrite_capacity, &pwrite_count, false,
+                fsync_samples_ns, capacity, &fsync_count, &datasync_enabled);
+            if (status != LB_STATUS_OK) {
                 goto cleanup;
             }
-            write_end = pal_now_ns();
-            if ((size_t)pwrite_count < pwrite_capacity) {
-                pwrite_samples_ns[pwrite_count] =
-                    (write_end >= write_begin) ? (write_end - write_begin) : 0u;
-                pwrite_count++;
-            }
-            begin = pal_now_ns();
-            if (fsync(fd) != 0) {
-                status = LB_STATUS_IO;
-                goto cleanup;
-            }
-            end = pal_now_ns();
-            fsync_samples_ns[fsync_count] = (end >= begin) ? (end - begin) : 0u;
-            fsync_count++;
         }
 
-        if (need_datasync && datasync_enabled && (size_t)datasync_count < capacity) {
-            uint64_t write_begin = 0u;
-            uint64_t write_end = 0u;
-            uint64_t begin = 0u;
-            uint64_t end = 0u;
-            int rc = 0;
-
-            pal_io_fill_nonzero(write_buf, PAL_IPC_MSG_ALIGN, &state);
-            write_begin = pal_now_ns();
-            if (!pal_io_pwrite_all(fd, write_buf, PAL_IPC_MSG_ALIGN, (off_t)0)) {
-                status = LB_STATUS_IO;
+        if (need_datasync && datasync_room) {
+            status = pal_io_timed_pwrite_and_sync(
+                fd, write_buf, &state, pwrite_samples_ns, pwrite_capacity, &pwrite_count, true,
+                datasync_samples_ns, capacity, &datasync_count, &datasync_enabled);
+            if (status != LB_STATUS_OK) {
                 goto cleanup;
-            }
-            write_end = pal_now_ns();
-            if ((size_t)pwrite_count < pwrite_capacity) {
-                pwrite_samples_ns[pwrite_count] =
-                    (write_end >= write_begin) ? (write_end - write_begin) : 0u;
-                pwrite_count++;
-            }
-            begin = pal_now_ns();
-            rc = pal_io_datasync(fd);
-            end = pal_now_ns();
-            if (rc != 0) {
-                if (errno == EINVAL || errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP) {
-                    datasync_enabled = false;
-                } else {
-                    status = LB_STATUS_IO;
-                    goto cleanup;
-                }
-            } else {
-                datasync_samples_ns[datasync_count] = (end >= begin) ? (end - begin) : 0u;
-                datasync_count++;
             }
         }
     }
