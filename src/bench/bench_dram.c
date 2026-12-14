@@ -408,6 +408,135 @@ static uint32_t dram_bw_choose_threads(const lb_cfg_t *cfg, size_t copy_bytes)
     return chosen;
 }
 
+static void dram_bw_run_single(const lb_cfg_t *cfg, uint64_t *data, size_t words,
+                               uint64_t *copy_dst, const uint64_t *copy_src, size_t copy_words,
+                               size_t repeats, double *read_gibs, double *write_gibs,
+                               double *copy_gibs)
+{
+    double read_samples[DRAM_BW_REPEATS] = {0.0};
+    double write_samples[DRAM_BW_REPEATS] = {0.0};
+    double copy_samples[DRAM_BW_REPEATS] = {0.0};
+    size_t repeat = 0u;
+
+    /* Warm the pages, the TLB entries, and the prefetchers before timing. */
+    (void)dram_bw_read(data, words);
+    (void)dram_bw_write(data, words, UINT64_C(0x517cc1b727220a95));
+    (void)dram_bw_copy(copy_dst, copy_src, copy_words);
+
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        read_samples[repeat] = dram_bw_read_sample(data, words);
+    }
+    lb_bench_cool(cfg);
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        write_samples[repeat] = dram_bw_write_sample(data, words);
+    }
+    lb_bench_cool(cfg);
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        copy_samples[repeat] = dram_bw_copy_sample(copy_dst, copy_src, copy_words);
+    }
+    lb_bench_cool(cfg);
+
+    *read_gibs = dram_best(read_samples, repeats);
+    *write_gibs = dram_best(write_samples, repeats);
+    *copy_gibs = dram_best(copy_samples, repeats);
+}
+
+static lb_status_t dram_bw_run_multi(const lb_cfg_t *cfg, uint32_t mt_threads, uint64_t *data,
+                                     uint64_t *copy_dst, const uint64_t *copy_src,
+                                     size_t mt_slice_words, size_t mt_copy_slice_words,
+                                     const int32_t *cpus, size_t avail_cpus, bool pin_workers,
+                                     size_t repeats, double *mt_read_gibs, double *mt_write_gibs,
+                                     double *mt_copy_gibs)
+{
+    dram_bw_ctx_t ctxs[DRAM_BW_MAX_THREADS] = {{0}};
+    pal_thread_t *threads[DRAM_BW_MAX_THREADS] = {NULL};
+    double mt_read_samples[DRAM_BW_REPEATS] = {0.0};
+    double mt_write_samples[DRAM_BW_REPEATS] = {0.0};
+    double mt_copy_samples[DRAM_BW_REPEATS] = {0.0};
+    size_t repeat = 0u;
+
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_READ, data, NULL, mt_slice_words);
+        const lb_status_t status =
+            dram_bw_mt_measure(ctxs, threads, mt_threads, mt_slice_words, cpus, avail_cpus,
+                               pin_workers, &mt_read_samples[repeat]);
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+    }
+    lb_bench_cool(cfg);
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_WRITE, data, NULL, mt_slice_words);
+        const lb_status_t status =
+            dram_bw_mt_measure(ctxs, threads, mt_threads, mt_slice_words, cpus, avail_cpus,
+                               pin_workers, &mt_write_samples[repeat]);
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+    }
+    lb_bench_cool(cfg);
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_COPY, copy_dst, copy_src,
+                           mt_copy_slice_words);
+        const lb_status_t status =
+            dram_bw_mt_measure(ctxs, threads, mt_threads, mt_copy_slice_words, cpus, avail_cpus,
+                               pin_workers, &mt_copy_samples[repeat]);
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+    }
+    lb_bench_cool(cfg);
+
+    *mt_read_gibs = dram_best(mt_read_samples, repeats);
+    *mt_write_gibs = dram_best(mt_write_samples, repeats);
+    *mt_copy_gibs = dram_best(mt_copy_samples, repeats);
+    return LB_STATUS_OK;
+}
+
+static void dram_bw_report_and_quality(const lb_cfg_t *cfg, size_t arena_bytes, bool mt_enabled,
+                                       uint32_t mt_threads, double read_gibs, double write_gibs,
+                                       double copy_gibs, double mt_read_gibs, double mt_write_gibs,
+                                       double mt_copy_gibs, uint64_t baseline)
+{
+    double drift = 0.0;
+
+    /* Keep the passport on the single-threaded figures for v0.1.0 compatibility. */
+    lb_passport_mutable()->dram_read_gibs = read_gibs;
+    lb_passport_mutable()->dram_write_gibs = write_gibs;
+
+    tty_header(cfg, "  %-8s %12.2f", "read", read_gibs);
+    tty_header(cfg, "  %-8s %12.2f", "write", write_gibs);
+    tty_header(cfg, "  %-8s %12.2f", "copy", copy_gibs);
+    tty_csv_row(cfg, "dram,bw,read,%.2f", read_gibs);
+    tty_csv_row(cfg, "dram,bw,write,%.2f", write_gibs);
+    tty_csv_row(cfg, "dram,bw,copy,%.2f", copy_gibs);
+    if (mt_enabled) {
+        tty_header(cfg, "  %-8s %12.2f", "mt read", mt_read_gibs);
+        tty_header(cfg, "  %-8s %12.2f", "mt write", mt_write_gibs);
+        tty_header(cfg, "  %-8s %12.2f", "mt copy", mt_copy_gibs);
+        tty_csv_row(cfg, "dram,bw,mt_read,%.2f", mt_read_gibs);
+        tty_csv_row(cfg, "dram,bw,mt_write,%.2f", mt_write_gibs);
+        tty_csv_row(cfg, "dram,bw,mt_copy,%.2f", mt_copy_gibs);
+    }
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"bw\",\"read_gibs\":%.2f,"
+                    "\"write_gibs\":%.2f,\"copy_gibs\":%.2f,\"mt_threads\":%" PRIu32
+                    ",\"mt_read_gibs\":%.2f,\"mt_write_gibs\":%.2f,\"mt_copy_gibs\":%.2f}\n",
+                    tty_json_finite(read_gibs), tty_json_finite(write_gibs),
+                    tty_json_finite(copy_gibs), mt_enabled ? mt_threads : 1u,
+                    tty_json_finite(mt_read_gibs), tty_json_finite(mt_write_gibs),
+                    tty_json_finite(mt_copy_gibs));
+
+    tty_blank(cfg);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_bw)) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.dram_bw,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    }
+}
+
 lb_status_t dram_bw_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -419,9 +548,6 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     size_t copy_bytes = 0u;
     size_t words = 0u;
     size_t copy_words = 0u;
-    double read_samples[DRAM_BW_REPEATS] = {0.0};
-    double write_samples[DRAM_BW_REPEATS] = {0.0};
-    double copy_samples[DRAM_BW_REPEATS] = {0.0};
     double read_gibs = 0.0;
     double write_gibs = 0.0;
     double copy_gibs = 0.0;
@@ -430,21 +556,14 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     bool pin_workers = false;
     size_t avail_cpus = 0u;
     int32_t cpus[DRAM_BW_MAX_THREADS] = {0};
-    dram_bw_ctx_t ctxs[DRAM_BW_MAX_THREADS] = {{0}};
-    pal_thread_t *threads[DRAM_BW_MAX_THREADS] = {NULL};
     size_t mt_slice_words = 0u;
     size_t mt_copy_slice_words = 0u;
-    double mt_read_samples[DRAM_BW_REPEATS] = {0.0};
-    double mt_write_samples[DRAM_BW_REPEATS] = {0.0};
-    double mt_copy_samples[DRAM_BW_REPEATS] = {0.0};
     double mt_read_gibs = 0.0;
     double mt_write_gibs = 0.0;
     double mt_copy_gibs = 0.0;
     uint32_t dram_scale = LB_BENCH_DEFAULT_DRAM_SCALE;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
-    double drift = 0.0;
-    size_t repeat = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
     if (cfg == NULL) {
@@ -532,98 +651,20 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
-    /* Warm the pages, the TLB entries, and the prefetchers before timing. */
-    (void)dram_bw_read(data, words);
-    (void)dram_bw_write(data, words, UINT64_C(0x517cc1b727220a95));
-    (void)dram_bw_copy(copy_dst, copy_src, copy_words);
-
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        read_samples[repeat] = dram_bw_read_sample(data, words);
-    }
-    lb_bench_cool(cfg);
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        write_samples[repeat] = dram_bw_write_sample(data, words);
-    }
-    lb_bench_cool(cfg);
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        copy_samples[repeat] = dram_bw_copy_sample(copy_dst, copy_src, copy_words);
-    }
-    lb_bench_cool(cfg);
-
-    read_gibs = dram_best(read_samples, repeats);
-    write_gibs = dram_best(write_samples, repeats);
-    copy_gibs = dram_best(copy_samples, repeats);
+    dram_bw_run_single(cfg, data, words, copy_dst, copy_src, copy_words, repeats, &read_gibs,
+                       &write_gibs, &copy_gibs);
 
     if (mt_enabled) {
-        for (repeat = 0u; repeat < repeats; repeat++) {
-            dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_READ, data, NULL, mt_slice_words);
-            status = dram_bw_mt_measure(ctxs, threads, mt_threads, mt_slice_words, cpus, avail_cpus,
-                                        pin_workers, &mt_read_samples[repeat]);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
+        status = dram_bw_run_multi(cfg, mt_threads, data, copy_dst, copy_src, mt_slice_words,
+                                   mt_copy_slice_words, cpus, avail_cpus, pin_workers, repeats,
+                                   &mt_read_gibs, &mt_write_gibs, &mt_copy_gibs);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
         }
-        lb_bench_cool(cfg);
-        for (repeat = 0u; repeat < repeats; repeat++) {
-            dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_WRITE, data, NULL, mt_slice_words);
-            status = dram_bw_mt_measure(ctxs, threads, mt_threads, mt_slice_words, cpus, avail_cpus,
-                                        pin_workers, &mt_write_samples[repeat]);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-        }
-        lb_bench_cool(cfg);
-        for (repeat = 0u; repeat < repeats; repeat++) {
-            dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_COPY, copy_dst, copy_src,
-                               mt_copy_slice_words);
-            status = dram_bw_mt_measure(ctxs, threads, mt_threads, mt_copy_slice_words, cpus,
-                                        avail_cpus, pin_workers, &mt_copy_samples[repeat]);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-        }
-        lb_bench_cool(cfg);
-
-        mt_read_gibs = dram_best(mt_read_samples, repeats);
-        mt_write_gibs = dram_best(mt_write_samples, repeats);
-        mt_copy_gibs = dram_best(mt_copy_samples, repeats);
     }
 
-    /* Keep the passport on the single-threaded figures for v0.1.0 compatibility. */
-    lb_passport_mutable()->dram_read_gibs = read_gibs;
-    lb_passport_mutable()->dram_write_gibs = write_gibs;
-
-    tty_header(cfg, "  %-8s %12.2f", "read", read_gibs);
-    tty_header(cfg, "  %-8s %12.2f", "write", write_gibs);
-    tty_header(cfg, "  %-8s %12.2f", "copy", copy_gibs);
-    tty_csv_row(cfg, "dram,bw,read,%.2f", read_gibs);
-    tty_csv_row(cfg, "dram,bw,write,%.2f", write_gibs);
-    tty_csv_row(cfg, "dram,bw,copy,%.2f", copy_gibs);
-    if (mt_enabled) {
-        tty_header(cfg, "  %-8s %12.2f", "mt read", mt_read_gibs);
-        tty_header(cfg, "  %-8s %12.2f", "mt write", mt_write_gibs);
-        tty_header(cfg, "  %-8s %12.2f", "mt copy", mt_copy_gibs);
-        tty_csv_row(cfg, "dram,bw,mt_read,%.2f", mt_read_gibs);
-        tty_csv_row(cfg, "dram,bw,mt_write,%.2f", mt_write_gibs);
-        tty_csv_row(cfg, "dram,bw,mt_copy,%.2f", mt_copy_gibs);
-    }
-
-    tty_json_printf(cfg,
-                    "{\"module\":\"dram\",\"subtest\":\"bw\",\"read_gibs\":%.2f,"
-                    "\"write_gibs\":%.2f,\"copy_gibs\":%.2f,\"mt_threads\":%" PRIu32
-                    ",\"mt_read_gibs\":%.2f,\"mt_write_gibs\":%.2f,\"mt_copy_gibs\":%.2f}\n",
-                    tty_json_finite(read_gibs), tty_json_finite(write_gibs),
-                    tty_json_finite(copy_gibs), mt_enabled ? mt_threads : 1u,
-                    tty_json_finite(mt_read_gibs), tty_json_finite(mt_write_gibs),
-                    tty_json_finite(mt_copy_gibs));
-
-    tty_blank(cfg);
-    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_bw)) {
-        lb_passport_set_quality(&lb_passport_mutable()->quality.dram_bw,
-                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
-                                (drift < -10.0) ? "dvfs_drift" : "measured");
-    }
+    dram_bw_report_and_quality(cfg, arena_bytes, mt_enabled, mt_threads, read_gibs, write_gibs,
+                               copy_gibs, mt_read_gibs, mt_write_gibs, mt_copy_gibs, baseline);
     status = LB_STATUS_OK;
 
 cleanup:
@@ -764,6 +805,75 @@ cleanup:
     return status;
 }
 
+static lb_status_t dram_row_measure_both(const lb_cfg_t *cfg, size_t row_count, size_t node_count,
+                                         uint64_t accesses, size_t repeats, uint64_t order_seed,
+                                         bool cross_first, double *same_samples,
+                                         double *cross_samples)
+{
+    const dram_row_pattern_t first_pattern =
+        cross_first ? LB_DRAM_ROW_PATTERN_CROSS : LB_DRAM_ROW_PATTERN_SAME;
+    const dram_row_pattern_t second_pattern =
+        cross_first ? LB_DRAM_ROW_PATTERN_SAME : LB_DRAM_ROW_PATTERN_CROSS;
+    const uint64_t same_seed = order_seed ^ UINT64_C(0x6a09e667f3bcc909);
+    const uint64_t cross_seed = order_seed ^ UINT64_C(0x3c6ef372fe94f82b);
+    double *first_samples = cross_first ? cross_samples : same_samples;
+    double *second_samples = cross_first ? same_samples : cross_samples;
+    lb_status_t status = LB_STATUS_OK;
+
+    status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats, first_pattern,
+                                      cross_first ? cross_seed : same_seed, first_samples);
+    if (status != LB_STATUS_OK) {
+        return status;
+    }
+    return dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats, second_pattern,
+                                    cross_first ? same_seed : cross_seed, second_samples);
+}
+
+static void dram_row_report_and_quality(const lb_cfg_t *cfg, size_t arena_bytes,
+                                        const double *same_samples, const double *cross_samples,
+                                        size_t repeats, uint64_t baseline)
+{
+    double same_ns = stats_percentile(same_samples, repeats, STATS_NOISE_PERCENTILE);
+    double cross_ns = stats_percentile(cross_samples, repeats, STATS_NOISE_PERCENTILE);
+    double delta_ns = cross_ns - same_ns;
+    double delta_pct = 0.0;
+    double drift = 0.0;
+
+    if (same_ns > 0.0) {
+        delta_pct = (delta_ns / same_ns) * 100.0;
+    }
+    lb_passport_mutable()->row_delta_ns = delta_ns;
+    lb_passport_mutable()->row_delta_pct = delta_pct;
+
+    tty_header(cfg, "  %-10s %14.2f", "same-row", same_ns);
+    tty_header(cfg, "  %-10s %14.2f", "cross-row", cross_ns);
+    tty_header(cfg, "  %-10s %14.2f (%+.1f%%)", "difference", delta_ns, delta_pct);
+    tty_csv_row(cfg, "dram,row,same-row,%.2f", same_ns);
+    tty_csv_row(cfg, "dram,row,cross-row,%.2f", cross_ns);
+    tty_csv_row(cfg, "dram,row,difference,%.2f", delta_ns);
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"row\",\"same_row_ns\":%.2f,"
+                    "\"cross_row_ns\":%.2f,\"difference_ns\":%.2f,\"difference_pct\":%.2f}\n",
+                    tty_json_finite(same_ns), tty_json_finite(cross_ns), tty_json_finite(delta_ns),
+                    tty_json_finite(delta_pct));
+
+    tty_blank(cfg);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_row)) {
+        lb_metric_quality_t delta_quality = {0};
+
+        dram_row_delta_quality(delta_ns, delta_pct, &delta_quality);
+        if (delta_quality.status == LB_QUALITY_OK && drift < -10.0) {
+            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, LB_QUALITY_NOISY,
+                                    "dvfs_drift");
+        } else {
+            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, delta_quality.status,
+                                    delta_quality.reason);
+        }
+    }
+}
+
 lb_status_t dram_row_run(const lb_cfg_t *cfg)
 {
     size_t page_size = 0u;
@@ -772,15 +882,10 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     size_t node_count = 0u;
     double same_samples[DRAM_ROW_REPEATS] = {0.0};
     double cross_samples[DRAM_ROW_REPEATS] = {0.0};
-    double same_ns = 0.0;
-    double cross_ns = 0.0;
-    double delta_ns = 0.0;
-    double delta_pct = 0.0;
     uint64_t accesses = 0u;
     uint64_t order_seed = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
-    double drift = 0.0;
     bool cross_first = false;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -852,70 +957,13 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     cross_first = (order_seed & 1u) != 0u;
     tty_kv(cfg, "Order", "%s first", cross_first ? "cross-row" : "same-row");
 
-    if (cross_first) {
-        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
-                                          LB_DRAM_ROW_PATTERN_CROSS,
-                                          order_seed ^ UINT64_C(0x3c6ef372fe94f82b), cross_samples);
-        if (status != LB_STATUS_OK) {
-            goto cleanup;
-        }
-        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
-                                          LB_DRAM_ROW_PATTERN_SAME,
-                                          order_seed ^ UINT64_C(0x6a09e667f3bcc909), same_samples);
-        if (status != LB_STATUS_OK) {
-            goto cleanup;
-        }
-    } else {
-        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
-                                          LB_DRAM_ROW_PATTERN_SAME,
-                                          order_seed ^ UINT64_C(0x6a09e667f3bcc909), same_samples);
-        if (status != LB_STATUS_OK) {
-            goto cleanup;
-        }
-        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
-                                          LB_DRAM_ROW_PATTERN_CROSS,
-                                          order_seed ^ UINT64_C(0x3c6ef372fe94f82b), cross_samples);
-        if (status != LB_STATUS_OK) {
-            goto cleanup;
-        }
+    status = dram_row_measure_both(cfg, row_count, node_count, accesses, repeats, order_seed,
+                                   cross_first, same_samples, cross_samples);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
 
-    same_ns = stats_percentile(same_samples, repeats, STATS_NOISE_PERCENTILE);
-    cross_ns = stats_percentile(cross_samples, repeats, STATS_NOISE_PERCENTILE);
-    delta_ns = cross_ns - same_ns;
-    if (same_ns > 0.0) {
-        delta_pct = (delta_ns / same_ns) * 100.0;
-    }
-    lb_passport_mutable()->row_delta_ns = delta_ns;
-    lb_passport_mutable()->row_delta_pct = delta_pct;
-
-    tty_header(cfg, "  %-10s %14.2f", "same-row", same_ns);
-    tty_header(cfg, "  %-10s %14.2f", "cross-row", cross_ns);
-    tty_header(cfg, "  %-10s %14.2f (%+.1f%%)", "difference", delta_ns, delta_pct);
-    tty_csv_row(cfg, "dram,row,same-row,%.2f", same_ns);
-    tty_csv_row(cfg, "dram,row,cross-row,%.2f", cross_ns);
-    tty_csv_row(cfg, "dram,row,difference,%.2f", delta_ns);
-
-    tty_json_printf(cfg,
-                    "{\"module\":\"dram\",\"subtest\":\"row\",\"same_row_ns\":%.2f,"
-                    "\"cross_row_ns\":%.2f,\"difference_ns\":%.2f,\"difference_pct\":%.2f}\n",
-                    tty_json_finite(same_ns), tty_json_finite(cross_ns), tty_json_finite(delta_ns),
-                    tty_json_finite(delta_pct));
-
-    tty_blank(cfg);
-    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_row)) {
-        lb_metric_quality_t delta_quality = {0};
-
-        dram_row_delta_quality(delta_ns, delta_pct, &delta_quality);
-        if (delta_quality.status == LB_QUALITY_OK && drift < -10.0) {
-            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, LB_QUALITY_NOISY,
-                                    "dvfs_drift");
-        } else {
-            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, delta_quality.status,
-                                    delta_quality.reason);
-        }
-    }
+    dram_row_report_and_quality(cfg, arena_bytes, same_samples, cross_samples, repeats, baseline);
     status = LB_STATUS_OK;
 
 cleanup:
@@ -959,11 +1007,100 @@ static lb_status_t dram_lat_measure(const pal_mem_t *arena, size_t *order, size_
     return LB_STATUS_OK;
 }
 
+static lb_status_t dram_lat_run_thp(size_t arena_bytes, size_t *order, size_t node_count,
+                                    uint64_t accesses, uint64_t warmup, size_t repeats,
+                                    double *thp_ns, bool *thp_ok, const char **thp_note)
+{
+    double thp_samples[DRAM_LAT_REPEATS] = {0.0};
+    pal_mem_t *arena = NULL;
+    lb_thp_mode_t thp_mode = LB_THP_UNSUPPORTED;
+    lb_status_t status = LB_STATUS_OK;
+
+    *thp_ns = 0.0;
+    *thp_ok = false;
+    *thp_note = "unsupported";
+
+    /* Pass 1: THP arena, a clean DRAM latency without page walks. */
+    thp_mode = pal_thp_mode();
+    if (thp_mode == LB_THP_UNSUPPORTED || thp_mode == LB_THP_NEVER) {
+        *thp_note = (thp_mode == LB_THP_NEVER) ? "unsupported (sysfs: never)" : "unsupported";
+        return LB_STATUS_OK;
+    }
+    if (arena_bytes < DRAM_LAT_THP_MIN_BYTES) {
+        *thp_note = "unsupported (arena < 2 MiB)";
+        return LB_STATUS_OK;
+    }
+    arena = pal_mem_alloc(arena_bytes, PAL_MEM_THP);
+    if (arena == NULL) {
+        *thp_note = "unsupported";
+        return LB_STATUS_OK;
+    }
+    if (!pal_mem_is_thp(arena)) {
+        /* malloc fallback or a rejected madvise: do not fake a THP result. */
+        pal_mem_free(arena);
+        *thp_note = "unsupported";
+        return LB_STATUS_OK;
+    }
+    status = dram_lat_measure(arena, order, node_count, accesses, warmup, repeats,
+                              UINT64_C(0x9e3779b97f4a7c15), thp_samples);
+    /* Free before the second pass to avoid doubling peak RAM. */
+    pal_mem_free(arena);
+    if (status != LB_STATUS_OK) {
+        return status;
+    }
+    *thp_ns = stats_percentile(thp_samples, repeats, STATS_NOISE_PERCENTILE);
+    *thp_ok = true;
+    return LB_STATUS_OK;
+}
+
+static void dram_lat_report_and_quality(const lb_cfg_t *cfg, size_t arena_bytes, bool thp_ok,
+                                        double thp_ns, const char *thp_note, double no_thp_ns,
+                                        uint64_t baseline)
+{
+    double delta_ns = 0.0;
+    double drift = 0.0;
+
+    tty_blank(cfg);
+    tty_header(cfg, "  %-16s %14s", "Mode", "ns/access");
+    tty_csv_row(cfg, "dram,lat,mode,ns_per_access");
+    if (thp_ok) {
+        tty_header(cfg, "  %-16s %14.2f", "THP", thp_ns);
+        tty_csv_row(cfg, "dram,lat,thp,%.2f", thp_ns);
+    } else {
+        tty_header(cfg, "  %-16s %14s", "THP", thp_note);
+        tty_csv_row(cfg, "dram,lat,thp,unsupported");
+    }
+    tty_header(cfg, "  %-16s %14.2f", "no-thp", no_thp_ns);
+    tty_csv_row(cfg, "dram,lat,no-thp,%.2f", no_thp_ns);
+    if (thp_ok) {
+        delta_ns = no_thp_ns - thp_ns;
+        const double delta_pct = (thp_ns > 0.0) ? ((delta_ns / thp_ns) * 100.0) : 0.0;
+
+        tty_header(cfg, "  %-16s %+14.2f (%+.1f%%)", "page walk delta", delta_ns, delta_pct);
+        tty_csv_row(cfg, "dram,lat,walk_delta,%.2f", delta_ns);
+    }
+
+    lb_passport_mutable()->ram_ns = thp_ok ? thp_ns : no_thp_ns;
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"lat\",\"thp_supported\":%s,"
+                    "\"thp_ns\":%.2f,\"no_thp_ns\":%.2f,\"walk_delta_ns\":%.2f}\n",
+                    thp_ok ? "true" : "false", tty_json_finite(thp_ns), tty_json_finite(no_thp_ns),
+                    tty_json_finite(delta_ns));
+
+    tty_blank(cfg);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.ram)) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.ram,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    }
+}
+
 lb_status_t dram_lat_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
     size_t *order = NULL;
-    double thp_samples[DRAM_LAT_REPEATS] = {0.0};
     double no_thp_samples[DRAM_LAT_REPEATS] = {0.0};
     size_t page_size = 0u;
     size_t arena_bytes = 0u;
@@ -973,14 +1110,10 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     uint64_t warmup = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
-    double drift = 0.0;
     uint32_t dram_scale = LB_BENCH_DEFAULT_DRAM_SCALE;
     double thp_ns = 0.0;
     double no_thp_ns = 0.0;
-    double delta_ns = 0.0;
-    double delta_pct = 0.0;
     bool thp_ok = false;
-    lb_thp_mode_t thp_mode = LB_THP_UNSUPPORTED;
     const char *thp_note = "unsupported";
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -1037,33 +1170,10 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
-    /* Pass 1: THP arena, a clean DRAM latency without page walks. */
-    thp_mode = pal_thp_mode();
-    if (thp_mode == LB_THP_UNSUPPORTED || thp_mode == LB_THP_NEVER) {
-        thp_note = (thp_mode == LB_THP_NEVER) ? "unsupported (sysfs: never)" : "unsupported";
-    } else if (arena_bytes < DRAM_LAT_THP_MIN_BYTES) {
-        thp_note = "unsupported (arena < 2 MiB)";
-    } else {
-        arena = pal_mem_alloc(arena_bytes, PAL_MEM_THP);
-        if (arena == NULL) {
-            thp_note = "unsupported";
-        } else if (!pal_mem_is_thp(arena)) {
-            /* malloc fallback or a rejected madvise: do not fake a THP result. */
-            pal_mem_free(arena);
-            arena = NULL;
-            thp_note = "unsupported";
-        } else {
-            status = dram_lat_measure(arena, order, node_count, effective_accesses, warmup, repeats,
-                                      UINT64_C(0x9e3779b97f4a7c15), thp_samples);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-            thp_ns = stats_percentile(thp_samples, repeats, STATS_NOISE_PERCENTILE);
-            thp_ok = true;
-            /* Free before the second pass to avoid doubling peak RAM. */
-            pal_mem_free(arena);
-            arena = NULL;
-        }
+    status = dram_lat_run_thp(arena_bytes, order, node_count, effective_accesses, warmup, repeats,
+                              &thp_ns, &thp_ok, &thp_note);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
 
     /* Pass 2: 4 KiB pages, DRAM latency plus a TLB page-walk penalty. */
@@ -1081,40 +1191,7 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     pal_mem_free(arena);
     arena = NULL;
 
-    tty_blank(cfg);
-    tty_header(cfg, "  %-16s %14s", "Mode", "ns/access");
-    tty_csv_row(cfg, "dram,lat,mode,ns_per_access");
-    if (thp_ok) {
-        tty_header(cfg, "  %-16s %14.2f", "THP", thp_ns);
-        tty_csv_row(cfg, "dram,lat,thp,%.2f", thp_ns);
-    } else {
-        tty_header(cfg, "  %-16s %14s", "THP", thp_note);
-        tty_csv_row(cfg, "dram,lat,thp,unsupported");
-    }
-    tty_header(cfg, "  %-16s %14.2f", "no-thp", no_thp_ns);
-    tty_csv_row(cfg, "dram,lat,no-thp,%.2f", no_thp_ns);
-    if (thp_ok) {
-        delta_ns = no_thp_ns - thp_ns;
-        delta_pct = (thp_ns > 0.0) ? ((delta_ns / thp_ns) * 100.0) : 0.0;
-        tty_header(cfg, "  %-16s %+14.2f (%+.1f%%)", "page walk delta", delta_ns, delta_pct);
-        tty_csv_row(cfg, "dram,lat,walk_delta,%.2f", delta_ns);
-    }
-
-    lb_passport_mutable()->ram_ns = thp_ok ? thp_ns : no_thp_ns;
-
-    tty_json_printf(cfg,
-                    "{\"module\":\"dram\",\"subtest\":\"lat\",\"thp_supported\":%s,"
-                    "\"thp_ns\":%.2f,\"no_thp_ns\":%.2f,\"walk_delta_ns\":%.2f}\n",
-                    thp_ok ? "true" : "false", tty_json_finite(thp_ns), tty_json_finite(no_thp_ns),
-                    tty_json_finite(delta_ns));
-
-    tty_blank(cfg);
-    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.ram)) {
-        lb_passport_set_quality(&lb_passport_mutable()->quality.ram,
-                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
-                                (drift < -10.0) ? "dvfs_drift" : "measured");
-    }
+    dram_lat_report_and_quality(cfg, arena_bytes, thp_ok, thp_ns, thp_note, no_thp_ns, baseline);
     status = LB_STATUS_OK;
 
 cleanup:
