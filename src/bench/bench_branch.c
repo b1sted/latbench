@@ -805,6 +805,39 @@ static double br_btb_sample(size_t count, uint64_t iterations)
     return lb_bench_ns_per_op(begin, end, calls);
 }
 
+/*
+ * Require a persistent jump: a +11% noise blip must not shrink the reported
+ * BTB/L1i capacity, while a real overflow stays above +20% on both following
+ * counts. A single spike or dip cannot fix a threshold on a noisy VM.
+ */
+static bool br_btb_find_threshold(const double *delta_pct, size_t count, size_t *index_out)
+{
+    size_t index = 0u;
+
+    if (delta_pct == NULL || index_out == NULL || count < 2u) {
+        return false;
+    }
+
+    for (index = 1u; index < count; index++) {
+        bool sustained = true;
+
+        if (delta_pct[index] < BR_BTB_JUMP_PCT) {
+            continue;
+        }
+        if ((index + 2u) < count) {
+            sustained = (delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT) &&
+                        (delta_pct[index + 2u] >= BR_BTB_SUSTAIN_PCT);
+        } else if ((index + 1u) < count) {
+            sustained = delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT;
+        }
+        if (sustained) {
+            *index_out = index;
+            return true;
+        }
+    }
+    return false;
+}
+
 lb_status_t br_btb_run(const lb_cfg_t *cfg)
 {
     double ns_per_call[BR_BTB_COUNT_COUNT] = {0.0};
@@ -868,30 +901,10 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
             (base_ns > 0.0) ? (((ns_per_call[index] - base_ns) / base_ns) * 100.0) : 0.0;
     }
 
+    threshold_found = br_btb_find_threshold(delta_pct, BR_BTB_COUNT_COUNT, &threshold_index);
+
     for (index = 0u; index < BR_BTB_COUNT_COUNT; index++) {
         const size_t count = BR_BTB_COUNTS[index];
-
-        /*
-         * Require a persistent jump: a +11% noise blip must not shrink the
-         * reported BTB/L1i capacity, while a real overflow stays above +20%
-         * on both following counts. A single spike or dip cannot fix a
-         * threshold on a noisy VM.
-         */
-        if (!threshold_found && index > 0u && delta_pct[index] >= BR_BTB_JUMP_PCT) {
-            bool sustained = true;
-
-            if ((index + 2u) < BR_BTB_COUNT_COUNT) {
-                sustained = (delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT) &&
-                            (delta_pct[index + 2u] >= BR_BTB_SUSTAIN_PCT);
-            } else if ((index + 1u) < BR_BTB_COUNT_COUNT) {
-                sustained = delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT;
-            }
-
-            if (sustained) {
-                threshold_found = true;
-                threshold_index = index;
-            }
-        }
 
         tty_header(cfg, "  %9zu %12.4f %9.1f%%", count, ns_per_call[index], delta_pct[index]);
         tty_csv_row(cfg, "branch,btb,%zu,%.4f,%.2f", count, ns_per_call[index], delta_pct[index]);
@@ -937,27 +950,14 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
             (base_ns > 0.0) ? (((site_ns[index] - base_ns) / base_ns) * 100.0) : 0.0;
     }
 
+    site_threshold_found =
+        br_btb_find_threshold(site_delta, BR_BTB_SITE_COUNT_COUNT, &site_threshold_index);
+
     tty_blank(cfg);
     tty_header(cfg, "  Callsites (distinct indirect PCs)");
     tty_header(cfg, "  %9s %12s %10s", "Sites", "ns/call", "delta");
     for (index = 0u; index < BR_BTB_SITE_COUNT_COUNT; index++) {
         const size_t count = BR_BTB_SITE_COUNTS[index];
-
-        if (!site_threshold_found && index > 0u && site_delta[index] >= BR_BTB_JUMP_PCT) {
-            bool sustained = true;
-
-            if ((index + 2u) < BR_BTB_SITE_COUNT_COUNT) {
-                sustained = (site_delta[index + 1u] >= BR_BTB_SUSTAIN_PCT) &&
-                            (site_delta[index + 2u] >= BR_BTB_SUSTAIN_PCT);
-            } else if ((index + 1u) < BR_BTB_SITE_COUNT_COUNT) {
-                sustained = site_delta[index + 1u] >= BR_BTB_SUSTAIN_PCT;
-            }
-
-            if (sustained) {
-                site_threshold_found = true;
-                site_threshold_index = index;
-            }
-        }
 
         tty_header(cfg, "  %9zu %12.4f %9.1f%%", count, site_ns[index], site_delta[index]);
         tty_csv_row(cfg, "branch,btb,sites_%zu,%.4f,%.2f", count, site_ns[index],
