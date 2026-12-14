@@ -98,6 +98,55 @@ static double lb_selftest_median(const double *values, size_t count)
     return sorted[count / 2u];
 }
 
+static bool lb_selftest_sattolo_one(size_t count, size_t *indices, uint8_t *seen)
+{
+    const uint64_t seed =
+        UINT64_C(0x9e3779b97f4a7c15) ^ ((uint64_t)count * UINT64_C(0x2545f4914f6cdd1d));
+    bool size_ok = true;
+    size_t i = 0u;
+
+    if (indices == NULL || seen == NULL || count == 0u || count > LB_SELFTEST_MAX_NODES) {
+        return false;
+    }
+
+    if (util_sattolo_indices(indices, count, seed) != LB_STATUS_OK) {
+        tty_err("selftest: sattolo count=%zu failed", count);
+        return false;
+    }
+
+    memset(seen, 0, count * sizeof(seen[0]));
+    for (i = 0u; i < count; i++) {
+        if (indices[i] >= count || seen[indices[i]] != 0u) {
+            size_ok = false;
+            break;
+        }
+        seen[indices[i]] = 1u;
+    }
+
+    if (size_ok) {
+        size_t cursor = 0u;
+
+        memset(seen, 0, count * sizeof(seen[0]));
+        for (i = 0u; i < count; i++) {
+            if (cursor >= count || seen[cursor] != 0u) {
+                size_ok = false;
+                break;
+            }
+            seen[cursor] = 1u;
+            cursor = indices[cursor];
+        }
+        if (size_ok && cursor != 0u) {
+            size_ok = false;
+        }
+    }
+
+    if (!size_ok) {
+        tty_err("selftest: sattolo count=%zu is not a single cycle", count);
+        return false;
+    }
+    return true;
+}
+
 static bool lb_selftest_sattolo_check(const lb_cfg_t *cfg)
 {
     static const size_t LB_SELFTEST_SIZES[] = {1u, 2u, 3u, 16u, 257u, 4096u};
@@ -109,46 +158,7 @@ static bool lb_selftest_sattolo_check(const lb_cfg_t *cfg)
     size_t size_index = 0u;
 
     for (size_index = 0u; size_index < LB_ARRAY_SIZE(LB_SELFTEST_SIZES); size_index++) {
-        const size_t count = LB_SELFTEST_SIZES[size_index];
-        const uint64_t seed =
-            UINT64_C(0x9e3779b97f4a7c15) ^ ((uint64_t)count * UINT64_C(0x2545f4914f6cdd1d));
-        bool size_ok = true;
-        size_t i = 0u;
-
-        if (util_sattolo_indices(indices, count, seed) != LB_STATUS_OK) {
-            tty_err("selftest: sattolo count=%zu failed", count);
-            ok = false;
-            continue;
-        }
-
-        memset(seen, 0, count * sizeof(seen[0]));
-        for (i = 0u; i < count; i++) {
-            if (indices[i] >= count || seen[indices[i]] != 0u) {
-                size_ok = false;
-                break;
-            }
-            seen[indices[i]] = 1u;
-        }
-
-        if (size_ok) {
-            size_t cursor = 0u;
-
-            memset(seen, 0, count * sizeof(seen[0]));
-            for (i = 0u; i < count; i++) {
-                if (cursor >= count || seen[cursor] != 0u) {
-                    size_ok = false;
-                    break;
-                }
-                seen[cursor] = 1u;
-                cursor = indices[cursor];
-            }
-            if (size_ok && cursor != 0u) {
-                size_ok = false;
-            }
-        }
-
-        if (!size_ok) {
-            tty_err("selftest: sattolo count=%zu is not a single cycle", count);
+        if (!lb_selftest_sattolo_one(LB_SELFTEST_SIZES[size_index], indices, seen)) {
             ok = false;
         }
     }
