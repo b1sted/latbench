@@ -1155,6 +1155,74 @@ static lb_status_t auto_aggregate_runs(lb_passport_t *out, const lb_passport_t *
     return LB_STATUS_OK;
 }
 
+/*
+ * Execute one full probe sweep and return the number of failed probes. The
+ * caller owns repeat scheduling, run bookkeeping, and artifact emission.
+ */
+static uint32_t auto_run_single_pass(const lb_cfg_t *run, const lb_cfg_t *cfg, const char *run_id,
+                                     const char *started_at, const char *host, uint32_t repeats)
+{
+    lb_passport_t *passport = NULL;
+    uint32_t failures = 0u;
+    size_t index = 0u;
+
+    lb_passport_reset();
+    passport = lb_passport_mutable();
+    passport->arch = pal_arch_name();
+    passport->page_size = pal_page_size();
+    passport->ram_bytes = pal_total_ram_bytes();
+    passport->cpu_count = pal_cpu_count();
+
+    (void)snprintf(passport->measurement.run_id, sizeof(passport->measurement.run_id), "%s",
+                   run_id);
+    (void)snprintf(passport->measurement.started_at, sizeof(passport->measurement.started_at), "%s",
+                   started_at);
+    (void)snprintf(passport->measurement.host, sizeof(passport->measurement.host), "%s", host);
+    passport->measurement.profile = "auto";
+    passport->measurement.fast = run->fast;
+    passport->measurement.max_mem_mb = run->max_mem_mb;
+    passport->measurement.dram_scale = run->dram_scale;
+    passport->measurement.repeats = repeats;
+    passport->measurement.batch_ms = run->batch_ms;
+    passport->measurement.cool_ms = run->cool_ms;
+    passport->measurement.no_thp = run->no_thp;
+    passport->measurement.virtualized = pal_is_virtualized();
+    passport->measurement.cpu_id = run->cpu_id;
+    passport->measurement.qos = cfg->qos_set ? (cfg->qos_perf ? "perf" : "bg") : "default";
+    passport->measurement.l1i_hint_bytes = pal_l1i_cache_bytes_hint(run->cpu_id);
+    passport->measurement.l2_hint_bytes = pal_l2_cache_bytes_hint(run->cpu_id);
+    passport->measurement.l3_hint_bytes = pal_l3_cache_bytes_hint(run->cpu_id);
+    passport->measurement.probes_total = (uint32_t)LB_ARRAY_SIZE(AUTO_PROBES);
+
+    for (index = 0u; index < LB_ARRAY_SIZE(AUTO_PROBES); index++) {
+        lb_status_t probe_status = LB_STATUS_OK;
+
+        if (strcmp(AUTO_PROBES[index].module, "topo") == 0 && passport->cpu_count < 2u) {
+            tty_progress(run, "auto: %s %s ... skipped (single CPU)", AUTO_PROBES[index].module,
+                         AUTO_PROBES[index].name);
+            passport->measurement.probes_skipped++;
+            continue;
+        }
+        if (strcmp(AUTO_PROBES[index].module, "mem") == 0 &&
+            strcmp(AUTO_PROBES[index].name, "line") == 0 && pal_pin_supported()) {
+            tty_progress(run, "auto: %s %s ... skipped (CPU pinning available)",
+                         AUTO_PROBES[index].module, AUTO_PROBES[index].name);
+            passport->measurement.probes_skipped++;
+            continue;
+        }
+
+        tty_progress(run, "auto: %s %s ...", AUTO_PROBES[index].module, AUTO_PROBES[index].name);
+        probe_status = AUTO_PROBES[index].run(run);
+        if (probe_status != LB_STATUS_OK) {
+            failures++;
+            passport->measurement.probes_failed++;
+            tty_warn("auto: %s %s failed (status %d)", AUTO_PROBES[index].module,
+                     AUTO_PROBES[index].name, (int)probe_status);
+        }
+    }
+    return failures;
+}
+
 lb_status_t lb_auto_run(const lb_cfg_t *cfg)
 {
     lb_cfg_t run = {0};
@@ -1215,73 +1283,17 @@ lb_status_t lb_auto_run(const lb_cfg_t *cfg)
 
     begin = pal_now_ns();
     for (repeat_idx = 0u; repeat_idx < repeats; repeat_idx++) {
-        size_t index = 0u;
-
-        lb_passport_reset();
-        passport = lb_passport_mutable();
-        passport->arch = pal_arch_name();
-        passport->page_size = pal_page_size();
-        passport->ram_bytes = pal_total_ram_bytes();
-        passport->cpu_count = pal_cpu_count();
-
-        (void)snprintf(passport->measurement.run_id, sizeof(passport->measurement.run_id), "%s",
-                       shared_run_id);
-        (void)snprintf(passport->measurement.started_at, sizeof(passport->measurement.started_at),
-                       "%s", shared_started);
-        (void)snprintf(passport->measurement.host, sizeof(passport->measurement.host), "%s",
-                       shared_host);
-        passport->measurement.profile = "auto";
-        passport->measurement.fast = run.fast;
-        passport->measurement.max_mem_mb = run.max_mem_mb;
-        passport->measurement.dram_scale = run.dram_scale;
-        passport->measurement.repeats = repeats;
-        passport->measurement.batch_ms = run.batch_ms;
-        passport->measurement.cool_ms = run.cool_ms;
-        passport->measurement.no_thp = run.no_thp;
-        passport->measurement.virtualized = pal_is_virtualized();
-        passport->measurement.cpu_id = run.cpu_id;
-        passport->measurement.qos = cfg->qos_set ? (cfg->qos_perf ? "perf" : "bg") : "default";
-        passport->measurement.l1i_hint_bytes = pal_l1i_cache_bytes_hint(run.cpu_id);
-        passport->measurement.l2_hint_bytes = pal_l2_cache_bytes_hint(run.cpu_id);
-        passport->measurement.l3_hint_bytes = pal_l3_cache_bytes_hint(run.cpu_id);
-        passport->measurement.probes_total = (uint32_t)LB_ARRAY_SIZE(AUTO_PROBES);
-
-        for (index = 0u; index < LB_ARRAY_SIZE(AUTO_PROBES); index++) {
-            lb_status_t probe_status = LB_STATUS_OK;
-
-            if (strcmp(AUTO_PROBES[index].module, "topo") == 0 && passport->cpu_count < 2u) {
-                tty_progress(&run, "auto: %s %s ... skipped (single CPU)",
-                             AUTO_PROBES[index].module, AUTO_PROBES[index].name);
-                passport->measurement.probes_skipped++;
-                continue;
-            }
-            if (strcmp(AUTO_PROBES[index].module, "mem") == 0 &&
-                strcmp(AUTO_PROBES[index].name, "line") == 0 && pal_pin_supported()) {
-                tty_progress(&run, "auto: %s %s ... skipped (CPU pinning available)",
-                             AUTO_PROBES[index].module, AUTO_PROBES[index].name);
-                passport->measurement.probes_skipped++;
-                continue;
-            }
-
-            tty_progress(&run, "auto: %s %s ...", AUTO_PROBES[index].module,
-                         AUTO_PROBES[index].name);
-            probe_status = AUTO_PROBES[index].run(&run);
-            if (probe_status != LB_STATUS_OK) {
-                total_failures++;
-                passport->measurement.probes_failed++;
-                tty_warn("auto: %s %s failed (status %d)", AUTO_PROBES[index].module,
-                         AUTO_PROBES[index].name, (int)probe_status);
-            }
-        }
-
+        total_failures +=
+            auto_run_single_pass(&run, cfg, shared_run_id, shared_started, shared_host, repeats);
         if (runs != NULL) {
-            runs[repeat_idx] = *passport;
+            runs[repeat_idx] = *lb_passport_mutable();
         }
         if (cfg->cool_ms > 0u && (repeat_idx + 1u) < repeats) {
             pal_sleep_ms(cfg->cool_ms);
         }
     }
     end = pal_now_ns();
+    passport = lb_passport_mutable();
     tty_progress(&run, "auto: %zu probes x %" PRIu32 " in %.2f s (%" PRIu32 " failed)",
                  LB_ARRAY_SIZE(AUTO_PROBES), repeats, (double)(end - begin) / 1.0e9,
                  total_failures);
