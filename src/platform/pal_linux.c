@@ -796,6 +796,33 @@ static bool pal_linux_numa_mask(int32_t node_id,
 }
 #endif
 
+static void pal_linux_populate_node_cpus(pal_numa_node_t *node, size_t node_idx,
+                                         const int32_t *allowed, size_t allowed_count)
+{
+    bool cpu_present[PAL_NUMA_SCAN_CPUS] = {false};
+    char path[128] = {0};
+    size_t i = 0u;
+
+    node->node_id = (int32_t)node_idx;
+    node->rep_cpu = -1;
+    node->cpu_count = 0u;
+
+    (void)snprintf(path, sizeof(path), "/sys/devices/system/node/node%zu/cpulist", node_idx);
+    if (!pal_linux_parse_id_list(path, cpu_present, (size_t)PAL_NUMA_SCAN_CPUS)) {
+        return;
+    }
+    for (i = 0u; i < allowed_count; i++) {
+        const int32_t cpu = allowed[i];
+
+        if (cpu >= 0 && (size_t)cpu < (size_t)PAL_NUMA_SCAN_CPUS && cpu_present[(size_t)cpu]) {
+            if (node->cpu_count < (size_t)PAL_NUMA_MAX_CPUS_PER_NODE) {
+                node->cpus[node->cpu_count] = cpu;
+                node->cpu_count++;
+            }
+        }
+    }
+}
+
 lb_status_t pal_numa_topology(pal_numa_topo_t *out)
 {
     bool node_present[PAL_NUMA_MAX_NODES] = {false};
@@ -833,34 +860,13 @@ lb_status_t pal_numa_topology(pal_numa_topo_t *out)
     }
 
     for (node_idx = 0u; node_idx < (size_t)PAL_NUMA_MAX_NODES; node_idx++) {
-        bool cpu_present[PAL_NUMA_SCAN_CPUS] = {false};
-        char path[128] = {0};
         pal_numa_node_t *node = NULL;
 
         if (!node_present[node_idx]) {
             continue;
         }
         node = &out->nodes[out->node_count];
-        node->node_id = (int32_t)node_idx;
-        node->rep_cpu = -1;
-        node->cpu_count = 0u;
-
-        (void)snprintf(path, sizeof(path), "/sys/devices/system/node/node%zu/cpulist", node_idx);
-        if (pal_linux_parse_id_list(path, cpu_present, (size_t)PAL_NUMA_SCAN_CPUS)) {
-            size_t i = 0u;
-
-            for (i = 0u; i < allowed_count; i++) {
-                const int32_t cpu = allowed[i];
-
-                if (cpu >= 0 && (size_t)cpu < (size_t)PAL_NUMA_SCAN_CPUS &&
-                    cpu_present[(size_t)cpu]) {
-                    if (node->cpu_count < (size_t)PAL_NUMA_MAX_CPUS_PER_NODE) {
-                        node->cpus[node->cpu_count] = cpu;
-                        node->cpu_count++;
-                    }
-                }
-            }
-        }
+        pal_linux_populate_node_cpus(node, node_idx, allowed, allowed_count);
         if (node->cpu_count > 0u) {
             node->rep_cpu = node->cpus[0];
             out->active_nodes++;
