@@ -64,7 +64,6 @@
 #define DRAM_LAT_NODE_BYTES 64u
 #define DRAM_LAT_NODE_PAD (DRAM_LAT_NODE_BYTES - sizeof(lb_chase_node_t))
 #define DRAM_LAT_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
-#define DRAM_LAT_FAST_MAX_BYTES (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
 #define DRAM_LAT_MIN_NODES 1024u
 #define DRAM_LAT_ACCESSES UINT64_C(1048576)
 #define DRAM_LAT_FAST_ACCESSES UINT64_C(262144)
@@ -1132,8 +1131,7 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
 
     lb_bench_apply_runtime(cfg);
 
-    arena_bytes = lb_bench_working_set_bytes(
-        cfg, cfg->fast ? DRAM_LAT_FAST_MAX_BYTES : DRAM_LAT_MAX_BYTES, dram_scale, true);
+    arena_bytes = lb_bench_working_set_bytes(cfg, DRAM_LAT_MAX_BYTES, dram_scale, true);
     arena_bytes = (arena_bytes / page_size) * page_size;
     node_count = arena_bytes / DRAM_LAT_NODE_BYTES;
     if (node_count < DRAM_LAT_MIN_NODES) {
