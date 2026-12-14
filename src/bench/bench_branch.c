@@ -805,45 +805,47 @@ static double br_btb_sample(size_t count, uint64_t iterations)
     return lb_bench_ns_per_op(begin, end, calls);
 }
 
-lb_status_t br_btb_run(const lb_cfg_t *cfg)
+/*
+ * Require a persistent jump: a +11% noise blip must not shrink the reported
+ * BTB/L1i capacity, while a real overflow stays above +20% on both following
+ * counts. A single spike or dip cannot fix a threshold on a noisy VM.
+ */
+static bool br_btb_find_threshold(const double *delta_pct, size_t count, size_t *index_out)
+{
+    size_t index = 0u;
+
+    if (delta_pct == NULL || index_out == NULL || count < 2u) {
+        return false;
+    }
+
+    for (index = 1u; index < count; index++) {
+        bool sustained = true;
+
+        if (delta_pct[index] < BR_BTB_JUMP_PCT) {
+            continue;
+        }
+        if ((index + 2u) < count) {
+            sustained = (delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT) &&
+                        (delta_pct[index + 2u] >= BR_BTB_SUSTAIN_PCT);
+        } else if ((index + 1u) < count) {
+            sustained = delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT;
+        }
+        if (sustained) {
+            *index_out = index;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool br_btb_run_targets(const lb_cfg_t *cfg, uint64_t calls, size_t repeats)
 {
     double ns_per_call[BR_BTB_COUNT_COUNT] = {0.0};
     double delta_pct[BR_BTB_COUNT_COUNT] = {0.0};
-    double site_ns[BR_BTB_SITE_COUNT_COUNT] = {0.0};
-    double site_delta[BR_BTB_SITE_COUNT_COUNT] = {0.0};
     double base_ns = 0.0;
     size_t threshold_index = 0u;
     bool threshold_found = false;
-    size_t site_threshold_index = 0u;
-    bool site_threshold_found = false;
-    uint64_t calls = 0u;
-    size_t repeats = 0u;
-    uint64_t baseline = 0u;
-    double drift = 0.0;
     size_t index = 0u;
-
-    if (cfg == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-
-    calls = cfg->fast ? BR_BTB_FAST_CALLS : BR_BTB_CALLS;
-    /*
-     * Keep the full repeat count even in fast mode: two samples make p10 the
-     * minimum of two, which lets a single noisy VM run move the threshold.
-     */
-    repeats = BR_BTB_REPEATS;
-
-    lb_bench_apply_runtime(cfg);
-
-    tty_csv_row(cfg, "branch,btb,functions,ns_per_call,delta_pct");
-    tty_section(cfg, "Branch target buffer");
-    tty_kv(cfg, "Trampolines", "16 .. 4096 unique noinline targets");
-    tty_kv(cfg, "Callsites", "64 .. 4096 distinct indirect PCs");
-    tty_kv(cfg, "Calls / repeats", "%" PRIu64 " / %zu", calls, repeats);
-    tty_blank(cfg);
-    tty_header(cfg, "  %9s %12s %10s", "Functions", "ns/call", "delta");
-
-    baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
     for (index = 0u; index < BR_BTB_COUNT_COUNT; index++) {
         const size_t count = BR_BTB_COUNTS[index];
@@ -868,30 +870,10 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
             (base_ns > 0.0) ? (((ns_per_call[index] - base_ns) / base_ns) * 100.0) : 0.0;
     }
 
+    threshold_found = br_btb_find_threshold(delta_pct, BR_BTB_COUNT_COUNT, &threshold_index);
+
     for (index = 0u; index < BR_BTB_COUNT_COUNT; index++) {
         const size_t count = BR_BTB_COUNTS[index];
-
-        /*
-         * Require a persistent jump: a +11% noise blip must not shrink the
-         * reported BTB/L1i capacity, while a real overflow stays above +20%
-         * on both following counts. A single spike or dip cannot fix a
-         * threshold on a noisy VM.
-         */
-        if (!threshold_found && index > 0u && delta_pct[index] >= BR_BTB_JUMP_PCT) {
-            bool sustained = true;
-
-            if ((index + 2u) < BR_BTB_COUNT_COUNT) {
-                sustained = (delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT) &&
-                            (delta_pct[index + 2u] >= BR_BTB_SUSTAIN_PCT);
-            } else if ((index + 1u) < BR_BTB_COUNT_COUNT) {
-                sustained = delta_pct[index + 1u] >= BR_BTB_SUSTAIN_PCT;
-            }
-
-            if (sustained) {
-                threshold_found = true;
-                threshold_index = index;
-            }
-        }
 
         tty_header(cfg, "  %9zu %12.4f %9.1f%%", count, ns_per_call[index], delta_pct[index]);
         tty_csv_row(cfg, "branch,btb,%zu,%.4f,%.2f", count, ns_per_call[index], delta_pct[index]);
@@ -912,6 +894,19 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
                    BR_BTB_COUNTS[BR_BTB_COUNT_COUNT - 1u]);
         tty_csv_row(cfg, "branch,btb,capacity,%zu,targets", BR_BTB_COUNTS[BR_BTB_COUNT_COUNT - 1u]);
     }
+
+    return threshold_found;
+}
+
+static size_t br_btb_run_callsites(const lb_cfg_t *cfg, uint64_t calls, size_t repeats)
+{
+    double site_ns[BR_BTB_SITE_COUNT_COUNT] = {0.0};
+    double site_delta[BR_BTB_SITE_COUNT_COUNT] = {0.0};
+    double base_ns = 0.0;
+    size_t site_threshold_index = 0u;
+    bool site_threshold_found = false;
+    size_t capacity = 0u;
+    size_t index = 0u;
 
     for (index = 0u; index < BR_BTB_SITE_COUNT_COUNT; index++) {
         const size_t count = BR_BTB_SITE_COUNTS[index];
@@ -937,27 +932,14 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
             (base_ns > 0.0) ? (((site_ns[index] - base_ns) / base_ns) * 100.0) : 0.0;
     }
 
+    site_threshold_found =
+        br_btb_find_threshold(site_delta, BR_BTB_SITE_COUNT_COUNT, &site_threshold_index);
+
     tty_blank(cfg);
     tty_header(cfg, "  Callsites (distinct indirect PCs)");
     tty_header(cfg, "  %9s %12s %10s", "Sites", "ns/call", "delta");
     for (index = 0u; index < BR_BTB_SITE_COUNT_COUNT; index++) {
         const size_t count = BR_BTB_SITE_COUNTS[index];
-
-        if (!site_threshold_found && index > 0u && site_delta[index] >= BR_BTB_JUMP_PCT) {
-            bool sustained = true;
-
-            if ((index + 2u) < BR_BTB_SITE_COUNT_COUNT) {
-                sustained = (site_delta[index + 1u] >= BR_BTB_SUSTAIN_PCT) &&
-                            (site_delta[index + 2u] >= BR_BTB_SUSTAIN_PCT);
-            } else if ((index + 1u) < BR_BTB_SITE_COUNT_COUNT) {
-                sustained = site_delta[index + 1u] >= BR_BTB_SUSTAIN_PCT;
-            }
-
-            if (sustained) {
-                site_threshold_found = true;
-                site_threshold_index = index;
-            }
-        }
 
         tty_header(cfg, "  %9zu %12.4f %9.1f%%", count, site_ns[index], site_delta[index]);
         tty_csv_row(cfg, "branch,btb,sites_%zu,%.4f,%.2f", count, site_ns[index],
@@ -965,23 +947,58 @@ lb_status_t br_btb_run(const lb_cfg_t *cfg)
     }
 
     if (site_threshold_found) {
-        tty_header(cfg, "  Callsite capacity: ~%zu sites (next count +%.0f%%)",
-                   BR_BTB_SITE_COUNTS[site_threshold_index - 1u], BR_BTB_JUMP_PCT);
-        tty_csv_row(cfg, "branch,btb,callsite_capacity,%zu,sites",
-                    BR_BTB_SITE_COUNTS[site_threshold_index - 1u]);
+        capacity = BR_BTB_SITE_COUNTS[site_threshold_index - 1u];
+        tty_header(cfg, "  Callsite capacity: ~%zu sites (next count +%.0f%%)", capacity,
+                   BR_BTB_JUMP_PCT);
+        tty_csv_row(cfg, "branch,btb,callsite_capacity,%zu,sites", capacity);
     } else {
-        tty_header(cfg, "  Callsite capacity: beyond %zu sites",
-                   BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u]);
-        tty_csv_row(cfg, "branch,btb,callsite_capacity,%zu,sites",
-                    BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u]);
+        capacity = BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u];
+        tty_header(cfg, "  Callsite capacity: beyond %zu sites", capacity);
+        tty_csv_row(cfg, "branch,btb,callsite_capacity,%zu,sites", capacity);
     }
+
+    return capacity;
+}
+
+lb_status_t br_btb_run(const lb_cfg_t *cfg)
+{
+    uint64_t calls = 0u;
+    size_t repeats = 0u;
+    uint64_t baseline = 0u;
+    double drift = 0.0;
+    bool threshold_found = false;
+    size_t site_capacity = 0u;
+
+    if (cfg == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    calls = cfg->fast ? BR_BTB_FAST_CALLS : BR_BTB_CALLS;
+    /*
+     * Keep the full repeat count even in fast mode: two samples make p10 the
+     * minimum of two, which lets a single noisy VM run move the threshold.
+     */
+    repeats = BR_BTB_REPEATS;
+
+    lb_bench_apply_runtime(cfg);
+
+    tty_csv_row(cfg, "branch,btb,functions,ns_per_call,delta_pct");
+    tty_section(cfg, "Branch target buffer");
+    tty_kv(cfg, "Trampolines", "16 .. 4096 unique noinline targets");
+    tty_kv(cfg, "Callsites", "64 .. 4096 distinct indirect PCs");
+    tty_kv(cfg, "Calls / repeats", "%" PRIu64 " / %zu", calls, repeats);
+    tty_blank(cfg);
+    tty_header(cfg, "  %9s %12s %10s", "Functions", "ns/call", "delta");
+
+    baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
+
+    threshold_found = br_btb_run_targets(cfg, calls, repeats);
+    site_capacity = br_btb_run_callsites(cfg, calls, repeats);
 
     tty_json_printf(cfg,
                     "{\"module\":\"branch\",\"subtest\":\"btb\",\"btb_capacity_targets\":%" PRIu64
                     ",\"callsite_capacity_sites\":%zu}\n",
-                    lb_passport_get()->btb_targets,
-                    site_threshold_found ? BR_BTB_SITE_COUNTS[site_threshold_index - 1u]
-                                         : BR_BTB_SITE_COUNTS[BR_BTB_SITE_COUNT_COUNT - 1u]);
+                    lb_passport_get()->btb_targets, site_capacity);
 
     tty_blank(cfg);
     drift = lb_bench_canary_finish_drift(cfg, baseline, true);
