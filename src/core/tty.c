@@ -965,108 +965,78 @@ static void tty_matrix_format_latency(uint64_t ns, char *out, size_t capacity)
     }
 }
 
-static lb_status_t tty_print_matrix_impl(const lb_cfg_t *cfg, const char *title,
-                                         const int32_t *cpu_ids, const uint64_t *latency_ns,
-                                         size_t count, bool show_diagonal)
+static int32_t tty_matrix_id(const int32_t *cpu_ids, size_t index)
 {
-    FILE *stream = NULL;
-    bool color = false;
-    uint64_t fast_ns = TTY_MATRIX_FAST_NS;
-    uint64_t slow_ns = TTY_MATRIX_SLOW_NS;
-    size_t i = 0u;
-    size_t j = 0u;
+    return (cpu_ids != NULL) ? cpu_ids[index] : (int32_t)index;
+}
 
-    if (latency_ns == NULL || count == 0u || count > (size_t)TTY_MATRIX_MAX_SIZE) {
-        return LB_STATUS_INVALID_ARG;
+static void tty_print_matrix_json(const char *title, const int32_t *cpu_ids,
+                                  const uint64_t *latency_ns, size_t count, bool show_diagonal)
+{
+    FILE *json_stream = tty_out_stream();
+    bool first = true;
+
+    (void)fputs("{\"title\":", json_stream);
+    tty_json_print_str(json_stream, title);
+    (void)fputs(",\"ids\":[", json_stream);
+    for (size_t i = 0u; i < count; i++) {
+        (void)fprintf(json_stream, "%s%" PRId32, (i == 0u) ? "" : ",", tty_matrix_id(cpu_ids, i));
     }
-    if (cpu_ids != NULL) {
-        for (i = 0u; i < count; i++) {
-            if (cpu_ids[i] < 0) {
-                return LB_STATUS_INVALID_ARG;
+    (void)fputs("],\"cells\":[", json_stream);
+    for (size_t i = 0u; i < count; i++) {
+        for (size_t j = 0u; j < count; j++) {
+            if (show_diagonal || i != j) {
+                (void)fprintf(json_stream, "%s{\"a\":%" PRId32 ",\"b\":%" PRId32 ",",
+                              first ? "" : ",", tty_matrix_id(cpu_ids, i),
+                              tty_matrix_id(cpu_ids, j));
+                (void)fprintf(json_stream, "\"latency_ns\":%" PRIu64 "}",
+                              latency_ns[i * count + j]);
+                first = false;
             }
         }
     }
-    if (tty_plot_suppressed(cfg)) {
-        return LB_STATUS_OK;
+    (void)fputs("]}\n", json_stream);
+}
+
+static void tty_print_matrix_csv(const lb_cfg_t *cfg, const int32_t *cpu_ids,
+                                 const uint64_t *latency_ns, size_t count, bool show_diagonal)
+{
+    if (!g_tty_csv_matrix_header) {
+        tty_csv_row(cfg, "cpu_a,cpu_b,latency_ns");
+        g_tty_csv_matrix_header = true;
     }
-
-    tty_matrix_thresholds(latency_ns, count, &fast_ns, &slow_ns, show_diagonal);
-    tty_section(cfg, (title != NULL) ? title : "CPU latency matrix");
-
-    if (cfg != NULL && cfg->json) {
-        FILE *json_stream = tty_out_stream();
-        bool first = true;
-
-        (void)fputs("{\"title\":", json_stream);
-        tty_json_print_str(json_stream, (title != NULL) ? title : "CPU latency matrix");
-        (void)fputs(",\"ids\":[", json_stream);
-        for (i = 0u; i < count; i++) {
-            const int32_t id = (cpu_ids != NULL) ? cpu_ids[i] : (int32_t)i;
-
-            (void)fprintf(json_stream, "%s%" PRId32, (i == 0u) ? "" : ",", id);
-        }
-        (void)fputs("],\"cells\":[", json_stream);
-        for (i = 0u; i < count; i++) {
-            const int32_t row_id = (cpu_ids != NULL) ? cpu_ids[i] : (int32_t)i;
-
-            for (j = 0u; j < count; j++) {
-                const int32_t col_id = (cpu_ids != NULL) ? cpu_ids[j] : (int32_t)j;
-
-                if (show_diagonal || i != j) {
-                    (void)fprintf(json_stream, "%s{\"a\":%" PRId32 ",\"b\":%" PRId32 ",",
-                                  first ? "" : ",", row_id, col_id);
-                    (void)fprintf(json_stream, "\"latency_ns\":%" PRIu64 "}",
-                                  latency_ns[i * count + j]);
-                    first = false;
-                }
+    for (size_t i = 0u; i < count; i++) {
+        for (size_t j = 0u; j < count; j++) {
+            if (show_diagonal || i != j) {
+                tty_csv_row(cfg, "%" PRId32 ",%" PRId32 ",%" PRIu64, tty_matrix_id(cpu_ids, i),
+                            tty_matrix_id(cpu_ids, j), latency_ns[i * count + j]);
             }
         }
-        (void)fputs("]}\n", json_stream);
-        return LB_STATUS_OK;
     }
+}
 
-    if (cfg != NULL && cfg->csv) {
-        if (!g_tty_csv_matrix_header) {
-            tty_csv_row(cfg, "cpu_a,cpu_b,latency_ns");
-            g_tty_csv_matrix_header = true;
-        }
-        for (i = 0u; i < count; i++) {
-            const int32_t row_cpu = (cpu_ids != NULL) ? cpu_ids[i] : (int32_t)i;
-
-            for (j = 0u; j < count; j++) {
-                const int32_t col_cpu = (cpu_ids != NULL) ? cpu_ids[j] : (int32_t)j;
-
-                if (show_diagonal || i != j) {
-                    tty_csv_row(cfg, "%" PRId32 ",%" PRId32 ",%" PRIu64, row_cpu, col_cpu,
-                                latency_ns[i * count + j]);
-                }
-            }
-        }
-        return LB_STATUS_OK;
-    }
-
-    stream = tty_info_stream(cfg);
-    color = tty_color_enabled(cfg, stream);
+static void tty_print_matrix_table(const lb_cfg_t *cfg, const int32_t *cpu_ids,
+                                   const uint64_t *latency_ns, size_t count, bool show_diagonal,
+                                   uint64_t fast_ns, uint64_t slow_ns)
+{
+    FILE *stream = tty_info_stream(cfg);
+    const bool color = tty_color_enabled(cfg, stream);
 
     (void)fprintf(stream, "    |");
-    for (j = 0u; j < count; j++) {
-        const int32_t col_cpu = (cpu_ids != NULL) ? cpu_ids[j] : (int32_t)j;
-
-        (void)fprintf(stream, "%*" PRId32 " ", TTY_MATRIX_CELL_WIDTH, col_cpu);
+    for (size_t j = 0u; j < count; j++) {
+        (void)fprintf(stream, "%*" PRId32 " ", TTY_MATRIX_CELL_WIDTH, tty_matrix_id(cpu_ids, j));
     }
     (void)fputc('\n', stream);
 
     (void)fputs("----+", stream);
-    for (j = 0u; j < count; j++) {
+    for (size_t j = 0u; j < count; j++) {
         (void)fputs(TTY_MATRIX_SEPARATOR " ", stream);
     }
     (void)fputc('\n', stream);
 
-    for (i = 0u; i < count; i++) {
-        const int32_t row_cpu = (cpu_ids != NULL) ? cpu_ids[i] : (int32_t)i;
-
-        (void)fprintf(stream, "%*" PRId32 " |", TTY_MATRIX_ROW_WIDTH, row_cpu);
-        for (j = 0u; j < count; j++) {
+    for (size_t i = 0u; i < count; i++) {
+        (void)fprintf(stream, "%*" PRId32 " |", TTY_MATRIX_ROW_WIDTH, tty_matrix_id(cpu_ids, i));
+        for (size_t j = 0u; j < count; j++) {
             char cell[32] = {0};
             const char *cell_color = NULL;
 
@@ -1095,6 +1065,40 @@ static lb_status_t tty_print_matrix_impl(const lb_cfg_t *cfg, const char *title,
                       "  legend: <= %" PRIu64 " ns fast, <= %" PRIu64 " ns mid, > %" PRIu64
                       " ns slow\n",
                       fast_ns, slow_ns, slow_ns);
+    }
+}
+
+static lb_status_t tty_print_matrix_impl(const lb_cfg_t *cfg, const char *title,
+                                         const int32_t *cpu_ids, const uint64_t *latency_ns,
+                                         size_t count, bool show_diagonal)
+{
+    const char *matrix_title = (title != NULL) ? title : "CPU latency matrix";
+    uint64_t fast_ns = TTY_MATRIX_FAST_NS;
+    uint64_t slow_ns = TTY_MATRIX_SLOW_NS;
+
+    if (latency_ns == NULL || count == 0u || count > (size_t)TTY_MATRIX_MAX_SIZE) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    if (cpu_ids != NULL) {
+        for (size_t i = 0u; i < count; i++) {
+            if (cpu_ids[i] < 0) {
+                return LB_STATUS_INVALID_ARG;
+            }
+        }
+    }
+    if (tty_plot_suppressed(cfg)) {
+        return LB_STATUS_OK;
+    }
+
+    tty_matrix_thresholds(latency_ns, count, &fast_ns, &slow_ns, show_diagonal);
+    tty_section(cfg, matrix_title);
+
+    if (cfg != NULL && cfg->json) {
+        tty_print_matrix_json(matrix_title, cpu_ids, latency_ns, count, show_diagonal);
+    } else if (cfg != NULL && cfg->csv) {
+        tty_print_matrix_csv(cfg, cpu_ids, latency_ns, count, show_diagonal);
+    } else {
+        tty_print_matrix_table(cfg, cpu_ids, latency_ns, count, show_diagonal, fast_ns, slow_ns);
     }
     return LB_STATUS_OK;
 }
