@@ -29,15 +29,15 @@ typedef struct lb_auto_probe_t {
 } lb_auto_probe_t;
 
 typedef enum auto_field_kind_t {
-    AUTO_FIELD_F64 = 0,
-    AUTO_FIELD_U32 = 1,
-    AUTO_FIELD_U64 = 2
+    LB_AUTO_FIELD_F64 = 0,
+    LB_AUTO_FIELD_U32 = 1,
+    LB_AUTO_FIELD_U64 = 2
 } auto_field_kind_t;
 
 typedef enum auto_sample_rule_t {
-    AUTO_SAMPLE_POSITIVE = 0,
-    AUTO_SAMPLE_DRAM_ROW = 1,
-    AUTO_SAMPLE_OS_SCHED = 2
+    LB_AUTO_SAMPLE_POSITIVE = 0,
+    LB_AUTO_SAMPLE_DRAM_ROW = 1,
+    LB_AUTO_SAMPLE_OS_SCHED = 2
 } auto_sample_rule_t;
 
 typedef struct auto_metric_desc_t {
@@ -67,60 +67,60 @@ typedef struct auto_metric_desc_t {
 /* clang-format on */
 
 static const auto_metric_desc_t AUTO_METRICS[] = {
-    AUTO_DESC(freq_ghz, "ghz", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(l1d_bytes, "bytes", AUTO_FIELD_U64, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(l1d_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(l1i_bytes, "bytes", AUTO_FIELD_U64, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(l1i_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(l1d_ways, "ways", AUTO_FIELD_U32, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(l2_bytes, "bytes", AUTO_FIELD_U64, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(l2_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(l3_bytes, "bytes", AUTO_FIELD_U64, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(l3_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(ram_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(coherence_line_bytes, "bytes", AUTO_FIELD_U32, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(l1dtlb_entries, "entries", AUTO_FIELD_U32, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(alu_ilp_speedup, "x", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(fpu_ilp_speedup, "x", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(l1_load_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(rob_entries, "entries", AUTO_FIELD_U32, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(stlf_stall_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(rsb_frames, "frames", AUTO_FIELD_U64, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(btb_targets, "targets", AUTO_FIELD_U64, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(mispredict_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(dram_read_gibs, "gib_per_s", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(dram_write_gibs, "gib_per_s", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(row_delta_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_DRAM_ROW, 3),
-    AUTO_DESC(row_delta_pct, "percent", AUTO_FIELD_F64, AUTO_SAMPLE_DRAM_ROW, 3),
-    AUTO_DESC(pp_min_ns, "ns", AUTO_FIELD_U64, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(pp_med_ns, "ns", AUTO_FIELD_U64, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(pp_max_ns, "ns", AUTO_FIELD_U64, AUTO_SAMPLE_POSITIVE, 0),
-    AUTO_DESC(numa_local_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(numa_remote_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(os_syscall_ns, "ns", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(os_ctx_thread_us, "us", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(os_ctx_proc_us, "us", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(os_wakeup_us, "us", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(os_shootdown_single_us, "us", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(os_shootdown_multi_us, "us", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(os_fork_us, "us", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(os_sleep_1us_p50_us, "us", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
-    AUTO_DESC(os_sched_preemptions, "count", AUTO_FIELD_U64, AUTO_SAMPLE_OS_SCHED, 0),
-    AUTO_DESC(os_sched_p999_us, "us", AUTO_FIELD_F64, AUTO_SAMPLE_OS_SCHED, 3),
-    AUTO_DESC(os_sched_max_us, "us", AUTO_FIELD_F64, AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(freq_ghz, "ghz", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(l1d_bytes, "bytes", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(l1d_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(l1i_bytes, "bytes", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(l1i_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(l1d_ways, "ways", LB_AUTO_FIELD_U32, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(l2_bytes, "bytes", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(l2_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(l3_bytes, "bytes", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(l3_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(ram_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(coherence_line_bytes, "bytes", LB_AUTO_FIELD_U32, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(l1dtlb_entries, "entries", LB_AUTO_FIELD_U32, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(alu_ilp_speedup, "x", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(fpu_ilp_speedup, "x", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(l1_load_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(rob_entries, "entries", LB_AUTO_FIELD_U32, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(stlf_stall_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(rsb_frames, "frames", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(btb_targets, "targets", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(mispredict_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(dram_read_gibs, "gib_per_s", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(dram_write_gibs, "gib_per_s", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(row_delta_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_DRAM_ROW, 3),
+    AUTO_DESC(row_delta_pct, "percent", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_DRAM_ROW, 3),
+    AUTO_DESC(pp_min_ns, "ns", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(pp_med_ns, "ns", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(pp_max_ns, "ns", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_POSITIVE, 0),
+    AUTO_DESC(numa_local_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(numa_remote_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(os_syscall_ns, "ns", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(os_ctx_thread_us, "us", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(os_ctx_proc_us, "us", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(os_wakeup_us, "us", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(os_shootdown_single_us, "us", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(os_shootdown_multi_us, "us", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(os_fork_us, "us", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(os_sleep_1us_p50_us, "us", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
+    AUTO_DESC(os_sched_preemptions, "count", LB_AUTO_FIELD_U64, LB_AUTO_SAMPLE_OS_SCHED, 0),
+    AUTO_DESC(os_sched_p999_us, "us", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_OS_SCHED, 3),
+    AUTO_DESC(os_sched_max_us, "us", LB_AUTO_FIELD_F64, LB_AUTO_SAMPLE_POSITIVE, 3),
 };
 
 static double auto_read_field(const lb_passport_t *p, const auto_metric_desc_t *desc)
 {
     const char *base = (const char *)p;
 
-    if (desc->kind == AUTO_FIELD_F64) {
+    if (desc->kind == LB_AUTO_FIELD_F64) {
         double v = 0.0;
 
         (void)memcpy(&v, base + desc->passport_off, sizeof(v));
         return v;
     }
-    if (desc->kind == AUTO_FIELD_U32) {
+    if (desc->kind == LB_AUTO_FIELD_U32) {
         uint32_t v = 0u;
 
         (void)memcpy(&v, base + desc->passport_off, sizeof(v));
@@ -138,9 +138,9 @@ static void auto_write_field(lb_passport_t *p, const auto_metric_desc_t *desc, d
 {
     char *base = (char *)p;
 
-    if (desc->kind == AUTO_FIELD_F64) {
+    if (desc->kind == LB_AUTO_FIELD_F64) {
         (void)memcpy(base + desc->passport_off, &val, sizeof(val));
-    } else if (desc->kind == AUTO_FIELD_U32) {
+    } else if (desc->kind == LB_AUTO_FIELD_U32) {
         const uint32_t v = (val >= 0.0) ? (uint32_t)(val + 0.5) : 0u;
 
         (void)memcpy(base + desc->passport_off, &v, sizeof(v));
@@ -153,10 +153,10 @@ static void auto_write_field(lb_passport_t *p, const auto_metric_desc_t *desc, d
 
 static bool auto_sample_valid(const lb_passport_t *p, const auto_metric_desc_t *desc, double val)
 {
-    if (desc->rule == AUTO_SAMPLE_DRAM_ROW) {
+    if (desc->rule == LB_AUTO_SAMPLE_DRAM_ROW) {
         return p->measurement.dram_row_arena_bytes > 0u;
     }
-    if (desc->rule == AUTO_SAMPLE_OS_SCHED) {
+    if (desc->rule == LB_AUTO_SAMPLE_OS_SCHED) {
         return p->os_sched_max_us > 0.0;
     }
     return val > 0.0;
