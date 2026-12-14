@@ -228,6 +228,48 @@ static bool stats_plateau_between(const double *values, size_t begin, size_t end
 }
 
 /*
+ * Decide whether a new step extends the previous one because both describe the
+ * same transition. Steps arrive in increasing x order, so prev_boundary and
+ * prev_edge delimit the nearest previous candidate on the low side.
+ */
+static bool stats_should_merge_step(const stats_step_t *prev, const double *smoothed,
+                                    const size_t *x, size_t prev_boundary, size_t prev_edge,
+                                    size_t fit, double lower, double upper, bool is_gradual)
+{
+    size_t gap = 0u;
+    double x_ratio = 0.0;
+    bool plateau = false;
+    bool prev_upper_ramp = false;
+
+    if (!stats_same_direction(prev->lower_ns, prev->upper_ns, lower, upper)) {
+        return false;
+    }
+    gap = (fit > prev_boundary) ? (fit - prev_boundary) : 0u;
+    if (gap > STATS_STEP_MERGE_POINTS) {
+        return false;
+    }
+    x_ratio = (double)x[fit] / (double)x[prev_boundary];
+    plateau = stats_plateau_between(smoothed, prev_edge, fit);
+    /*
+     * A previous step that landed on a rising, unstable upper window did not
+     * resolve to a new level; the curve is still climbing out of the same
+     * transition. A later step on that ramp belongs to the same exit even when
+     * the working-set ratio is large.
+     */
+    prev_upper_ramp = (prev->upper_spread > STATS_STEP_PLATEAU_SPREAD_MAX);
+
+    /*
+     * A smooth gradual ramp belongs to the same level as the step before it. A
+     * sharp step only merges when there is no stable plateau in between: two
+     * real levels separated by even a few flat points must stay separate.
+     */
+    if (is_gradual) {
+        return x_ratio < STATS_STEP_MERGE_RATIO;
+    }
+    return !plateau && ((x_ratio < STATS_STEP_MERGE_RATIO) || prev_upper_ramp);
+}
+
+/*
  * Append a detected step, or extend the previous one when both describe the
  * same smooth slope. Steps arrive in increasing x order, so the last entry is
  * always the nearest candidate on the low side. `fit` is the last point of the
@@ -243,41 +285,16 @@ static void stats_add_step(stats_steps_t *steps, size_t *boundaries, size_t *edg
 
     if (steps->count > 0u) {
         prev = &steps->items[steps->count - 1u];
-        if (stats_same_direction(prev->lower_ns, prev->upper_ns, lower, upper)) {
-            const size_t prev_boundary = boundaries[steps->count - 1u];
-            const size_t prev_edge = edges[steps->count - 1u];
-            const size_t gap = (fit > prev_boundary) ? (fit - prev_boundary) : 0u;
-            const double x_ratio = (double)x[fit] / (double)x[prev_boundary];
-            const bool plateau = stats_plateau_between(smoothed, prev_edge, fit);
-            /*
-             * A previous step that landed on a rising, unstable upper window
-             * did not resolve to a new level; the curve is still climbing out
-             * of the same transition. A later step on that ramp belongs to the
-             * same exit even when the working-set ratio is large.
-             */
-            const bool prev_upper_ramp = (prev->upper_spread > STATS_STEP_PLATEAU_SPREAD_MAX);
-            const bool merge =
-                (gap <= STATS_STEP_MERGE_POINTS) &&
-                (is_gradual
-                     ? (x_ratio < STATS_STEP_MERGE_RATIO)
-                     : (!plateau && ((x_ratio < STATS_STEP_MERGE_RATIO) || prev_upper_ramp)));
-
-            /*
-             * A smooth gradual ramp belongs to the same level as the step
-             * before it. A sharp step only merges when there is no stable
-             * plateau in between: two real levels separated by even a few flat
-             * points must stay separate.
-             */
-            if (merge) {
-                prev->x_upper = x[edge];
-                prev->x = prev->x_lower;
-                prev->upper_ns = upper;
-                prev->ratio = prev->upper_ns / prev->lower_ns;
-                prev->upper_spread = upper_spread;
-                prev->upper_count = upper_count;
-                edges[steps->count - 1u] = edge;
-                return;
-            }
+        if (stats_should_merge_step(prev, smoothed, x, boundaries[steps->count - 1u],
+                                    edges[steps->count - 1u], fit, lower, upper, is_gradual)) {
+            prev->x_upper = x[edge];
+            prev->x = prev->x_lower;
+            prev->upper_ns = upper;
+            prev->ratio = prev->upper_ns / prev->lower_ns;
+            prev->upper_spread = upper_spread;
+            prev->upper_count = upper_count;
+            edges[steps->count - 1u] = edge;
+            return;
         }
     }
 
