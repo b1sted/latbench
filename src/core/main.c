@@ -98,6 +98,55 @@ static double lb_selftest_median(const double *values, size_t count)
     return sorted[count / 2u];
 }
 
+static bool lb_selftest_sattolo_one(size_t count, size_t *indices, uint8_t *seen)
+{
+    const uint64_t seed =
+        UINT64_C(0x9e3779b97f4a7c15) ^ ((uint64_t)count * UINT64_C(0x2545f4914f6cdd1d));
+    bool size_ok = true;
+    size_t i = 0u;
+
+    if (indices == NULL || seen == NULL || count == 0u || count > LB_SELFTEST_MAX_NODES) {
+        return false;
+    }
+
+    if (util_sattolo_indices(indices, count, seed) != LB_STATUS_OK) {
+        tty_err("selftest: sattolo count=%zu failed", count);
+        return false;
+    }
+
+    memset(seen, 0, count * sizeof(seen[0]));
+    for (i = 0u; i < count; i++) {
+        if (indices[i] >= count || seen[indices[i]] != 0u) {
+            size_ok = false;
+            break;
+        }
+        seen[indices[i]] = 1u;
+    }
+
+    if (size_ok) {
+        size_t cursor = 0u;
+
+        memset(seen, 0, count * sizeof(seen[0]));
+        for (i = 0u; i < count; i++) {
+            if (cursor >= count || seen[cursor] != 0u) {
+                size_ok = false;
+                break;
+            }
+            seen[cursor] = 1u;
+            cursor = indices[cursor];
+        }
+        if (size_ok && cursor != 0u) {
+            size_ok = false;
+        }
+    }
+
+    if (!size_ok) {
+        tty_err("selftest: sattolo count=%zu is not a single cycle", count);
+        return false;
+    }
+    return true;
+}
+
 static bool lb_selftest_sattolo_check(const lb_cfg_t *cfg)
 {
     static const size_t LB_SELFTEST_SIZES[] = {1u, 2u, 3u, 16u, 257u, 4096u};
@@ -109,46 +158,7 @@ static bool lb_selftest_sattolo_check(const lb_cfg_t *cfg)
     size_t size_index = 0u;
 
     for (size_index = 0u; size_index < LB_ARRAY_SIZE(LB_SELFTEST_SIZES); size_index++) {
-        const size_t count = LB_SELFTEST_SIZES[size_index];
-        const uint64_t seed =
-            UINT64_C(0x9e3779b97f4a7c15) ^ ((uint64_t)count * UINT64_C(0x2545f4914f6cdd1d));
-        bool size_ok = true;
-        size_t i = 0u;
-
-        if (util_sattolo_indices(indices, count, seed) != LB_STATUS_OK) {
-            tty_err("selftest: sattolo count=%zu failed", count);
-            ok = false;
-            continue;
-        }
-
-        memset(seen, 0, count * sizeof(seen[0]));
-        for (i = 0u; i < count; i++) {
-            if (indices[i] >= count || seen[indices[i]] != 0u) {
-                size_ok = false;
-                break;
-            }
-            seen[indices[i]] = 1u;
-        }
-
-        if (size_ok) {
-            size_t cursor = 0u;
-
-            memset(seen, 0, count * sizeof(seen[0]));
-            for (i = 0u; i < count; i++) {
-                if (cursor >= count || seen[cursor] != 0u) {
-                    size_ok = false;
-                    break;
-                }
-                seen[cursor] = 1u;
-                cursor = indices[cursor];
-            }
-            if (size_ok && cursor != 0u) {
-                size_ok = false;
-            }
-        }
-
-        if (!size_ok) {
-            tty_err("selftest: sattolo count=%zu is not a single cycle", count);
+        if (!lb_selftest_sattolo_one(LB_SELFTEST_SIZES[size_index], indices, seen)) {
             ok = false;
         }
     }
@@ -757,12 +767,101 @@ static void print_module_help_to_stderr(const lb_cfg_t *cfg, const lb_module_t *
     print_module_help(&err_cfg, module);
 }
 
+static int lb_run_selftest_cmd(const lb_cfg_t *cfg, const lb_cli_result_t *cli)
+{
+    if (cli->show_help) {
+        print_command_help(cfg, "selftest");
+        return 0;
+    }
+    if (cli->subtest_name != NULL) {
+        tty_err("selftest does not take a subtest");
+        print_help_to_stderr(cfg);
+        return 2;
+    }
+    if (cli->mode_set) {
+        tty_err("--mode is not valid for selftest");
+        return 2;
+    }
+    return (lb_selftest_run(cfg) == LB_STATUS_OK) ? 0 : 1;
+}
+
+static int lb_run_auto_cmd(const lb_cfg_t *cfg, const lb_cli_result_t *cli)
+{
+    if (cli->show_help) {
+        print_command_help(cfg, "auto");
+        return 0;
+    }
+    if (cli->subtest_name != NULL) {
+        tty_err("auto does not take a subtest");
+        print_help_to_stderr(cfg);
+        return 2;
+    }
+    if (cli->mode_set) {
+        tty_err("--mode is not valid for auto");
+        return 2;
+    }
+    if (cfg->selftest_no_timing) {
+        tty_err("--no-timing is only valid for 'selftest'");
+        return 2;
+    }
+    return (lb_auto_run(cfg) == LB_STATUS_OK) ? 0 : 1;
+}
+
+static int lb_run_subtest_cmd(const lb_cfg_t *cfg, const lb_cli_result_t *cli)
+{
+    const lb_module_t *module = NULL;
+    const lb_subtest_t *subtest = NULL;
+    lb_status_t status = LB_STATUS_OK;
+
+    module = lb_cli_find_module(cli->module_name);
+    if (module == NULL) {
+        tty_err("unknown module '%s'", cli->module_name);
+        print_help_to_stderr(cfg);
+        return 2;
+    }
+
+    if (cli->show_help || cli->subtest_name == NULL) {
+        print_module_help(cfg, module);
+        return 0;
+    }
+
+    subtest = lb_cli_find_subtest(module, cli->subtest_name);
+    if (subtest == NULL) {
+        tty_err("unknown subtest '%s' for module '%s'", cli->subtest_name, cli->module_name);
+        print_module_help_to_stderr(cfg, module);
+        return 2;
+    }
+
+    if (cli->mode_set &&
+        !lb_cli_mode_valid(cli->module_name, cli->subtest_name, cli->mode_is_topo)) {
+        tty_err("--mode is only valid for 'topo pingpong' (cas|flag) and 'os ctx' "
+                "(thread|proc)");
+        return 2;
+    }
+
+    if (cfg->selftest_no_timing) {
+        tty_err("--no-timing is only valid for 'selftest'");
+        return 2;
+    }
+    if (subtest->run == NULL) {
+        tty_err("subtest '%s %s' is not implemented", cli->module_name, cli->subtest_name);
+        return 1;
+    }
+
+    status = subtest->run(cfg);
+    if (status != LB_STATUS_OK) {
+        tty_err("subtest '%s %s' failed (status %d)", cli->module_name, cli->subtest_name,
+                (int)status);
+        return 1;
+    }
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     lb_cfg_t cfg = {0};
     lb_cli_result_t cli = {0};
-    const lb_module_t *module = NULL;
-    const lb_subtest_t *subtest = NULL;
     lb_status_t status = LB_STATUS_OK;
 
     lb_cfg_init(&cfg);
@@ -790,83 +889,12 @@ int main(int argc, char **argv)
     }
 
     if (strcmp(cli.module_name, "selftest") == 0) {
-        if (cli.show_help) {
-            print_command_help(&cfg, "selftest");
-            return 0;
-        }
-        if (cli.subtest_name != NULL) {
-            tty_err("selftest does not take a subtest");
-            print_help_to_stderr(&cfg);
-            return 2;
-        }
-        if (cli.mode_set) {
-            tty_err("--mode is not valid for selftest");
-            return 2;
-        }
-        return (lb_selftest_run(&cfg) == LB_STATUS_OK) ? 0 : 1;
+        return lb_run_selftest_cmd(&cfg, &cli);
     }
 
     if (strcmp(cli.module_name, "auto") == 0) {
-        if (cli.show_help) {
-            print_command_help(&cfg, "auto");
-            return 0;
-        }
-        if (cli.subtest_name != NULL) {
-            tty_err("auto does not take a subtest");
-            print_help_to_stderr(&cfg);
-            return 2;
-        }
-        if (cli.mode_set) {
-            tty_err("--mode is not valid for auto");
-            return 2;
-        }
-        if (cfg.selftest_no_timing) {
-            tty_err("--no-timing is only valid for 'selftest'");
-            return 2;
-        }
-        return (lb_auto_run(&cfg) == LB_STATUS_OK) ? 0 : 1;
+        return lb_run_auto_cmd(&cfg, &cli);
     }
 
-    module = lb_cli_find_module(cli.module_name);
-    if (module == NULL) {
-        tty_err("unknown module '%s'", cli.module_name);
-        print_help_to_stderr(&cfg);
-        return 2;
-    }
-
-    if (cli.show_help || cli.subtest_name == NULL) {
-        print_module_help(&cfg, module);
-        return 0;
-    }
-
-    subtest = lb_cli_find_subtest(module, cli.subtest_name);
-    if (subtest == NULL) {
-        tty_err("unknown subtest '%s' for module '%s'", cli.subtest_name, cli.module_name);
-        print_module_help_to_stderr(&cfg, module);
-        return 2;
-    }
-
-    if (cli.mode_set && !lb_cli_mode_valid(cli.module_name, cli.subtest_name, cli.mode_is_topo)) {
-        tty_err("--mode is only valid for 'topo pingpong' (cas|flag) and 'os ctx' "
-                "(thread|proc)");
-        return 2;
-    }
-
-    if (cfg.selftest_no_timing) {
-        tty_err("--no-timing is only valid for 'selftest'");
-        return 2;
-    }
-    if (subtest->run == NULL) {
-        tty_err("subtest '%s %s' is not implemented", cli.module_name, cli.subtest_name);
-        return 1;
-    }
-
-    status = subtest->run(&cfg);
-    if (status != LB_STATUS_OK) {
-        tty_err("subtest '%s %s' failed (status %d)", cli.module_name, cli.subtest_name,
-                (int)status);
-        return 1;
-    }
-
-    return 0;
+    return lb_run_subtest_cmd(&cfg, &cli);
 }
