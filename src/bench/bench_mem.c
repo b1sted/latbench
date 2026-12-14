@@ -622,6 +622,81 @@ static bool mem_steps_have_match(const stats_steps_t *steps, const stats_steps_t
     return false;
 }
 
+/*
+ * Verify the post-sweep cache steps and publish quality for each level. This
+ * covers the absolute/hint-based L3 floor, read/write agreement, per-repeat
+ * step visibility, and the per-level quality classification.
+ */
+static lb_status_t
+mem_size_evaluate_quality(const stats_steps_t *steps, const stats_steps_t *steps_read,
+                          const stats_steps_t *steps_write, const stats_series_t *primary_series,
+                          size_t sample_count, size_t min_support, size_t arena_bytes, double drift,
+                          uint64_t l2_hint, uint64_t l3_hint, bool virtualized)
+{
+    bool l3_below_floor = false;
+    bool repeat_stable[3] = {true, true, true};
+    bool read_write_diverged[3] = {false, false, false};
+    size_t support[3] = {0u};
+    lb_passport_t *passport = lb_passport_mutable();
+    size_t level = 0u;
+
+    /*
+     * A step below the 8 MiB absolute floor, or below a quarter of a trusted
+     * physical L3 hint, is not an L3 capacity. Publish below_l3 instead of a
+     * misleading number. On a VM the physical hint may describe the host, so
+     * only the absolute floor applies there.
+     */
+    if (steps->count > 2u && steps->items[2].x > 0u) {
+        const uint64_t measured_l3 = (uint64_t)steps->items[2].x;
+
+        if (measured_l3 < MEM_SIZE_L3_FLOOR_BYTES ||
+            (!virtualized && l3_hint > 0u && measured_l3 < (l3_hint / 4u))) {
+            l3_below_floor = true;
+            passport->l3_bytes = 0u;
+            passport->l3_ns = 0.0;
+        }
+    }
+
+    /*
+     * Read and write walks must resolve the same L2/L3 boundaries. A >2x
+     * disagreement means the transition is a measurement artefact, not a
+     * cache level.
+     */
+    read_write_diverged[1] = !mem_steps_have_match(steps, steps_write, 1u) ||
+                             !mem_steps_have_match(steps, steps_read, 1u);
+    read_write_diverged[2] = !mem_steps_have_match(steps, steps_write, 2u) ||
+                             !mem_steps_have_match(steps, steps_read, 2u);
+
+    /* A detected step must also be visible in most individual repeats. */
+    for (level = 0u; level < sample_count; level++) {
+        stats_steps_t sample_steps = {0};
+        size_t index = 0u;
+        lb_status_t status = stats_series_detect_steps_sample(primary_series, level, &sample_steps);
+
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+        for (index = 0u; index < LB_ARRAY_SIZE(support); index++) {
+            if (mem_steps_have_match(steps, &sample_steps, index)) {
+                support[index]++;
+            }
+        }
+    }
+    for (level = 0u; level < LB_ARRAY_SIZE(repeat_stable); level++) {
+        repeat_stable[level] = (level >= steps->count) || (support[level] >= min_support);
+    }
+
+    mem_publish_step_quality(&passport->quality.l1d, passport->l1d_bytes, steps, 0u, arena_bytes,
+                             drift, l2_hint, l3_hint, false, virtualized, false,
+                             read_write_diverged[0], repeat_stable[0]);
+    mem_publish_step_quality(&passport->quality.l2, passport->l2_bytes, steps, 1u, arena_bytes,
+                             drift, l2_hint, l3_hint, false, virtualized, false,
+                             read_write_diverged[1], repeat_stable[1]);
+    mem_publish_step_quality(&passport->quality.l3, passport->l3_bytes, steps, 2u, arena_bytes,
+                             drift, l2_hint, l3_hint, true, virtualized, l3_below_floor,
+                             read_write_diverged[2], repeat_stable[2]);
+    return LB_STATUS_OK;
+}
 
 lb_status_t mem_size_run(const lb_cfg_t *cfg)
 {
@@ -636,7 +711,6 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
     stats_steps_t steps_write = {0};
     size_t sizes[MEM_SIZE_MAX_POINTS] = {0u};
     double samples[MEM_SIZE_SAMPLES] = {0.0};
-    size_t support[3] = {0u};
     size_t sample_count = 0u;
     uint32_t batch_ms = 0u;
     uint64_t size_limit = 0u;
@@ -649,9 +723,6 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
     uint64_t l3_hint = 0u;
     double drift = 0.0;
     bool virtualized = false;
-    bool l3_below_floor = false;
-    bool repeat_stable[3] = {true, true, true};
-    bool read_write_diverged[3] = {false, false, false};
     size_t min_support = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -789,72 +860,11 @@ lb_status_t mem_size_run(const lb_cfg_t *cfg)
     tty_blank(cfg);
     drift = lb_bench_canary_finish_drift(cfg, baseline, true);
 
-    /*
-     * A step below the 8 MiB absolute floor, or below a quarter of a trusted
-     * physical L3 hint, is not an L3 capacity. Publish below_l3 instead of a
-     * misleading number. On a VM the physical hint may describe the host, so
-     * only the absolute floor applies there.
-     */
-    if (steps.count > 2u && steps.items[2].x > 0u) {
-        const uint64_t measured_l3 = (uint64_t)steps.items[2].x;
-
-        if (measured_l3 < MEM_SIZE_L3_FLOOR_BYTES ||
-            (!virtualized && l3_hint > 0u && measured_l3 < (l3_hint / 4u))) {
-            l3_below_floor = true;
-            lb_passport_mutable()->l3_bytes = 0u;
-            lb_passport_mutable()->l3_ns = 0.0;
-        }
-    }
-
-    /*
-     * Read and write walks must resolve the same L2/L3 boundaries. A >2x
-     * disagreement means the transition is a measurement artefact, not a
-     * cache level.
-     */
-    read_write_diverged[1] = !mem_steps_have_match(&steps, &steps_write, 1u) ||
-                             !mem_steps_have_match(&steps, &steps_read, 1u);
-    read_write_diverged[2] = !mem_steps_have_match(&steps, &steps_write, 2u) ||
-                             !mem_steps_have_match(&steps, &steps_read, 2u);
-
-    /* A detected step must also be visible in most individual repeats. */
-    {
-        size_t repeat = 0u;
-
-        for (repeat = 0u; repeat < sample_count; repeat++) {
-            stats_steps_t sample_steps = {0};
-            size_t level = 0u;
-
-            status = stats_series_detect_steps_sample(primary_series, repeat, &sample_steps);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-            for (level = 0u; level < LB_ARRAY_SIZE(support); level++) {
-                if (mem_steps_have_match(&steps, &sample_steps, level)) {
-                    support[level]++;
-                }
-            }
-        }
-    }
-    {
-        size_t level = 0u;
-
-        for (level = 0u; level < LB_ARRAY_SIZE(repeat_stable); level++) {
-            repeat_stable[level] = (level >= steps.count) || (support[level] >= min_support);
-        }
-    }
-
-    {
-        lb_passport_t *passport = lb_passport_mutable();
-
-        mem_publish_step_quality(&passport->quality.l1d, passport->l1d_bytes, &steps, 0u,
-                                 arena_bytes, drift, l2_hint, l3_hint, false, virtualized, false,
-                                 read_write_diverged[0], repeat_stable[0]);
-        mem_publish_step_quality(&passport->quality.l2, passport->l2_bytes, &steps, 1u, arena_bytes,
-                                 drift, l2_hint, l3_hint, false, virtualized, false,
-                                 read_write_diverged[1], repeat_stable[1]);
-        mem_publish_step_quality(&passport->quality.l3, passport->l3_bytes, &steps, 2u, arena_bytes,
-                                 drift, l2_hint, l3_hint, true, virtualized, l3_below_floor,
-                                 read_write_diverged[2], repeat_stable[2]);
+    status =
+        mem_size_evaluate_quality(&steps, &steps_read, &steps_write, primary_series, sample_count,
+                                  min_support, arena_bytes, drift, l2_hint, l3_hint, virtualized);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
     status = LB_STATUS_OK;
 
