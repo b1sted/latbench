@@ -573,107 +573,63 @@ static lb_status_t topo_fs_measure_pair(uint8_t *base, uint32_t cpu_a, uint32_t 
     return LB_STATUS_OK;
 }
 
-lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
+/*
+ * On Intel Hyper-Threading the first two CPUs often share one physical core, so
+ * their counters never contend. If that pair found no line, retry once with a
+ * non-adjacent CPU before giving up.
+ */
+static void topo_fs_try_alt_cpu(uint8_t *base, const int32_t *cpus, size_t avail, size_t idx_a,
+                                uint32_t cpu_a, uint32_t cpu_b, uint32_t batch_ms,
+                                uint32_t *cpu_b_out, bool *pin_ok_out, uint32_t *line_bytes_out,
+                                double *samples)
 {
-    int32_t cpus[TOPO_PP_MAX_CPUS] = {0};
-    size_t avail = 0u;
-    pal_mem_t *arena = NULL;
-    uint8_t *base = NULL;
-    uint32_t cpu_a = 0u;
-    uint32_t cpu_b = 1u;
-    size_t idx_a = 0u;
-    uint32_t batch_ms = 0u;
-    bool pin = false;
-    bool pin_ok = true;
-    double samples[TOPO_FS_OFFSET_COUNT] = {0.0};
-    uint32_t line_bytes = 0u;
-    uint64_t baseline = 0u;
+    size_t alt_idx = 0u;
+    int32_t alt_cpu_id = 0;
+    uint32_t alt_b = 0u;
+    double alt_samples[TOPO_FS_OFFSET_COUNT] = {0.0};
+    bool alt_pin_ok = true;
+    lb_status_t alt_status = LB_STATUS_OK;
+    uint32_t alt_line = 0u;
+
+    if (base == NULL || cpus == NULL || cpu_b_out == NULL || pin_ok_out == NULL ||
+        line_bytes_out == NULL || samples == NULL) {
+        return;
+    }
+    if (*line_bytes_out != 0u || avail < 3u) {
+        return;
+    }
+
+    alt_idx = (idx_a + 2u) % avail;
+    alt_cpu_id = cpus[alt_idx];
+    if (alt_cpu_id < 0) {
+        return;
+    }
+    alt_b = (uint32_t)alt_cpu_id;
+    if (alt_b == cpu_a || alt_b == cpu_b) {
+        return;
+    }
+
+    alt_status = topo_fs_measure_pair(base, cpu_a, alt_b, batch_ms, true, &alt_pin_ok, alt_samples);
+    if (alt_status != LB_STATUS_OK) {
+        return;
+    }
+    alt_line = topo_fs_estimate_line(alt_samples, (size_t)TOPO_FS_OFFSET_COUNT);
+    if (alt_line == 0u && topo_fs_has_drop(samples, (size_t)TOPO_FS_OFFSET_COUNT)) {
+        return;
+    }
+
+    *cpu_b_out = alt_b;
+    *pin_ok_out = alt_pin_ok;
+    *line_bytes_out = alt_line;
+    (void)memcpy(samples, alt_samples, sizeof(alt_samples));
+}
+
+static void topo_fs_report(const lb_cfg_t *cfg, bool pin, bool pin_ok, uint32_t cpu_a,
+                           uint32_t cpu_b, uint32_t line_bytes, const double *samples,
+                           uint64_t baseline)
+{
     size_t offset_index = 0u;
-    lb_status_t status = LB_STATUS_OK;
-
-    if (cfg == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-    pin = pal_pin_supported();
-    if (pal_cpu_list(cpus, (size_t)TOPO_PP_MAX_CPUS, &avail) != LB_STATUS_OK) {
-        avail = (size_t)pal_cpu_count();
-    }
-    if (avail < 2u) {
-        tty_header(cfg, "topo falseshare: skipped (need at least 2 available CPUs, found %zu)",
-                   avail);
-        tty_csv_row(cfg, "topo,falseshare,status,skipped");
-        tty_json_printf(
-            cfg, "{\"module\":\"topo\",\"subtest\":\"falseshare\",\"status\":\"skipped\"}\n");
-        return LB_STATUS_OK;
-    }
-
-    if (pin) {
-        topo_pick_pair(cfg, cpus, avail, &cpu_a, &cpu_b, &idx_a);
-    }
-    batch_ms = (cfg->batch_ms > 0u) ? cfg->batch_ms : TOPO_FS_DEFAULT_BATCH_MS;
-    if (batch_ms < TOPO_FS_MIN_BATCH_MS) {
-        batch_ms = TOPO_FS_MIN_BATCH_MS;
-    }
-    if (cfg->fast && batch_ms > TOPO_FS_MIN_BATCH_MS) {
-        batch_ms = TOPO_FS_MIN_BATCH_MS;
-    }
-
-    arena = pal_mem_alloc(TOPO_FS_BUFFER_BYTES, PAL_MEM_NO_THP);
-    if (arena == NULL) {
-        tty_err("cannot allocate the %u-byte false-sharing buffer", TOPO_FS_BUFFER_BYTES);
-        return LB_STATUS_NOMEM;
-    }
-    base = pal_mem_data(arena);
-    if (base == NULL) {
-        status = LB_STATUS_NOMEM;
-        goto cleanup;
-    }
-    (void)memset(base, 0, TOPO_FS_BUFFER_BYTES);
-
-    tty_section(cfg, "Topology false sharing");
-    tty_kv(cfg, "Buffer", "%u bytes (page-aligned)", TOPO_FS_BUFFER_BYTES);
-    tty_kv(cfg, "Batch", "%" PRIu32 " ms per offset", batch_ms);
-
-    baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
-
-    status = topo_fs_measure_pair(base, cpu_a, cpu_b, batch_ms, pin, &pin_ok, samples);
-    if (status != LB_STATUS_OK) {
-        tty_err("false-sharing workers produced no samples");
-        goto cleanup;
-    }
-    line_bytes = topo_fs_estimate_line(samples, (size_t)TOPO_FS_OFFSET_COUNT);
-
-    /*
-     * On Intel Hyper-Threading the first two CPUs often share one physical
-     * core, so their counters never contend. If that pair found no line, retry
-     * once with a non-adjacent CPU before giving up.
-     */
-    if (pin && line_bytes == 0u && avail >= 3u) {
-        const size_t alt_idx = (idx_a + 2u) % avail;
-
-        if (cpus[alt_idx] >= 0) {
-            const uint32_t alt_b = (uint32_t)cpus[alt_idx];
-            if (alt_b != cpu_a && alt_b != cpu_b) {
-                double alt_samples[TOPO_FS_OFFSET_COUNT] = {0.0};
-                bool alt_pin_ok = true;
-                lb_status_t alt_status = topo_fs_measure_pair(base, cpu_a, alt_b, batch_ms, pin,
-                                                              &alt_pin_ok, alt_samples);
-
-                if (alt_status == LB_STATUS_OK) {
-                    const uint32_t alt_line =
-                        topo_fs_estimate_line(alt_samples, (size_t)TOPO_FS_OFFSET_COUNT);
-
-                    if (alt_line != 0u ||
-                        !topo_fs_has_drop(samples, (size_t)TOPO_FS_OFFSET_COUNT)) {
-                        cpu_b = alt_b;
-                        pin_ok = alt_pin_ok;
-                        line_bytes = alt_line;
-                        (void)memcpy(samples, alt_samples, sizeof(samples));
-                    }
-                }
-            }
-        }
-    }
+    const bool warn_drift = pin && pin_ok && (cfg->cpu_id >= 0);
 
     if (pin && !pin_ok) {
         tty_warn("CPU pinning was not applied to every false-sharing worker; "
@@ -728,11 +684,84 @@ lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
     tty_json_printf(cfg, "]}\n");
 
     tty_blank(cfg);
-    {
-        const bool warn_drift = pin && pin_ok && (cfg->cpu_id >= 0);
+    lb_bench_canary_finish(cfg, baseline, warn_drift);
+}
 
-        lb_bench_canary_finish(cfg, baseline, warn_drift);
+lb_status_t topo_falseshare_run(const lb_cfg_t *cfg)
+{
+    int32_t cpus[TOPO_PP_MAX_CPUS] = {0};
+    size_t avail = 0u;
+    pal_mem_t *arena = NULL;
+    uint8_t *base = NULL;
+    uint32_t cpu_a = 0u;
+    uint32_t cpu_b = 1u;
+    size_t idx_a = 0u;
+    uint32_t batch_ms = 0u;
+    bool pin = false;
+    bool pin_ok = true;
+    double samples[TOPO_FS_OFFSET_COUNT] = {0.0};
+    uint32_t line_bytes = 0u;
+    uint64_t baseline = 0u;
+    lb_status_t status = LB_STATUS_OK;
+
+    if (cfg == NULL) {
+        return LB_STATUS_INVALID_ARG;
     }
+    pin = pal_pin_supported();
+    if (pal_cpu_list(cpus, (size_t)TOPO_PP_MAX_CPUS, &avail) != LB_STATUS_OK) {
+        avail = (size_t)pal_cpu_count();
+    }
+    if (avail < 2u) {
+        tty_header(cfg, "topo falseshare: skipped (need at least 2 available CPUs, found %zu)",
+                   avail);
+        tty_csv_row(cfg, "topo,falseshare,status,skipped");
+        tty_json_printf(
+            cfg, "{\"module\":\"topo\",\"subtest\":\"falseshare\",\"status\":\"skipped\"}\n");
+        return LB_STATUS_OK;
+    }
+
+    if (pin) {
+        topo_pick_pair(cfg, cpus, avail, &cpu_a, &cpu_b, &idx_a);
+    }
+    batch_ms = (cfg->batch_ms > 0u) ? cfg->batch_ms : TOPO_FS_DEFAULT_BATCH_MS;
+    if (batch_ms < TOPO_FS_MIN_BATCH_MS) {
+        batch_ms = TOPO_FS_MIN_BATCH_MS;
+    }
+    if (cfg->fast && batch_ms > TOPO_FS_MIN_BATCH_MS) {
+        batch_ms = TOPO_FS_MIN_BATCH_MS;
+    }
+
+    arena = pal_mem_alloc(TOPO_FS_BUFFER_BYTES, PAL_MEM_NO_THP);
+    if (arena == NULL) {
+        tty_err("cannot allocate the %u-byte false-sharing buffer", TOPO_FS_BUFFER_BYTES);
+        return LB_STATUS_NOMEM;
+    }
+    base = pal_mem_data(arena);
+    if (base == NULL) {
+        status = LB_STATUS_NOMEM;
+        goto cleanup;
+    }
+    (void)memset(base, 0, TOPO_FS_BUFFER_BYTES);
+
+    tty_section(cfg, "Topology false sharing");
+    tty_kv(cfg, "Buffer", "%u bytes (page-aligned)", TOPO_FS_BUFFER_BYTES);
+    tty_kv(cfg, "Batch", "%" PRIu32 " ms per offset", batch_ms);
+
+    baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
+
+    status = topo_fs_measure_pair(base, cpu_a, cpu_b, batch_ms, pin, &pin_ok, samples);
+    if (status != LB_STATUS_OK) {
+        tty_err("false-sharing workers produced no samples");
+        goto cleanup;
+    }
+    line_bytes = topo_fs_estimate_line(samples, (size_t)TOPO_FS_OFFSET_COUNT);
+
+    if (pin && line_bytes == 0u && avail >= 3u) {
+        topo_fs_try_alt_cpu(base, cpus, avail, idx_a, cpu_a, cpu_b, batch_ms, &cpu_b, &pin_ok,
+                            &line_bytes, samples);
+    }
+
+    topo_fs_report(cfg, pin, pin_ok, cpu_a, cpu_b, line_bytes, samples, baseline);
 
 cleanup:
     pal_mem_free(arena);
@@ -1032,6 +1061,42 @@ static void topo_pp_publish(const uint64_t *values, size_t count)
     free(sorted);
 }
 
+static lb_status_t topo_pp_measure_pairs(const int32_t *cpus, size_t count, bool cas_mode,
+                                         uint64_t *matrix, uint64_t *pair_ns, size_t *pair_index,
+                                         bool *pin_warned)
+{
+    size_t i = 0u;
+
+    if (cpus == NULL || matrix == NULL || pair_index == NULL || pin_warned == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    for (i = 0u; i < count; i++) {
+        size_t j = 0u;
+
+        for (j = i + 1u; j < count; j++) {
+            uint64_t one_way_ns = 0u;
+            lb_status_t status = LB_STATUS_OK;
+
+            if (cpus[i] < 0 || cpus[j] < 0) {
+                continue;
+            }
+            status = topo_pp_run_pair_best((uint32_t)cpus[i], (uint32_t)cpus[j], true, true,
+                                           cas_mode, true, pin_warned, &one_way_ns);
+            if (status != LB_STATUS_OK) {
+                return status;
+            }
+            matrix[i * count + j] = one_way_ns;
+            matrix[j * count + i] = one_way_ns;
+            if (pair_ns != NULL) {
+                pair_ns[*pair_index] = one_way_ns;
+                (*pair_index)++;
+            }
+        }
+    }
+    return LB_STATUS_OK;
+}
+
 static lb_status_t topo_pp_matrix(const lb_cfg_t *cfg, bool cas_mode)
 {
     int32_t cpus[TOPO_PP_MAX_CPUS] = {0};
@@ -1041,7 +1106,6 @@ static lb_status_t topo_pp_matrix(const lb_cfg_t *cfg, bool cas_mode)
     const size_t max_count = cfg->fast ? (size_t)TOPO_PP_FAST_MAX_CPUS : (size_t)TOPO_PP_MAX_CPUS;
     size_t pairs = 0u;
     size_t pair_index = 0u;
-    size_t i = 0u;
     bool pin_warned = false;
     lb_status_t status = pal_cpu_list(cpus, (size_t)TOPO_PP_MAX_CPUS, &count);
 
@@ -1083,27 +1147,10 @@ static lb_status_t topo_pp_matrix(const lb_cfg_t *cfg, bool cas_mode)
     tty_kv(cfg, "CPUs", "%zu", count);
     tty_kv(cfg, "Pairs", "%zu (best of %u x %u ms)", pairs, TOPO_PP_BATCH_COUNT, TOPO_PP_BATCH_MS);
 
-    for (i = 0u; i < count; i++) {
-        size_t j = 0u;
-
-        for (j = i + 1u; j < count; j++) {
-            uint64_t one_way_ns = 0u;
-
-            if (cpus[i] < 0 || cpus[j] < 0) {
-                continue;
-            }
-            status = topo_pp_run_pair_best((uint32_t)cpus[i], (uint32_t)cpus[j], true, true,
-                                           cas_mode, true, &pin_warned, &one_way_ns);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-            matrix[i * count + j] = one_way_ns;
-            matrix[j * count + i] = one_way_ns;
-            if (pair_ns != NULL) {
-                pair_ns[pair_index] = one_way_ns;
-                pair_index++;
-            }
-        }
+    status =
+        topo_pp_measure_pairs(cpus, count, cas_mode, matrix, pair_ns, &pair_index, &pin_warned);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
 
     topo_pp_publish(pair_ns, pair_index);
