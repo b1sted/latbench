@@ -688,6 +688,24 @@ cleanup:
 #define PAL_NUMA_SCAN_CPUS 1024u
 #define PAL_NUMA_MASK_MAX_NODES 128u
 
+static void
+pal_linux_mark_id_range(bool *present, size_t limit,
+                        /* NOLINTNEXTLINE(google-runtime-int): bounds come from strtoul. */
+                        unsigned long start,
+                        /* NOLINTNEXTLINE(google-runtime-int): bounds come from strtoul. */
+                        unsigned long finish)
+{
+    /* NOLINTNEXTLINE(google-runtime-int): bounds come from strtoul. */
+    for (unsigned long id = start; id <= finish; id++) {
+        if (id < (unsigned long)limit) {
+            present[(size_t)id] = true;
+        }
+        if (id == ULONG_MAX) {
+            break;
+        }
+    }
+}
+
 static bool pal_linux_parse_id_list(const char *path, bool *present, size_t limit)
 {
     FILE *file = fopen(path, "r");
@@ -732,15 +750,7 @@ static bool pal_linux_parse_id_list(const char *path, bool *present, size_t limi
             if (finish < start) {
                 continue;
             }
-            /* NOLINTNEXTLINE(google-runtime-int): bounds come from strtoul. */
-            for (unsigned long id = start; id <= finish; id++) {
-                if (id < (unsigned long)limit) {
-                    present[(size_t)id] = true;
-                }
-                if (id == ULONG_MAX) {
-                    break;
-                }
-            }
+            pal_linux_mark_id_range(present, limit, start, finish);
         }
     }
     (void)fclose(file);
