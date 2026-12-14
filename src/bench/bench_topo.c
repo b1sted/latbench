@@ -1061,6 +1061,42 @@ static void topo_pp_publish(const uint64_t *values, size_t count)
     free(sorted);
 }
 
+static lb_status_t topo_pp_measure_pairs(const int32_t *cpus, size_t count, bool cas_mode,
+                                         uint64_t *matrix, uint64_t *pair_ns, size_t *pair_index,
+                                         bool *pin_warned)
+{
+    size_t i = 0u;
+
+    if (cpus == NULL || matrix == NULL || pair_index == NULL || pin_warned == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    for (i = 0u; i < count; i++) {
+        size_t j = 0u;
+
+        for (j = i + 1u; j < count; j++) {
+            uint64_t one_way_ns = 0u;
+            lb_status_t status = LB_STATUS_OK;
+
+            if (cpus[i] < 0 || cpus[j] < 0) {
+                continue;
+            }
+            status = topo_pp_run_pair_best((uint32_t)cpus[i], (uint32_t)cpus[j], true, true,
+                                           cas_mode, true, pin_warned, &one_way_ns);
+            if (status != LB_STATUS_OK) {
+                return status;
+            }
+            matrix[i * count + j] = one_way_ns;
+            matrix[j * count + i] = one_way_ns;
+            if (pair_ns != NULL) {
+                pair_ns[*pair_index] = one_way_ns;
+                (*pair_index)++;
+            }
+        }
+    }
+    return LB_STATUS_OK;
+}
+
 static lb_status_t topo_pp_matrix(const lb_cfg_t *cfg, bool cas_mode)
 {
     int32_t cpus[TOPO_PP_MAX_CPUS] = {0};
@@ -1070,7 +1106,6 @@ static lb_status_t topo_pp_matrix(const lb_cfg_t *cfg, bool cas_mode)
     const size_t max_count = cfg->fast ? (size_t)TOPO_PP_FAST_MAX_CPUS : (size_t)TOPO_PP_MAX_CPUS;
     size_t pairs = 0u;
     size_t pair_index = 0u;
-    size_t i = 0u;
     bool pin_warned = false;
     lb_status_t status = pal_cpu_list(cpus, (size_t)TOPO_PP_MAX_CPUS, &count);
 
@@ -1112,27 +1147,10 @@ static lb_status_t topo_pp_matrix(const lb_cfg_t *cfg, bool cas_mode)
     tty_kv(cfg, "CPUs", "%zu", count);
     tty_kv(cfg, "Pairs", "%zu (best of %u x %u ms)", pairs, TOPO_PP_BATCH_COUNT, TOPO_PP_BATCH_MS);
 
-    for (i = 0u; i < count; i++) {
-        size_t j = 0u;
-
-        for (j = i + 1u; j < count; j++) {
-            uint64_t one_way_ns = 0u;
-
-            if (cpus[i] < 0 || cpus[j] < 0) {
-                continue;
-            }
-            status = topo_pp_run_pair_best((uint32_t)cpus[i], (uint32_t)cpus[j], true, true,
-                                           cas_mode, true, &pin_warned, &one_way_ns);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-            matrix[i * count + j] = one_way_ns;
-            matrix[j * count + i] = one_way_ns;
-            if (pair_ns != NULL) {
-                pair_ns[pair_index] = one_way_ns;
-                pair_index++;
-            }
-        }
+    status =
+        topo_pp_measure_pairs(cpus, count, cas_mode, matrix, pair_ns, &pair_index, &pin_warned);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
 
     topo_pp_publish(pair_ns, pair_index);
