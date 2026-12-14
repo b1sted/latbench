@@ -410,64 +410,24 @@ size_t stats_series_count(const stats_series_t *series)
     return series->count;
 }
 
-lb_status_t stats_series_detect_steps(const stats_series_t *series, stats_steps_t *steps)
+static lb_status_t stats_series_detect_steps_impl(const stats_series_t *series,
+                                                  stats_steps_t *steps, size_t sample_index,
+                                                  bool use_sample)
 {
     size_t *x = NULL;
     double *latency = NULL;
     size_t i = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
-    if (series == NULL || steps == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-
     (void)memset(steps, 0, sizeof(*steps));
     if (series->count < 4u) {
         return LB_STATUS_OK;
     }
-    if (series->count > SIZE_MAX / sizeof(*x) || series->count > SIZE_MAX / sizeof(*latency)) {
-        return LB_STATUS_NOMEM;
-    }
-
-    x = malloc(series->count * sizeof(*x));
-    latency = malloc(series->count * sizeof(*latency));
-    if (x == NULL || latency == NULL) {
-        goto cleanup;
-    }
-
-    for (i = 0u; i < series->count; i++) {
-        x[i] = series->points[i].x;
-        latency[i] = stats_percentile(series->points[i].samples, series->points[i].count,
-                                      STATS_NOISE_PERCENTILE);
-    }
-
-    status = stats_detect_steps(x, latency, series->count, steps);
-
-cleanup:
-    free(latency);
-    free(x);
-    return status;
-}
-
-lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_t sample_index,
-                                             stats_steps_t *steps)
-{
-    size_t *x = NULL;
-    double *latency = NULL;
-    size_t i = 0u;
-    lb_status_t status = LB_STATUS_NOMEM;
-
-    if (series == NULL || steps == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-
-    (void)memset(steps, 0, sizeof(*steps));
-    if (series->count < 4u) {
-        return LB_STATUS_OK;
-    }
-    for (i = 0u; i < series->count; i++) {
-        if (sample_index >= series->points[i].count) {
-            return LB_STATUS_INVALID_ARG;
+    if (use_sample) {
+        for (i = 0u; i < series->count; i++) {
+            if (sample_index >= series->points[i].count) {
+                return LB_STATUS_INVALID_ARG;
+            }
         }
     }
     if (series->count > SIZE_MAX / sizeof(*x) || series->count > SIZE_MAX / sizeof(*latency)) {
@@ -482,7 +442,12 @@ lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_
 
     for (i = 0u; i < series->count; i++) {
         x[i] = series->points[i].x;
-        latency[i] = series->points[i].samples[sample_index];
+        if (use_sample) {
+            latency[i] = series->points[i].samples[sample_index];
+        } else {
+            latency[i] = stats_percentile(series->points[i].samples, series->points[i].count,
+                                          STATS_NOISE_PERCENTILE);
+        }
     }
 
     status = stats_detect_steps(x, latency, series->count, steps);
@@ -491,6 +456,23 @@ cleanup:
     free(latency);
     free(x);
     return status;
+}
+
+lb_status_t stats_series_detect_steps(const stats_series_t *series, stats_steps_t *steps)
+{
+    if (series == NULL || steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    return stats_series_detect_steps_impl(series, steps, 0u, false);
+}
+
+lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_t sample_index,
+                                             stats_steps_t *steps)
+{
+    if (series == NULL || steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    return stats_series_detect_steps_impl(series, steps, sample_index, true);
 }
 
 void stats_series_free(stats_series_t *series)
