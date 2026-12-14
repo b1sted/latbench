@@ -2134,23 +2134,14 @@ static bool mem_l1i_window_stats(const double *values, size_t begin, double *med
  * single transition point between two plateaus may be skipped so one outlier
  * at the uop-cache overflow does not hide both steps.
  */
-static lb_status_t mem_l1i_find_steps(const size_t *bytes, const double *p10_ns, size_t count,
-                                      stats_steps_t *steps)
+static lb_status_t mem_l1i_find_low_noise_steps(const size_t *bytes, const double *p10_ns,
+                                                size_t count, stats_steps_t *steps)
 {
     double *smoothed = NULL;
     size_t last_edge = 0u;
     size_t index = 0u;
     lb_status_t status = LB_STATUS_INVALID_ARG;
 
-    if (steps == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-
-    status = stats_detect_steps(bytes, p10_ns, count, steps);
-    if (status != LB_STATUS_OK || steps->count > 0u ||
-        count < ((size_t)2u * MEM_L1I_LOW_NOISE_WINDOW)) {
-        return status;
-    }
     if (count > SIZE_MAX / sizeof(*smoothed)) {
         return LB_STATUS_NOMEM;
     }
@@ -2235,6 +2226,23 @@ static lb_status_t mem_l1i_find_steps(const size_t *bytes, const double *p10_ns,
     return LB_STATUS_OK;
 }
 
+static lb_status_t mem_l1i_find_steps(const size_t *bytes, const double *p10_ns, size_t count,
+                                      stats_steps_t *steps)
+{
+    lb_status_t status = LB_STATUS_INVALID_ARG;
+
+    if (steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    status = stats_detect_steps(bytes, p10_ns, count, steps);
+    if (status != LB_STATUS_OK || steps->count > 0u ||
+        count < ((size_t)2u * MEM_L1I_LOW_NOISE_WINDOW)) {
+        return status;
+    }
+    return mem_l1i_find_low_noise_steps(bytes, p10_ns, count, steps);
+}
+
 bool mem_l1i_detect(const size_t *bytes, const double *ns_per_line, size_t count,
                     size_t *uop_bytes_out, size_t *l1i_bytes_out, double *l1i_ns_out)
 {
@@ -2259,6 +2267,53 @@ bool mem_l1i_detect(const size_t *bytes, const double *ns_per_line, size_t count
         return false;
     }
     return mem_l1i_classify_steps(&steps, uop_bytes_out, l1i_bytes_out, l1i_ns_out);
+}
+
+static void mem_l1i_print_summary(const lb_cfg_t *cfg, uint64_t l1i_hint, size_t uop_bytes,
+                                  size_t l1i_bytes, double l1i_ns, bool l1i_hint_mismatch)
+{
+    tty_blank(cfg);
+    if (l1i_hint > 0u) {
+        char hint_str[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes(l1i_hint, hint_str, sizeof(hint_str));
+        tty_kv(cfg, "L1i hint", "%s (sysfs/sysctl, advisory only)", hint_str);
+    }
+    if (uop_bytes > 0u) {
+        char uop_str[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes((uint64_t)uop_bytes, uop_str, sizeof(uop_str));
+        tty_kv(cfg, "uop-cache est.", "~%s", uop_str);
+    }
+    if (l1i_bytes > 0u) {
+        char l1i_str[LB_NAME_MAX] = {0};
+
+        (void)tty_format_bytes((uint64_t)l1i_bytes, l1i_str, sizeof(l1i_str));
+        tty_kv(cfg, "L1i est.", "~%s (%.2f ns/line)", l1i_str, l1i_ns);
+    } else if (l1i_hint_mismatch) {
+        tty_kv(cfg, "L1i est.", "not detected (hint mismatch; uop-cache only)");
+    } else {
+        tty_kv(cfg, "L1i est.", "not detected");
+    }
+    tty_blank(cfg);
+}
+
+static void mem_l1i_publish_quality(double drift, size_t uop_bytes, size_t l1i_bytes,
+                                    bool l1i_hint_mismatch)
+{
+    lb_passport_t *passport = lb_passport_mutable();
+
+    if (l1i_bytes > 0u) {
+        lb_passport_set_quality(&passport->quality.l1i,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    } else if (l1i_hint_mismatch) {
+        lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
+                                (uop_bytes > 0u) ? "uop_cache_only" : "l1i_hint_mismatch");
+    } else {
+        lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
+                                (uop_bytes > 0u) ? "uop_cache_only" : "flat_or_noisy");
+    }
 }
 
 lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
@@ -2375,47 +2430,9 @@ lb_status_t mem_l1i_run(const lb_cfg_t *cfg)
         goto cleanup;
     }
 
-    tty_blank(cfg);
-    if (l1i_hint > 0u) {
-        char hint_str[LB_NAME_MAX] = {0};
-
-        (void)tty_format_bytes(l1i_hint, hint_str, sizeof(hint_str));
-        tty_kv(cfg, "L1i hint", "%s (sysfs/sysctl, advisory only)", hint_str);
-    }
-    if (uop_bytes > 0u) {
-        char uop_str[LB_NAME_MAX] = {0};
-
-        (void)tty_format_bytes((uint64_t)uop_bytes, uop_str, sizeof(uop_str));
-        tty_kv(cfg, "uop-cache est.", "~%s", uop_str);
-    }
-    if (l1i_bytes > 0u) {
-        char l1i_str[LB_NAME_MAX] = {0};
-
-        (void)tty_format_bytes((uint64_t)l1i_bytes, l1i_str, sizeof(l1i_str));
-        tty_kv(cfg, "L1i est.", "~%s (%.2f ns/line)", l1i_str, l1i_ns);
-    } else if (l1i_hint_mismatch) {
-        tty_kv(cfg, "L1i est.", "not detected (hint mismatch; uop-cache only)");
-    } else {
-        tty_kv(cfg, "L1i est.", "not detected");
-    }
-
-    tty_blank(cfg);
+    mem_l1i_print_summary(cfg, l1i_hint, uop_bytes, l1i_bytes, l1i_ns, l1i_hint_mismatch);
     drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    {
-        lb_passport_t *passport = lb_passport_mutable();
-
-        if (l1i_bytes > 0u) {
-            lb_passport_set_quality(&passport->quality.l1i,
-                                    (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
-                                    (drift < -10.0) ? "dvfs_drift" : "measured");
-        } else if (l1i_hint_mismatch) {
-            lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
-                                    (uop_bytes > 0u) ? "uop_cache_only" : "l1i_hint_mismatch");
-        } else {
-            lb_passport_set_quality(&passport->quality.l1i, LB_QUALITY_NOT_DETECTED,
-                                    (uop_bytes > 0u) ? "uop_cache_only" : "flat_or_noisy");
-        }
-    }
+    mem_l1i_publish_quality(drift, uop_bytes, l1i_bytes, l1i_hint_mismatch);
     status = LB_STATUS_OK;
 
 cleanup:
