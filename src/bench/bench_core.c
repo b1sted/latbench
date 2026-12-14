@@ -1485,13 +1485,83 @@ static PAL_NOINLINE uint64_t core_rob_walk(const lb_chase_node_t *start_a,
     return g_core_sink;
 }
 
+static double core_rob_early_median(const size_t *ops, const double *ns_per_pair, size_t count,
+                                    size_t start_idx, bool *ok_out)
+{
+    double early[3] = {0.0, 0.0, 0.0};
+    size_t early_count = 0u;
+    size_t i = 0u;
+
+    if (ok_out != NULL) {
+        *ok_out = false;
+    }
+    for (i = start_idx; i < count && ops[i] <= 96u && early_count < 3u; i++) {
+        if (ns_per_pair[i] > 0.0) {
+            early[early_count] = ns_per_pair[i];
+            early_count++;
+        }
+    }
+    if (early_count == 0u) {
+        return 0.0;
+    }
+
+    for (i = 1u; i < early_count; i++) {
+        const double value = early[i];
+        size_t j = i;
+
+        while (j > 0u && early[j - 1u] > value) {
+            early[j] = early[j - 1u];
+            j--;
+        }
+        early[j] = value;
+    }
+    if (ok_out != NULL) {
+        *ok_out = true;
+    }
+    return early[early_count / 2u];
+}
+
+static bool core_rob_is_sustained_cliff(const double *ns_per_pair, size_t count, size_t index,
+                                        double base_ns)
+{
+    double prev = 0.0;
+    double cur = 0.0;
+    double next = 0.0;
+    size_t tail = 0u;
+
+    if (ns_per_pair == NULL || index == 0u || (index + 1u) >= count) {
+        return false;
+    }
+    prev = ns_per_pair[index - 1u];
+    cur = ns_per_pair[index];
+    next = ns_per_pair[index + 1u];
+    if (prev <= 0.0) {
+        return false;
+    }
+    /*
+     * A real ROB cliff is a sharp, sustained step: every reference curve
+     * rises by at least 1.45x from the previous point and 1.60x from the
+     * plateau, and the whole tail stays at least 1.45x above the plateau.
+     * Softer 1.35x-1.40x slopes on cloud VMs are noise, not a ROB exit.
+     */
+    if (!(prev <= (base_ns * 1.45) && cur >= (prev * 1.45) && cur >= (base_ns * 1.60) &&
+          next >= (base_ns * 1.45))) {
+        return false;
+    }
+    for (tail = index + 2u; tail < count; tail++) {
+        if (ns_per_pair[tail] < (base_ns * 1.45)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count, size_t *rob_out)
 {
     double base_ns = 0.0;
-    double early[3] = {0.0, 0.0, 0.0};
-    size_t early_count = 0u;
     size_t start_idx = 0u;
     size_t i = 0u;
+    bool early_ok = false;
 
     if (rob_out != NULL) {
         *rob_out = 0u;
@@ -1508,41 +1578,10 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
      * and make a later 1.35x-1.40x slope look like a 1.6x cliff.
      */
     start_idx = (ops[0] < 32u) ? 1u : 0u;
-    for (i = start_idx; i < count && ops[i] <= 96u && early_count < 3u; i++) {
-        if (ns_per_pair[i] > 0.0) {
-            early[early_count] = ns_per_pair[i];
-            early_count++;
-        }
-    }
-    if (early_count == 0u) {
+    base_ns = core_rob_early_median(ops, ns_per_pair, count, start_idx, &early_ok);
+    if (!early_ok) {
         return false;
     }
-    if (early_count == 2u && early[1] < early[0]) {
-        const double swap = early[0];
-
-        early[0] = early[1];
-        early[1] = swap;
-    } else if (early_count == 3u) {
-        if (early[1] < early[0]) {
-            const double swap = early[0];
-
-            early[0] = early[1];
-            early[1] = swap;
-        }
-        if (early[2] < early[1]) {
-            const double swap = early[1];
-
-            early[1] = early[2];
-            early[2] = swap;
-        }
-        if (early[1] < early[0]) {
-            const double swap = early[0];
-
-            early[0] = early[1];
-            early[1] = swap;
-        }
-    }
-    base_ns = early[early_count / 2u];
     /*
      * Two independent cache-resident hits (< 20 ns/pair) cannot expose a ROB
      * stall on DRAM misses; reject cache-level cliffs early.
@@ -1552,36 +1591,11 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
     }
 
     for (i = start_idx + 1u; (i + 1u) < count; i++) {
-        const double prev = ns_per_pair[i - 1u];
-        const double cur = ns_per_pair[i];
-        const double next = ns_per_pair[i + 1u];
-
-        if (prev <= 0.0) {
-            continue;
-        }
-        /*
-         * A real ROB cliff is a sharp, sustained step: every reference curve
-         * rises by at least 1.45x from the previous point and 1.60x from the
-         * plateau, and the whole tail stays at least 1.45x above the plateau.
-         * Softer 1.35x-1.40x slopes on cloud VMs are noise, not a ROB exit.
-         */
-        if (prev <= (base_ns * 1.45) && cur >= (prev * 1.45) && cur >= (base_ns * 1.60) &&
-            next >= (base_ns * 1.45)) {
-            bool sustained = true;
-            size_t tail = 0u;
-
-            for (tail = i + 2u; tail < count; tail++) {
-                if (ns_per_pair[tail] < (base_ns * 1.45)) {
-                    sustained = false;
-                    break;
-                }
+        if (core_rob_is_sustained_cliff(ns_per_pair, count, i, base_ns)) {
+            if (rob_out != NULL) {
+                *rob_out = ops[i];
             }
-            if (sustained) {
-                if (rob_out != NULL) {
-                    *rob_out = ops[i];
-                }
-                return true;
-            }
+            return true;
         }
     }
     return false;
