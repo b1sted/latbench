@@ -870,123 +870,87 @@ static bool stats_find_gradual(const double *values, size_t begin, size_t end, d
     return stats_find_gradual_gapped(values, begin, end, min_jump, boundary_out);
 }
 
-lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t count,
-                               stats_steps_t *steps)
+/*
+ * Sharp steps are found directly between adjacent smoothed points. This
+ * preserves the exact plateau edge (the old window-only scan smeared the first
+ * jump into the next one). Two adjacent candidates are the same physical
+ * transition: keep the first boundary as X_fit so it stays on the lower
+ * plateau, and only move the measured upper edge when the second point is
+ * stronger.
+ *
+ * Dense grids need three points on the starting plateau so an outlier at the
+ * first sample cannot create a false boundary. Short curves keep the earlier
+ * minimum because they have fewer points to spare.
+ */
+static size_t stats_collect_sharp_steps(const double *smoothed, size_t count, double min_jump,
+                                        size_t *sharp, size_t *sharp_fit)
 {
-    double *smoothed = NULL;
-    size_t *sharp = NULL;
-    size_t *sharp_fit = NULL;
-    size_t boundaries[STATS_MAX_STEPS] = {0u};
-    size_t edges[STATS_MAX_STEPS] = {0u};
+    const size_t min_start = (count >= 12u) ? 3u : 2u;
     size_t sharp_count = 0u;
-    double min_jump = 0.0;
     size_t i = 0u;
+
+    for (i = min_start; i < count; i++) {
+        if (!stats_jump_significant(smoothed[i - 1u], smoothed[i], min_jump)) {
+            continue;
+        }
+        /*
+         * The first transition is also compared against the median of the
+         * lower window. A single spike or dip at x[0] or x[1] is ignored by
+         * that median, while a real low plateau still clears the ratio.
+         */
+        if (sharp_count == 0u) {
+            const size_t lower_begin =
+                (i > (size_t)STATS_STEP_WINDOW) ? (i - (size_t)STATS_STEP_WINDOW) : 0u;
+            const double lower_med = stats_window_median(smoothed, lower_begin, i);
+
+            if (!stats_jump_significant(lower_med, smoothed[i], min_jump)) {
+                continue;
+            }
+        }
+        /*
+         * A step needs at least three points on the upper side. A step that
+         * only appears in the last one or two grid points is a noisy arena
+         * ceiling, not a cache level.
+         */
+        if ((count - i) < 3u) {
+            continue;
+        }
+        if (smoothed[i + 2u] < (smoothed[i] * STATS_STEP_SUSTAIN_RATIO)) {
+            continue;
+        }
+        if (sharp_count > 0u && i == (sharp[sharp_count - 1u] + 1u)) {
+            const double prev_r =
+                smoothed[sharp[sharp_count - 1u]] / smoothed[sharp[sharp_count - 1u] - 1u];
+            const double cur_r = smoothed[i] / smoothed[i - 1u];
+
+            if (cur_r > prev_r) {
+                sharp[sharp_count - 1u] = i;
+                if (prev_r < 1.55 && cur_r >= (prev_r * 2.0)) {
+                    sharp_fit[sharp_count - 1u] = i;
+                }
+            }
+            continue;
+        }
+        sharp[sharp_count] = i;
+        sharp_fit[sharp_count] = i;
+        sharp_count++;
+    }
+    return sharp_count;
+}
+
+/*
+ * Fill in gradual steps between sharp steps, then measure and append each
+ * sharp step in order. stats_add_step() merges candidates that belong to the
+ * same transition.
+ */
+static void stats_fill_gradual_and_sharp_steps(stats_steps_t *steps, size_t *boundaries,
+                                               size_t *edges, const size_t *x,
+                                               const double *smoothed, const size_t *sharp,
+                                               const size_t *sharp_fit, size_t sharp_count,
+                                               double min_jump, size_t count)
+{
     size_t segment_begin = 0u;
     size_t segment_index = 0u;
-    lb_status_t status = LB_STATUS_NOMEM;
-
-    if (steps == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-
-    (void)memset(steps, 0, sizeof(*steps));
-    if (count == 0u) {
-        return LB_STATUS_OK;
-    }
-    if (x == NULL || latency_ns == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-    for (i = 1u; i < count; i++) {
-        if (x[i] <= x[i - 1u]) {
-            return LB_STATUS_INVALID_ARG;
-        }
-    }
-    if (count < 4u) {
-        return LB_STATUS_OK;
-    }
-    if (count > SIZE_MAX / sizeof(*smoothed) || count > SIZE_MAX / sizeof(*sharp) ||
-        count > SIZE_MAX / sizeof(*sharp_fit)) {
-        return LB_STATUS_NOMEM;
-    }
-
-    smoothed = malloc(count * sizeof(*smoothed));
-    sharp = malloc(count * sizeof(*sharp));
-    sharp_fit = malloc(count * sizeof(*sharp_fit));
-    if (smoothed == NULL || sharp == NULL || sharp_fit == NULL) {
-        goto cleanup;
-    }
-    status = stats_smooth_median3(latency_ns, count, smoothed);
-    if (status != LB_STATUS_OK) {
-        goto cleanup;
-    }
-
-    min_jump = stats_percentile(smoothed, count, STATS_NOISE_PERCENTILE) * 0.02;
-    if (min_jump < STATS_STEP_MIN_JUMP_NS) {
-        min_jump = STATS_STEP_MIN_JUMP_NS;
-    }
-
-    /*
-     * Sharp steps are found directly between adjacent smoothed points. This
-     * preserves the exact plateau edge (the old window-only scan smeared the
-     * first jump into the next one). Two adjacent candidates are the same
-     * physical transition: keep the first boundary as X_fit so it stays on the
-     * lower plateau, and only move the measured upper edge when the second
-     * point is stronger.
-     *
-     * Dense grids need three points on the starting plateau so an outlier at
-     * the first sample cannot create a false boundary. Short curves keep the
-     * earlier minimum because they have fewer points to spare.
-     */
-    {
-        const size_t min_start = (count >= 12u) ? 3u : 2u;
-
-        for (i = min_start; i < count; i++) {
-            if (!stats_jump_significant(smoothed[i - 1u], smoothed[i], min_jump)) {
-                continue;
-            }
-            /*
-             * The first transition is also compared against the median of the
-             * lower window. A single spike or dip at x[0] or x[1] is ignored by
-             * that median, while a real low plateau still clears the ratio.
-             */
-            if (sharp_count == 0u) {
-                const size_t lower_begin =
-                    (i > (size_t)STATS_STEP_WINDOW) ? (i - (size_t)STATS_STEP_WINDOW) : 0u;
-                const double lower_med = stats_window_median(smoothed, lower_begin, i);
-
-                if (!stats_jump_significant(lower_med, smoothed[i], min_jump)) {
-                    continue;
-                }
-            }
-            /*
-             * A step needs at least three points on the upper side. A step that
-             * only appears in the last one or two grid points is a noisy arena
-             * ceiling, not a cache level.
-             */
-            if ((count - i) < 3u) {
-                continue;
-            }
-            if (smoothed[i + 2u] < (smoothed[i] * STATS_STEP_SUSTAIN_RATIO)) {
-                continue;
-            }
-            if (sharp_count > 0u && i == (sharp[sharp_count - 1u] + 1u)) {
-                const double prev_r =
-                    smoothed[sharp[sharp_count - 1u]] / smoothed[sharp[sharp_count - 1u] - 1u];
-                const double cur_r = smoothed[i] / smoothed[i - 1u];
-
-                if (cur_r > prev_r) {
-                    sharp[sharp_count - 1u] = i;
-                    if (prev_r < 1.55 && cur_r >= (prev_r * 2.0)) {
-                        sharp_fit[sharp_count - 1u] = i;
-                    }
-                }
-                continue;
-            }
-            sharp[sharp_count] = i;
-            sharp_fit[sharp_count] = i;
-            sharp_count++;
-        }
-    }
 
     for (segment_index = 0u; segment_index <= sharp_count; segment_index++) {
         size_t segment_end = (segment_index < sharp_count) ? sharp[segment_index] : count;
@@ -1038,6 +1002,64 @@ lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t
         }
         segment_begin = sharp[segment_index];
     }
+}
+
+lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t count,
+                               stats_steps_t *steps)
+{
+    double *smoothed = NULL;
+    size_t *sharp = NULL;
+    size_t *sharp_fit = NULL;
+    size_t boundaries[STATS_MAX_STEPS] = {0u};
+    size_t edges[STATS_MAX_STEPS] = {0u};
+    size_t sharp_count = 0u;
+    double min_jump = 0.0;
+    size_t i = 0u;
+    lb_status_t status = LB_STATUS_NOMEM;
+
+    if (steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    (void)memset(steps, 0, sizeof(*steps));
+    if (count == 0u) {
+        return LB_STATUS_OK;
+    }
+    if (x == NULL || latency_ns == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    for (i = 1u; i < count; i++) {
+        if (x[i] <= x[i - 1u]) {
+            return LB_STATUS_INVALID_ARG;
+        }
+    }
+    if (count < 4u) {
+        return LB_STATUS_OK;
+    }
+    if (count > SIZE_MAX / sizeof(*smoothed) || count > SIZE_MAX / sizeof(*sharp) ||
+        count > SIZE_MAX / sizeof(*sharp_fit)) {
+        return LB_STATUS_NOMEM;
+    }
+
+    smoothed = malloc(count * sizeof(*smoothed));
+    sharp = malloc(count * sizeof(*sharp));
+    sharp_fit = malloc(count * sizeof(*sharp_fit));
+    if (smoothed == NULL || sharp == NULL || sharp_fit == NULL) {
+        goto cleanup;
+    }
+    status = stats_smooth_median3(latency_ns, count, smoothed);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
+    }
+
+    min_jump = stats_percentile(smoothed, count, STATS_NOISE_PERCENTILE) * 0.02;
+    if (min_jump < STATS_STEP_MIN_JUMP_NS) {
+        min_jump = STATS_STEP_MIN_JUMP_NS;
+    }
+
+    sharp_count = stats_collect_sharp_steps(smoothed, count, min_jump, sharp, sharp_fit);
+    stats_fill_gradual_and_sharp_steps(steps, boundaries, edges, x, smoothed, sharp, sharp_fit,
+                                       sharp_count, min_jump, count);
 
     status = LB_STATUS_OK;
 
