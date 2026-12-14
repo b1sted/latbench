@@ -805,6 +805,75 @@ cleanup:
     return status;
 }
 
+static lb_status_t dram_row_measure_both(const lb_cfg_t *cfg, size_t row_count, size_t node_count,
+                                         uint64_t accesses, size_t repeats, uint64_t order_seed,
+                                         bool cross_first, double *same_samples,
+                                         double *cross_samples)
+{
+    const dram_row_pattern_t first_pattern =
+        cross_first ? LB_DRAM_ROW_PATTERN_CROSS : LB_DRAM_ROW_PATTERN_SAME;
+    const dram_row_pattern_t second_pattern =
+        cross_first ? LB_DRAM_ROW_PATTERN_SAME : LB_DRAM_ROW_PATTERN_CROSS;
+    const uint64_t same_seed = order_seed ^ UINT64_C(0x6a09e667f3bcc909);
+    const uint64_t cross_seed = order_seed ^ UINT64_C(0x3c6ef372fe94f82b);
+    double *first_samples = cross_first ? cross_samples : same_samples;
+    double *second_samples = cross_first ? same_samples : cross_samples;
+    lb_status_t status = LB_STATUS_OK;
+
+    status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats, first_pattern,
+                                      cross_first ? cross_seed : same_seed, first_samples);
+    if (status != LB_STATUS_OK) {
+        return status;
+    }
+    return dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats, second_pattern,
+                                    cross_first ? same_seed : cross_seed, second_samples);
+}
+
+static void dram_row_report_and_quality(const lb_cfg_t *cfg, size_t arena_bytes,
+                                        const double *same_samples, const double *cross_samples,
+                                        size_t repeats, uint64_t baseline)
+{
+    double same_ns = stats_percentile(same_samples, repeats, STATS_NOISE_PERCENTILE);
+    double cross_ns = stats_percentile(cross_samples, repeats, STATS_NOISE_PERCENTILE);
+    double delta_ns = cross_ns - same_ns;
+    double delta_pct = 0.0;
+    double drift = 0.0;
+
+    if (same_ns > 0.0) {
+        delta_pct = (delta_ns / same_ns) * 100.0;
+    }
+    lb_passport_mutable()->row_delta_ns = delta_ns;
+    lb_passport_mutable()->row_delta_pct = delta_pct;
+
+    tty_header(cfg, "  %-10s %14.2f", "same-row", same_ns);
+    tty_header(cfg, "  %-10s %14.2f", "cross-row", cross_ns);
+    tty_header(cfg, "  %-10s %14.2f (%+.1f%%)", "difference", delta_ns, delta_pct);
+    tty_csv_row(cfg, "dram,row,same-row,%.2f", same_ns);
+    tty_csv_row(cfg, "dram,row,cross-row,%.2f", cross_ns);
+    tty_csv_row(cfg, "dram,row,difference,%.2f", delta_ns);
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"row\",\"same_row_ns\":%.2f,"
+                    "\"cross_row_ns\":%.2f,\"difference_ns\":%.2f,\"difference_pct\":%.2f}\n",
+                    tty_json_finite(same_ns), tty_json_finite(cross_ns), tty_json_finite(delta_ns),
+                    tty_json_finite(delta_pct));
+
+    tty_blank(cfg);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_row)) {
+        lb_metric_quality_t delta_quality = {0};
+
+        dram_row_delta_quality(delta_ns, delta_pct, &delta_quality);
+        if (delta_quality.status == LB_QUALITY_OK && drift < -10.0) {
+            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, LB_QUALITY_NOISY,
+                                    "dvfs_drift");
+        } else {
+            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, delta_quality.status,
+                                    delta_quality.reason);
+        }
+    }
+}
+
 lb_status_t dram_row_run(const lb_cfg_t *cfg)
 {
     size_t page_size = 0u;
@@ -813,15 +882,10 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     size_t node_count = 0u;
     double same_samples[DRAM_ROW_REPEATS] = {0.0};
     double cross_samples[DRAM_ROW_REPEATS] = {0.0};
-    double same_ns = 0.0;
-    double cross_ns = 0.0;
-    double delta_ns = 0.0;
-    double delta_pct = 0.0;
     uint64_t accesses = 0u;
     uint64_t order_seed = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
-    double drift = 0.0;
     bool cross_first = false;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -893,70 +957,13 @@ lb_status_t dram_row_run(const lb_cfg_t *cfg)
     cross_first = (order_seed & 1u) != 0u;
     tty_kv(cfg, "Order", "%s first", cross_first ? "cross-row" : "same-row");
 
-    if (cross_first) {
-        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
-                                          LB_DRAM_ROW_PATTERN_CROSS,
-                                          order_seed ^ UINT64_C(0x3c6ef372fe94f82b), cross_samples);
-        if (status != LB_STATUS_OK) {
-            goto cleanup;
-        }
-        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
-                                          LB_DRAM_ROW_PATTERN_SAME,
-                                          order_seed ^ UINT64_C(0x6a09e667f3bcc909), same_samples);
-        if (status != LB_STATUS_OK) {
-            goto cleanup;
-        }
-    } else {
-        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
-                                          LB_DRAM_ROW_PATTERN_SAME,
-                                          order_seed ^ UINT64_C(0x6a09e667f3bcc909), same_samples);
-        if (status != LB_STATUS_OK) {
-            goto cleanup;
-        }
-        status = dram_row_measure_pattern(cfg, row_count, node_count, accesses, repeats,
-                                          LB_DRAM_ROW_PATTERN_CROSS,
-                                          order_seed ^ UINT64_C(0x3c6ef372fe94f82b), cross_samples);
-        if (status != LB_STATUS_OK) {
-            goto cleanup;
-        }
+    status = dram_row_measure_both(cfg, row_count, node_count, accesses, repeats, order_seed,
+                                   cross_first, same_samples, cross_samples);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
 
-    same_ns = stats_percentile(same_samples, repeats, STATS_NOISE_PERCENTILE);
-    cross_ns = stats_percentile(cross_samples, repeats, STATS_NOISE_PERCENTILE);
-    delta_ns = cross_ns - same_ns;
-    if (same_ns > 0.0) {
-        delta_pct = (delta_ns / same_ns) * 100.0;
-    }
-    lb_passport_mutable()->row_delta_ns = delta_ns;
-    lb_passport_mutable()->row_delta_pct = delta_pct;
-
-    tty_header(cfg, "  %-10s %14.2f", "same-row", same_ns);
-    tty_header(cfg, "  %-10s %14.2f", "cross-row", cross_ns);
-    tty_header(cfg, "  %-10s %14.2f (%+.1f%%)", "difference", delta_ns, delta_pct);
-    tty_csv_row(cfg, "dram,row,same-row,%.2f", same_ns);
-    tty_csv_row(cfg, "dram,row,cross-row,%.2f", cross_ns);
-    tty_csv_row(cfg, "dram,row,difference,%.2f", delta_ns);
-
-    tty_json_printf(cfg,
-                    "{\"module\":\"dram\",\"subtest\":\"row\",\"same_row_ns\":%.2f,"
-                    "\"cross_row_ns\":%.2f,\"difference_ns\":%.2f,\"difference_pct\":%.2f}\n",
-                    tty_json_finite(same_ns), tty_json_finite(cross_ns), tty_json_finite(delta_ns),
-                    tty_json_finite(delta_pct));
-
-    tty_blank(cfg);
-    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_row)) {
-        lb_metric_quality_t delta_quality = {0};
-
-        dram_row_delta_quality(delta_ns, delta_pct, &delta_quality);
-        if (delta_quality.status == LB_QUALITY_OK && drift < -10.0) {
-            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, LB_QUALITY_NOISY,
-                                    "dvfs_drift");
-        } else {
-            lb_passport_set_quality(&lb_passport_mutable()->quality.dram_row, delta_quality.status,
-                                    delta_quality.reason);
-        }
-    }
+    dram_row_report_and_quality(cfg, arena_bytes, same_samples, cross_samples, repeats, baseline);
     status = LB_STATUS_OK;
 
 cleanup:
