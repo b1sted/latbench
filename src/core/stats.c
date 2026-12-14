@@ -47,6 +47,12 @@
 #define STATS_STEP_MERGE_POINTS 6u
 #define STATS_STEP_MERGE_RATIO 3.00
 
+/*
+ * Tight plateau check (<= 1.15 spread) used only by the gapped gradual pass
+ * so two separate small steps (e.g. uop-cache + L1i) cannot be bridged.
+ */
+#define STATS_GRADUAL_PLAT_SPREAD 1.15
+
 /* Dependent ALU chain iterations between clock reads in the canary. */
 #define STATS_CANARY_CHUNK 4096u
 
@@ -228,6 +234,48 @@ static bool stats_plateau_between(const double *values, size_t begin, size_t end
 }
 
 /*
+ * Decide whether a new step extends the previous one because both describe the
+ * same transition. Steps arrive in increasing x order, so prev_boundary and
+ * prev_edge delimit the nearest previous candidate on the low side.
+ */
+static bool stats_should_merge_step(const stats_step_t *prev, const double *smoothed,
+                                    const size_t *x, size_t prev_boundary, size_t prev_edge,
+                                    size_t fit, double lower, double upper, bool is_gradual)
+{
+    size_t gap = 0u;
+    double x_ratio = 0.0;
+    bool plateau = false;
+    bool prev_upper_ramp = false;
+
+    if (!stats_same_direction(prev->lower_ns, prev->upper_ns, lower, upper)) {
+        return false;
+    }
+    gap = (fit > prev_boundary) ? (fit - prev_boundary) : 0u;
+    if (gap > STATS_STEP_MERGE_POINTS) {
+        return false;
+    }
+    x_ratio = (double)x[fit] / (double)x[prev_boundary];
+    plateau = stats_plateau_between(smoothed, prev_edge, fit);
+    /*
+     * A previous step that landed on a rising, unstable upper window did not
+     * resolve to a new level; the curve is still climbing out of the same
+     * transition. A later step on that ramp belongs to the same exit even when
+     * the working-set ratio is large.
+     */
+    prev_upper_ramp = (prev->upper_spread > STATS_STEP_PLATEAU_SPREAD_MAX);
+
+    /*
+     * A smooth gradual ramp belongs to the same level as the step before it. A
+     * sharp step only merges when there is no stable plateau in between: two
+     * real levels separated by even a few flat points must stay separate.
+     */
+    if (is_gradual) {
+        return x_ratio < STATS_STEP_MERGE_RATIO;
+    }
+    return !plateau && ((x_ratio < STATS_STEP_MERGE_RATIO) || prev_upper_ramp);
+}
+
+/*
  * Append a detected step, or extend the previous one when both describe the
  * same smooth slope. Steps arrive in increasing x order, so the last entry is
  * always the nearest candidate on the low side. `fit` is the last point of the
@@ -243,41 +291,16 @@ static void stats_add_step(stats_steps_t *steps, size_t *boundaries, size_t *edg
 
     if (steps->count > 0u) {
         prev = &steps->items[steps->count - 1u];
-        if (stats_same_direction(prev->lower_ns, prev->upper_ns, lower, upper)) {
-            const size_t prev_boundary = boundaries[steps->count - 1u];
-            const size_t prev_edge = edges[steps->count - 1u];
-            const size_t gap = (fit > prev_boundary) ? (fit - prev_boundary) : 0u;
-            const double x_ratio = (double)x[fit] / (double)x[prev_boundary];
-            const bool plateau = stats_plateau_between(smoothed, prev_edge, fit);
-            /*
-             * A previous step that landed on a rising, unstable upper window
-             * did not resolve to a new level; the curve is still climbing out
-             * of the same transition. A later step on that ramp belongs to the
-             * same exit even when the working-set ratio is large.
-             */
-            const bool prev_upper_ramp = (prev->upper_spread > STATS_STEP_PLATEAU_SPREAD_MAX);
-            const bool merge =
-                (gap <= STATS_STEP_MERGE_POINTS) &&
-                (is_gradual
-                     ? (x_ratio < STATS_STEP_MERGE_RATIO)
-                     : (!plateau && ((x_ratio < STATS_STEP_MERGE_RATIO) || prev_upper_ramp)));
-
-            /*
-             * A smooth gradual ramp belongs to the same level as the step
-             * before it. A sharp step only merges when there is no stable
-             * plateau in between: two real levels separated by even a few flat
-             * points must stay separate.
-             */
-            if (merge) {
-                prev->x_upper = x[edge];
-                prev->x = prev->x_lower;
-                prev->upper_ns = upper;
-                prev->ratio = prev->upper_ns / prev->lower_ns;
-                prev->upper_spread = upper_spread;
-                prev->upper_count = upper_count;
-                edges[steps->count - 1u] = edge;
-                return;
-            }
+        if (stats_should_merge_step(prev, smoothed, x, boundaries[steps->count - 1u],
+                                    edges[steps->count - 1u], fit, lower, upper, is_gradual)) {
+            prev->x_upper = x[edge];
+            prev->x = prev->x_lower;
+            prev->upper_ns = upper;
+            prev->ratio = prev->upper_ns / prev->lower_ns;
+            prev->upper_spread = upper_spread;
+            prev->upper_count = upper_count;
+            edges[steps->count - 1u] = edge;
+            return;
         }
     }
 
@@ -387,64 +410,24 @@ size_t stats_series_count(const stats_series_t *series)
     return series->count;
 }
 
-lb_status_t stats_series_detect_steps(const stats_series_t *series, stats_steps_t *steps)
+static lb_status_t stats_series_detect_steps_impl(const stats_series_t *series,
+                                                  stats_steps_t *steps, size_t sample_index,
+                                                  bool use_sample)
 {
     size_t *x = NULL;
     double *latency = NULL;
     size_t i = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
-    if (series == NULL || steps == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-
     (void)memset(steps, 0, sizeof(*steps));
     if (series->count < 4u) {
         return LB_STATUS_OK;
     }
-    if (series->count > SIZE_MAX / sizeof(*x) || series->count > SIZE_MAX / sizeof(*latency)) {
-        return LB_STATUS_NOMEM;
-    }
-
-    x = malloc(series->count * sizeof(*x));
-    latency = malloc(series->count * sizeof(*latency));
-    if (x == NULL || latency == NULL) {
-        goto cleanup;
-    }
-
-    for (i = 0u; i < series->count; i++) {
-        x[i] = series->points[i].x;
-        latency[i] = stats_percentile(series->points[i].samples, series->points[i].count,
-                                      STATS_NOISE_PERCENTILE);
-    }
-
-    status = stats_detect_steps(x, latency, series->count, steps);
-
-cleanup:
-    free(latency);
-    free(x);
-    return status;
-}
-
-lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_t sample_index,
-                                             stats_steps_t *steps)
-{
-    size_t *x = NULL;
-    double *latency = NULL;
-    size_t i = 0u;
-    lb_status_t status = LB_STATUS_NOMEM;
-
-    if (series == NULL || steps == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-
-    (void)memset(steps, 0, sizeof(*steps));
-    if (series->count < 4u) {
-        return LB_STATUS_OK;
-    }
-    for (i = 0u; i < series->count; i++) {
-        if (sample_index >= series->points[i].count) {
-            return LB_STATUS_INVALID_ARG;
+    if (use_sample) {
+        for (i = 0u; i < series->count; i++) {
+            if (sample_index >= series->points[i].count) {
+                return LB_STATUS_INVALID_ARG;
+            }
         }
     }
     if (series->count > SIZE_MAX / sizeof(*x) || series->count > SIZE_MAX / sizeof(*latency)) {
@@ -459,7 +442,12 @@ lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_
 
     for (i = 0u; i < series->count; i++) {
         x[i] = series->points[i].x;
-        latency[i] = series->points[i].samples[sample_index];
+        if (use_sample) {
+            latency[i] = series->points[i].samples[sample_index];
+        } else {
+            latency[i] = stats_percentile(series->points[i].samples, series->points[i].count,
+                                          STATS_NOISE_PERCENTILE);
+        }
     }
 
     status = stats_detect_steps(x, latency, series->count, steps);
@@ -468,6 +456,23 @@ cleanup:
     free(latency);
     free(x);
     return status;
+}
+
+lb_status_t stats_series_detect_steps(const stats_series_t *series, stats_steps_t *steps)
+{
+    if (series == NULL || steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    return stats_series_detect_steps_impl(series, steps, 0u, false);
+}
+
+lb_status_t stats_series_detect_steps_sample(const stats_series_t *series, size_t sample_index,
+                                             stats_steps_t *steps)
+{
+    if (series == NULL || steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    return stats_series_detect_steps_impl(series, steps, sample_index, true);
 }
 
 void stats_series_free(stats_series_t *series)
@@ -708,12 +713,12 @@ static void stats_measure_plateaus(const double *values, size_t lower_boundary,
 }
 
 /*
- * Gradual fallback: look for the strongest smoothed step inside a region that
- * contains no sharp adjacent jump. This keeps a slow monotonic ramp detectable
- * without letting the same ramp produce a cascade of spurious steps.
+ * First gradual pass: compare adjacent 3-point windows and pick the strongest
+ * significant jump. This keeps a slow monotonic ramp detectable without
+ * letting the same ramp produce a cascade of spurious steps.
  */
-static bool stats_find_gradual(const double *values, size_t begin, size_t end, double min_jump,
-                               size_t *boundary_out)
+static bool stats_find_gradual_adjacent(const double *values, size_t begin, size_t end,
+                                        double min_jump, size_t *boundary_out)
 {
     double best_ratio = 0.0;
     size_t best = 0u;
@@ -757,191 +762,177 @@ static bool stats_find_gradual(const double *values, size_t begin, size_t end, d
         *boundary_out = best;
         return true;
     }
-
-    /*
-     * Tight plateau check (<= 1.15 spread) used only by the gapped gradual pass
-     * so two separate small steps (e.g. uop-cache + L1i) cannot be bridged.
-     */
-#define STATS_GRADUAL_PLAT_SPREAD 1.15
-    /*
-     * Second pass for dense grids where a small L2 (e.g. 512 KiB) transitions
-     * monotonically across 6..8 points so adjacent 3-point windows fall under
-     * 1.30x: compare two tight 3-point plateaus separated by a rising 3-point ramp.
-     */
-    if ((end - begin) >= ((size_t)STATS_STEP_WINDOW * 3u)) {
-        for (i = begin + STATS_STEP_WINDOW; (i + ((size_t)STATS_STEP_WINDOW * 2u)) <= end; i++) {
-            const double lower = stats_window_median(values, i - STATS_STEP_WINDOW, i);
-            const double upper = stats_window_median(values, i + STATS_STEP_WINDOW,
-                                                     i + ((size_t)STATS_STEP_WINDOW * 2u));
-            const double min_step = (upper - lower) * 0.15;
-            double low_min = values[i - STATS_STEP_WINDOW];
-            double low_max = low_min;
-            double high_min = values[i + STATS_STEP_WINDOW];
-            double high_max = high_min;
-            double ratio = 0.0;
-            size_t j = 0u;
-
-            if (!stats_jump_significant(lower, upper, min_jump)) {
-                continue;
-            }
-            if ((values[i + 1u] - values[i]) < min_step ||
-                (values[i + 2u] - values[i + 1u]) < min_step) {
-                continue;
-            }
-            for (j = 1u; j < (size_t)STATS_STEP_WINDOW; j++) {
-                const double lv = values[i - STATS_STEP_WINDOW + j];
-                const double hv = values[i + STATS_STEP_WINDOW + j];
-                if (lv < low_min) {
-                    low_min = lv;
-                }
-                if (lv > low_max) {
-                    low_max = lv;
-                }
-                if (hv < high_min) {
-                    high_min = hv;
-                }
-                if (hv > high_max) {
-                    high_max = hv;
-                }
-            }
-            if (!(low_min > 0.0) || !(high_min > 0.0) ||
-                (low_max / low_min) > STATS_GRADUAL_PLAT_SPREAD ||
-                (high_max / high_min) > STATS_GRADUAL_PLAT_SPREAD) {
-                continue;
-            }
-            ratio = upper / lower;
-            if (!found || ratio > best_ratio) {
-                best_ratio = ratio;
-                best = i + 1u;
-                found = true;
-            }
-        }
-        if (found) {
-            *boundary_out = best;
-            return true;
-        }
-    }
-#undef STATS_GRADUAL_PLAT_SPREAD
-    return found;
+    return false;
 }
 
-lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t count,
-                               stats_steps_t *steps)
+/*
+ * Second pass for dense grids where a small L2 (e.g. 512 KiB) transitions
+ * monotonically across 6..8 points so adjacent 3-point windows fall under
+ * 1.30x: compare two tight 3-point plateaus separated by a rising 3-point ramp.
+ */
+static bool stats_find_gradual_gapped(const double *values, size_t begin, size_t end,
+                                      double min_jump, size_t *boundary_out)
 {
-    double *smoothed = NULL;
-    size_t *sharp = NULL;
-    size_t *sharp_fit = NULL;
-    size_t boundaries[STATS_MAX_STEPS] = {0u};
-    size_t edges[STATS_MAX_STEPS] = {0u};
-    size_t sharp_count = 0u;
-    double min_jump = 0.0;
+    double best_ratio = 0.0;
+    size_t best = 0u;
     size_t i = 0u;
+    bool found = false;
+
+    if ((end - begin) < ((size_t)STATS_STEP_WINDOW * 3u)) {
+        return false;
+    }
+
+    for (i = begin + STATS_STEP_WINDOW; (i + ((size_t)STATS_STEP_WINDOW * 2u)) <= end; i++) {
+        const double lower = stats_window_median(values, i - STATS_STEP_WINDOW, i);
+        const double upper = stats_window_median(values, i + STATS_STEP_WINDOW,
+                                                 i + ((size_t)STATS_STEP_WINDOW * 2u));
+        const double min_step = (upper - lower) * 0.15;
+        double low_min = values[i - STATS_STEP_WINDOW];
+        double low_max = low_min;
+        double high_min = values[i + STATS_STEP_WINDOW];
+        double high_max = high_min;
+        double ratio = 0.0;
+        size_t j = 0u;
+
+        if (!stats_jump_significant(lower, upper, min_jump)) {
+            continue;
+        }
+        if ((values[i + 1u] - values[i]) < min_step ||
+            (values[i + 2u] - values[i + 1u]) < min_step) {
+            continue;
+        }
+        for (j = 1u; j < (size_t)STATS_STEP_WINDOW; j++) {
+            const double lv = values[i - STATS_STEP_WINDOW + j];
+            const double hv = values[i + STATS_STEP_WINDOW + j];
+            if (lv < low_min) {
+                low_min = lv;
+            }
+            if (lv > low_max) {
+                low_max = lv;
+            }
+            if (hv < high_min) {
+                high_min = hv;
+            }
+            if (hv > high_max) {
+                high_max = hv;
+            }
+        }
+        if (!(low_min > 0.0) || !(high_min > 0.0) ||
+            (low_max / low_min) > STATS_GRADUAL_PLAT_SPREAD ||
+            (high_max / high_min) > STATS_GRADUAL_PLAT_SPREAD) {
+            continue;
+        }
+        ratio = upper / lower;
+        if (!found || ratio > best_ratio) {
+            best_ratio = ratio;
+            best = i + 1u;
+            found = true;
+        }
+    }
+
+    if (found) {
+        *boundary_out = best;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Gradual fallback: look for the strongest smoothed step inside a region that
+ * contains no sharp adjacent jump. The adjacent pass handles ordinary ramps;
+ * the gapped pass rescues slow dense transitions that stay under the adjacent
+ * ratio threshold.
+ */
+static bool stats_find_gradual(const double *values, size_t begin, size_t end, double min_jump,
+                               size_t *boundary_out)
+{
+    if (stats_find_gradual_adjacent(values, begin, end, min_jump, boundary_out)) {
+        return true;
+    }
+    return stats_find_gradual_gapped(values, begin, end, min_jump, boundary_out);
+}
+
+/*
+ * Sharp steps are found directly between adjacent smoothed points. This
+ * preserves the exact plateau edge (the old window-only scan smeared the first
+ * jump into the next one). Two adjacent candidates are the same physical
+ * transition: keep the first boundary as X_fit so it stays on the lower
+ * plateau, and only move the measured upper edge when the second point is
+ * stronger.
+ *
+ * Dense grids need three points on the starting plateau so an outlier at the
+ * first sample cannot create a false boundary. Short curves keep the earlier
+ * minimum because they have fewer points to spare.
+ */
+static size_t stats_collect_sharp_steps(const double *smoothed, size_t count, double min_jump,
+                                        size_t *sharp, size_t *sharp_fit)
+{
+    const size_t min_start = (count >= 12u) ? 3u : 2u;
+    size_t sharp_count = 0u;
+    size_t i = 0u;
+
+    for (i = min_start; i < count; i++) {
+        if (!stats_jump_significant(smoothed[i - 1u], smoothed[i], min_jump)) {
+            continue;
+        }
+        /*
+         * The first transition is also compared against the median of the
+         * lower window. A single spike or dip at x[0] or x[1] is ignored by
+         * that median, while a real low plateau still clears the ratio.
+         */
+        if (sharp_count == 0u) {
+            const size_t lower_begin =
+                (i > (size_t)STATS_STEP_WINDOW) ? (i - (size_t)STATS_STEP_WINDOW) : 0u;
+            const double lower_med = stats_window_median(smoothed, lower_begin, i);
+
+            if (!stats_jump_significant(lower_med, smoothed[i], min_jump)) {
+                continue;
+            }
+        }
+        /*
+         * A step needs at least three points on the upper side. A step that
+         * only appears in the last one or two grid points is a noisy arena
+         * ceiling, not a cache level.
+         */
+        if ((count - i) < 3u) {
+            continue;
+        }
+        if (smoothed[i + 2u] < (smoothed[i] * STATS_STEP_SUSTAIN_RATIO)) {
+            continue;
+        }
+        if (sharp_count > 0u && i == (sharp[sharp_count - 1u] + 1u)) {
+            const double prev_r =
+                smoothed[sharp[sharp_count - 1u]] / smoothed[sharp[sharp_count - 1u] - 1u];
+            const double cur_r = smoothed[i] / smoothed[i - 1u];
+
+            if (cur_r > prev_r) {
+                sharp[sharp_count - 1u] = i;
+                if (prev_r < 1.55 && cur_r >= (prev_r * 2.0)) {
+                    sharp_fit[sharp_count - 1u] = i;
+                }
+            }
+            continue;
+        }
+        sharp[sharp_count] = i;
+        sharp_fit[sharp_count] = i;
+        sharp_count++;
+    }
+    return sharp_count;
+}
+
+/*
+ * Fill in gradual steps between sharp steps, then measure and append each
+ * sharp step in order. stats_add_step() merges candidates that belong to the
+ * same transition.
+ */
+static void stats_fill_gradual_and_sharp_steps(stats_steps_t *steps, size_t *boundaries,
+                                               size_t *edges, const size_t *x,
+                                               const double *smoothed, const size_t *sharp,
+                                               const size_t *sharp_fit, size_t sharp_count,
+                                               double min_jump, size_t count)
+{
     size_t segment_begin = 0u;
     size_t segment_index = 0u;
-    lb_status_t status = LB_STATUS_NOMEM;
-
-    if (steps == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-
-    (void)memset(steps, 0, sizeof(*steps));
-    if (count == 0u) {
-        return LB_STATUS_OK;
-    }
-    if (x == NULL || latency_ns == NULL) {
-        return LB_STATUS_INVALID_ARG;
-    }
-    for (i = 1u; i < count; i++) {
-        if (x[i] <= x[i - 1u]) {
-            return LB_STATUS_INVALID_ARG;
-        }
-    }
-    if (count < 4u) {
-        return LB_STATUS_OK;
-    }
-    if (count > SIZE_MAX / sizeof(*smoothed) || count > SIZE_MAX / sizeof(*sharp) ||
-        count > SIZE_MAX / sizeof(*sharp_fit)) {
-        return LB_STATUS_NOMEM;
-    }
-
-    smoothed = malloc(count * sizeof(*smoothed));
-    sharp = malloc(count * sizeof(*sharp));
-    sharp_fit = malloc(count * sizeof(*sharp_fit));
-    if (smoothed == NULL || sharp == NULL || sharp_fit == NULL) {
-        goto cleanup;
-    }
-    status = stats_smooth_median3(latency_ns, count, smoothed);
-    if (status != LB_STATUS_OK) {
-        goto cleanup;
-    }
-
-    min_jump = stats_percentile(smoothed, count, STATS_NOISE_PERCENTILE) * 0.02;
-    if (min_jump < STATS_STEP_MIN_JUMP_NS) {
-        min_jump = STATS_STEP_MIN_JUMP_NS;
-    }
-
-    /*
-     * Sharp steps are found directly between adjacent smoothed points. This
-     * preserves the exact plateau edge (the old window-only scan smeared the
-     * first jump into the next one). Two adjacent candidates are the same
-     * physical transition: keep the first boundary as X_fit so it stays on the
-     * lower plateau, and only move the measured upper edge when the second
-     * point is stronger.
-     *
-     * Dense grids need three points on the starting plateau so an outlier at
-     * the first sample cannot create a false boundary. Short curves keep the
-     * earlier minimum because they have fewer points to spare.
-     */
-    {
-        const size_t min_start = (count >= 12u) ? 3u : 2u;
-
-        for (i = min_start; i < count; i++) {
-            if (!stats_jump_significant(smoothed[i - 1u], smoothed[i], min_jump)) {
-                continue;
-            }
-            /*
-             * The first transition is also compared against the median of the
-             * lower window. A single spike or dip at x[0] or x[1] is ignored by
-             * that median, while a real low plateau still clears the ratio.
-             */
-            if (sharp_count == 0u) {
-                const size_t lower_begin =
-                    (i > (size_t)STATS_STEP_WINDOW) ? (i - (size_t)STATS_STEP_WINDOW) : 0u;
-                const double lower_med = stats_window_median(smoothed, lower_begin, i);
-
-                if (!stats_jump_significant(lower_med, smoothed[i], min_jump)) {
-                    continue;
-                }
-            }
-            /*
-             * A step needs at least three points on the upper side. A step that
-             * only appears in the last one or two grid points is a noisy arena
-             * ceiling, not a cache level.
-             */
-            if ((count - i) < 3u) {
-                continue;
-            }
-            if (smoothed[i + 2u] < (smoothed[i] * STATS_STEP_SUSTAIN_RATIO)) {
-                continue;
-            }
-            if (sharp_count > 0u && i == (sharp[sharp_count - 1u] + 1u)) {
-                const double prev_r =
-                    smoothed[sharp[sharp_count - 1u]] / smoothed[sharp[sharp_count - 1u] - 1u];
-                const double cur_r = smoothed[i] / smoothed[i - 1u];
-
-                if (cur_r > prev_r) {
-                    sharp[sharp_count - 1u] = i;
-                    if (prev_r < 1.55 && cur_r >= (prev_r * 2.0)) {
-                        sharp_fit[sharp_count - 1u] = i;
-                    }
-                }
-                continue;
-            }
-            sharp[sharp_count] = i;
-            sharp_fit[sharp_count] = i;
-            sharp_count++;
-        }
-    }
 
     for (segment_index = 0u; segment_index <= sharp_count; segment_index++) {
         size_t segment_end = (segment_index < sharp_count) ? sharp[segment_index] : count;
@@ -993,6 +984,64 @@ lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t
         }
         segment_begin = sharp[segment_index];
     }
+}
+
+lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t count,
+                               stats_steps_t *steps)
+{
+    double *smoothed = NULL;
+    size_t *sharp = NULL;
+    size_t *sharp_fit = NULL;
+    size_t boundaries[STATS_MAX_STEPS] = {0u};
+    size_t edges[STATS_MAX_STEPS] = {0u};
+    size_t sharp_count = 0u;
+    double min_jump = 0.0;
+    size_t i = 0u;
+    lb_status_t status = LB_STATUS_NOMEM;
+
+    if (steps == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+
+    (void)memset(steps, 0, sizeof(*steps));
+    if (count == 0u) {
+        return LB_STATUS_OK;
+    }
+    if (x == NULL || latency_ns == NULL) {
+        return LB_STATUS_INVALID_ARG;
+    }
+    for (i = 1u; i < count; i++) {
+        if (x[i] <= x[i - 1u]) {
+            return LB_STATUS_INVALID_ARG;
+        }
+    }
+    if (count < 4u) {
+        return LB_STATUS_OK;
+    }
+    if (count > SIZE_MAX / sizeof(*smoothed) || count > SIZE_MAX / sizeof(*sharp) ||
+        count > SIZE_MAX / sizeof(*sharp_fit)) {
+        return LB_STATUS_NOMEM;
+    }
+
+    smoothed = malloc(count * sizeof(*smoothed));
+    sharp = malloc(count * sizeof(*sharp));
+    sharp_fit = malloc(count * sizeof(*sharp_fit));
+    if (smoothed == NULL || sharp == NULL || sharp_fit == NULL) {
+        goto cleanup;
+    }
+    status = stats_smooth_median3(latency_ns, count, smoothed);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
+    }
+
+    min_jump = stats_percentile(smoothed, count, STATS_NOISE_PERCENTILE) * 0.02;
+    if (min_jump < STATS_STEP_MIN_JUMP_NS) {
+        min_jump = STATS_STEP_MIN_JUMP_NS;
+    }
+
+    sharp_count = stats_collect_sharp_steps(smoothed, count, min_jump, sharp, sharp_fit);
+    stats_fill_gradual_and_sharp_steps(steps, boundaries, edges, x, smoothed, sharp, sharp_fit,
+                                       sharp_count, min_jump, count);
 
     status = LB_STATUS_OK;
 
