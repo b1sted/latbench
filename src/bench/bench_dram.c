@@ -408,6 +408,135 @@ static uint32_t dram_bw_choose_threads(const lb_cfg_t *cfg, size_t copy_bytes)
     return chosen;
 }
 
+static void dram_bw_run_single(const lb_cfg_t *cfg, uint64_t *data, size_t words,
+                               uint64_t *copy_dst, const uint64_t *copy_src, size_t copy_words,
+                               size_t repeats, double *read_gibs, double *write_gibs,
+                               double *copy_gibs)
+{
+    double read_samples[DRAM_BW_REPEATS] = {0.0};
+    double write_samples[DRAM_BW_REPEATS] = {0.0};
+    double copy_samples[DRAM_BW_REPEATS] = {0.0};
+    size_t repeat = 0u;
+
+    /* Warm the pages, the TLB entries, and the prefetchers before timing. */
+    (void)dram_bw_read(data, words);
+    (void)dram_bw_write(data, words, UINT64_C(0x517cc1b727220a95));
+    (void)dram_bw_copy(copy_dst, copy_src, copy_words);
+
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        read_samples[repeat] = dram_bw_read_sample(data, words);
+    }
+    lb_bench_cool(cfg);
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        write_samples[repeat] = dram_bw_write_sample(data, words);
+    }
+    lb_bench_cool(cfg);
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        copy_samples[repeat] = dram_bw_copy_sample(copy_dst, copy_src, copy_words);
+    }
+    lb_bench_cool(cfg);
+
+    *read_gibs = dram_best(read_samples, repeats);
+    *write_gibs = dram_best(write_samples, repeats);
+    *copy_gibs = dram_best(copy_samples, repeats);
+}
+
+static lb_status_t dram_bw_run_multi(const lb_cfg_t *cfg, uint32_t mt_threads, uint64_t *data,
+                                     uint64_t *copy_dst, const uint64_t *copy_src,
+                                     size_t mt_slice_words, size_t mt_copy_slice_words,
+                                     const int32_t *cpus, size_t avail_cpus, bool pin_workers,
+                                     size_t repeats, double *mt_read_gibs, double *mt_write_gibs,
+                                     double *mt_copy_gibs)
+{
+    dram_bw_ctx_t ctxs[DRAM_BW_MAX_THREADS] = {{0}};
+    pal_thread_t *threads[DRAM_BW_MAX_THREADS] = {NULL};
+    double mt_read_samples[DRAM_BW_REPEATS] = {0.0};
+    double mt_write_samples[DRAM_BW_REPEATS] = {0.0};
+    double mt_copy_samples[DRAM_BW_REPEATS] = {0.0};
+    size_t repeat = 0u;
+
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_READ, data, NULL, mt_slice_words);
+        const lb_status_t status =
+            dram_bw_mt_measure(ctxs, threads, mt_threads, mt_slice_words, cpus, avail_cpus,
+                               pin_workers, &mt_read_samples[repeat]);
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+    }
+    lb_bench_cool(cfg);
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_WRITE, data, NULL, mt_slice_words);
+        const lb_status_t status =
+            dram_bw_mt_measure(ctxs, threads, mt_threads, mt_slice_words, cpus, avail_cpus,
+                               pin_workers, &mt_write_samples[repeat]);
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+    }
+    lb_bench_cool(cfg);
+    for (repeat = 0u; repeat < repeats; repeat++) {
+        dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_COPY, copy_dst, copy_src,
+                           mt_copy_slice_words);
+        const lb_status_t status =
+            dram_bw_mt_measure(ctxs, threads, mt_threads, mt_copy_slice_words, cpus, avail_cpus,
+                               pin_workers, &mt_copy_samples[repeat]);
+        if (status != LB_STATUS_OK) {
+            return status;
+        }
+    }
+    lb_bench_cool(cfg);
+
+    *mt_read_gibs = dram_best(mt_read_samples, repeats);
+    *mt_write_gibs = dram_best(mt_write_samples, repeats);
+    *mt_copy_gibs = dram_best(mt_copy_samples, repeats);
+    return LB_STATUS_OK;
+}
+
+static void dram_bw_report_and_quality(const lb_cfg_t *cfg, size_t arena_bytes, bool mt_enabled,
+                                       uint32_t mt_threads, double read_gibs, double write_gibs,
+                                       double copy_gibs, double mt_read_gibs, double mt_write_gibs,
+                                       double mt_copy_gibs, uint64_t baseline)
+{
+    double drift = 0.0;
+
+    /* Keep the passport on the single-threaded figures for v0.1.0 compatibility. */
+    lb_passport_mutable()->dram_read_gibs = read_gibs;
+    lb_passport_mutable()->dram_write_gibs = write_gibs;
+
+    tty_header(cfg, "  %-8s %12.2f", "read", read_gibs);
+    tty_header(cfg, "  %-8s %12.2f", "write", write_gibs);
+    tty_header(cfg, "  %-8s %12.2f", "copy", copy_gibs);
+    tty_csv_row(cfg, "dram,bw,read,%.2f", read_gibs);
+    tty_csv_row(cfg, "dram,bw,write,%.2f", write_gibs);
+    tty_csv_row(cfg, "dram,bw,copy,%.2f", copy_gibs);
+    if (mt_enabled) {
+        tty_header(cfg, "  %-8s %12.2f", "mt read", mt_read_gibs);
+        tty_header(cfg, "  %-8s %12.2f", "mt write", mt_write_gibs);
+        tty_header(cfg, "  %-8s %12.2f", "mt copy", mt_copy_gibs);
+        tty_csv_row(cfg, "dram,bw,mt_read,%.2f", mt_read_gibs);
+        tty_csv_row(cfg, "dram,bw,mt_write,%.2f", mt_write_gibs);
+        tty_csv_row(cfg, "dram,bw,mt_copy,%.2f", mt_copy_gibs);
+    }
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"bw\",\"read_gibs\":%.2f,"
+                    "\"write_gibs\":%.2f,\"copy_gibs\":%.2f,\"mt_threads\":%" PRIu32
+                    ",\"mt_read_gibs\":%.2f,\"mt_write_gibs\":%.2f,\"mt_copy_gibs\":%.2f}\n",
+                    tty_json_finite(read_gibs), tty_json_finite(write_gibs),
+                    tty_json_finite(copy_gibs), mt_enabled ? mt_threads : 1u,
+                    tty_json_finite(mt_read_gibs), tty_json_finite(mt_write_gibs),
+                    tty_json_finite(mt_copy_gibs));
+
+    tty_blank(cfg);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_bw)) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.dram_bw,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    }
+}
+
 lb_status_t dram_bw_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -419,9 +548,6 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     size_t copy_bytes = 0u;
     size_t words = 0u;
     size_t copy_words = 0u;
-    double read_samples[DRAM_BW_REPEATS] = {0.0};
-    double write_samples[DRAM_BW_REPEATS] = {0.0};
-    double copy_samples[DRAM_BW_REPEATS] = {0.0};
     double read_gibs = 0.0;
     double write_gibs = 0.0;
     double copy_gibs = 0.0;
@@ -430,21 +556,14 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
     bool pin_workers = false;
     size_t avail_cpus = 0u;
     int32_t cpus[DRAM_BW_MAX_THREADS] = {0};
-    dram_bw_ctx_t ctxs[DRAM_BW_MAX_THREADS] = {{0}};
-    pal_thread_t *threads[DRAM_BW_MAX_THREADS] = {NULL};
     size_t mt_slice_words = 0u;
     size_t mt_copy_slice_words = 0u;
-    double mt_read_samples[DRAM_BW_REPEATS] = {0.0};
-    double mt_write_samples[DRAM_BW_REPEATS] = {0.0};
-    double mt_copy_samples[DRAM_BW_REPEATS] = {0.0};
     double mt_read_gibs = 0.0;
     double mt_write_gibs = 0.0;
     double mt_copy_gibs = 0.0;
     uint32_t dram_scale = LB_BENCH_DEFAULT_DRAM_SCALE;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
-    double drift = 0.0;
-    size_t repeat = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
     if (cfg == NULL) {
@@ -532,98 +651,20 @@ lb_status_t dram_bw_run(const lb_cfg_t *cfg)
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
-    /* Warm the pages, the TLB entries, and the prefetchers before timing. */
-    (void)dram_bw_read(data, words);
-    (void)dram_bw_write(data, words, UINT64_C(0x517cc1b727220a95));
-    (void)dram_bw_copy(copy_dst, copy_src, copy_words);
-
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        read_samples[repeat] = dram_bw_read_sample(data, words);
-    }
-    lb_bench_cool(cfg);
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        write_samples[repeat] = dram_bw_write_sample(data, words);
-    }
-    lb_bench_cool(cfg);
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        copy_samples[repeat] = dram_bw_copy_sample(copy_dst, copy_src, copy_words);
-    }
-    lb_bench_cool(cfg);
-
-    read_gibs = dram_best(read_samples, repeats);
-    write_gibs = dram_best(write_samples, repeats);
-    copy_gibs = dram_best(copy_samples, repeats);
+    dram_bw_run_single(cfg, data, words, copy_dst, copy_src, copy_words, repeats, &read_gibs,
+                       &write_gibs, &copy_gibs);
 
     if (mt_enabled) {
-        for (repeat = 0u; repeat < repeats; repeat++) {
-            dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_READ, data, NULL, mt_slice_words);
-            status = dram_bw_mt_measure(ctxs, threads, mt_threads, mt_slice_words, cpus, avail_cpus,
-                                        pin_workers, &mt_read_samples[repeat]);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
+        status = dram_bw_run_multi(cfg, mt_threads, data, copy_dst, copy_src, mt_slice_words,
+                                   mt_copy_slice_words, cpus, avail_cpus, pin_workers, repeats,
+                                   &mt_read_gibs, &mt_write_gibs, &mt_copy_gibs);
+        if (status != LB_STATUS_OK) {
+            goto cleanup;
         }
-        lb_bench_cool(cfg);
-        for (repeat = 0u; repeat < repeats; repeat++) {
-            dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_WRITE, data, NULL, mt_slice_words);
-            status = dram_bw_mt_measure(ctxs, threads, mt_threads, mt_slice_words, cpus, avail_cpus,
-                                        pin_workers, &mt_write_samples[repeat]);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-        }
-        lb_bench_cool(cfg);
-        for (repeat = 0u; repeat < repeats; repeat++) {
-            dram_bw_setup_ctxs(ctxs, mt_threads, DRAM_BW_PATTERN_COPY, copy_dst, copy_src,
-                               mt_copy_slice_words);
-            status = dram_bw_mt_measure(ctxs, threads, mt_threads, mt_copy_slice_words, cpus,
-                                        avail_cpus, pin_workers, &mt_copy_samples[repeat]);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-        }
-        lb_bench_cool(cfg);
-
-        mt_read_gibs = dram_best(mt_read_samples, repeats);
-        mt_write_gibs = dram_best(mt_write_samples, repeats);
-        mt_copy_gibs = dram_best(mt_copy_samples, repeats);
     }
 
-    /* Keep the passport on the single-threaded figures for v0.1.0 compatibility. */
-    lb_passport_mutable()->dram_read_gibs = read_gibs;
-    lb_passport_mutable()->dram_write_gibs = write_gibs;
-
-    tty_header(cfg, "  %-8s %12.2f", "read", read_gibs);
-    tty_header(cfg, "  %-8s %12.2f", "write", write_gibs);
-    tty_header(cfg, "  %-8s %12.2f", "copy", copy_gibs);
-    tty_csv_row(cfg, "dram,bw,read,%.2f", read_gibs);
-    tty_csv_row(cfg, "dram,bw,write,%.2f", write_gibs);
-    tty_csv_row(cfg, "dram,bw,copy,%.2f", copy_gibs);
-    if (mt_enabled) {
-        tty_header(cfg, "  %-8s %12.2f", "mt read", mt_read_gibs);
-        tty_header(cfg, "  %-8s %12.2f", "mt write", mt_write_gibs);
-        tty_header(cfg, "  %-8s %12.2f", "mt copy", mt_copy_gibs);
-        tty_csv_row(cfg, "dram,bw,mt_read,%.2f", mt_read_gibs);
-        tty_csv_row(cfg, "dram,bw,mt_write,%.2f", mt_write_gibs);
-        tty_csv_row(cfg, "dram,bw,mt_copy,%.2f", mt_copy_gibs);
-    }
-
-    tty_json_printf(cfg,
-                    "{\"module\":\"dram\",\"subtest\":\"bw\",\"read_gibs\":%.2f,"
-                    "\"write_gibs\":%.2f,\"copy_gibs\":%.2f,\"mt_threads\":%" PRIu32
-                    ",\"mt_read_gibs\":%.2f,\"mt_write_gibs\":%.2f,\"mt_copy_gibs\":%.2f}\n",
-                    tty_json_finite(read_gibs), tty_json_finite(write_gibs),
-                    tty_json_finite(copy_gibs), mt_enabled ? mt_threads : 1u,
-                    tty_json_finite(mt_read_gibs), tty_json_finite(mt_write_gibs),
-                    tty_json_finite(mt_copy_gibs));
-
-    tty_blank(cfg);
-    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.dram_bw)) {
-        lb_passport_set_quality(&lb_passport_mutable()->quality.dram_bw,
-                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
-                                (drift < -10.0) ? "dvfs_drift" : "measured");
-    }
+    dram_bw_report_and_quality(cfg, arena_bytes, mt_enabled, mt_threads, read_gibs, write_gibs,
+                               copy_gibs, mt_read_gibs, mt_write_gibs, mt_copy_gibs, baseline);
     status = LB_STATUS_OK;
 
 cleanup:
