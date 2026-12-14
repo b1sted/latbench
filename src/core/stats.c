@@ -47,6 +47,12 @@
 #define STATS_STEP_MERGE_POINTS 6u
 #define STATS_STEP_MERGE_RATIO 3.00
 
+/*
+ * Tight plateau check (<= 1.15 spread) used only by the gapped gradual pass
+ * so two separate small steps (e.g. uop-cache + L1i) cannot be bridged.
+ */
+#define STATS_GRADUAL_PLAT_SPREAD 1.15
+
 /* Dependent ALU chain iterations between clock reads in the canary. */
 #define STATS_CANARY_CHUNK 4096u
 
@@ -725,12 +731,12 @@ static void stats_measure_plateaus(const double *values, size_t lower_boundary,
 }
 
 /*
- * Gradual fallback: look for the strongest smoothed step inside a region that
- * contains no sharp adjacent jump. This keeps a slow monotonic ramp detectable
- * without letting the same ramp produce a cascade of spurious steps.
+ * First gradual pass: compare adjacent 3-point windows and pick the strongest
+ * significant jump. This keeps a slow monotonic ramp detectable without
+ * letting the same ramp produce a cascade of spurious steps.
  */
-static bool stats_find_gradual(const double *values, size_t begin, size_t end, double min_jump,
-                               size_t *boundary_out)
+static bool stats_find_gradual_adjacent(const double *values, size_t begin, size_t end,
+                                        double min_jump, size_t *boundary_out)
 {
     double best_ratio = 0.0;
     size_t best = 0u;
@@ -774,72 +780,94 @@ static bool stats_find_gradual(const double *values, size_t begin, size_t end, d
         *boundary_out = best;
         return true;
     }
+    return false;
+}
 
-    /*
-     * Tight plateau check (<= 1.15 spread) used only by the gapped gradual pass
-     * so two separate small steps (e.g. uop-cache + L1i) cannot be bridged.
-     */
-#define STATS_GRADUAL_PLAT_SPREAD 1.15
-    /*
-     * Second pass for dense grids where a small L2 (e.g. 512 KiB) transitions
-     * monotonically across 6..8 points so adjacent 3-point windows fall under
-     * 1.30x: compare two tight 3-point plateaus separated by a rising 3-point ramp.
-     */
-    if ((end - begin) >= ((size_t)STATS_STEP_WINDOW * 3u)) {
-        for (i = begin + STATS_STEP_WINDOW; (i + ((size_t)STATS_STEP_WINDOW * 2u)) <= end; i++) {
-            const double lower = stats_window_median(values, i - STATS_STEP_WINDOW, i);
-            const double upper = stats_window_median(values, i + STATS_STEP_WINDOW,
-                                                     i + ((size_t)STATS_STEP_WINDOW * 2u));
-            const double min_step = (upper - lower) * 0.15;
-            double low_min = values[i - STATS_STEP_WINDOW];
-            double low_max = low_min;
-            double high_min = values[i + STATS_STEP_WINDOW];
-            double high_max = high_min;
-            double ratio = 0.0;
-            size_t j = 0u;
+/*
+ * Second pass for dense grids where a small L2 (e.g. 512 KiB) transitions
+ * monotonically across 6..8 points so adjacent 3-point windows fall under
+ * 1.30x: compare two tight 3-point plateaus separated by a rising 3-point ramp.
+ */
+static bool stats_find_gradual_gapped(const double *values, size_t begin, size_t end,
+                                      double min_jump, size_t *boundary_out)
+{
+    double best_ratio = 0.0;
+    size_t best = 0u;
+    size_t i = 0u;
+    bool found = false;
 
-            if (!stats_jump_significant(lower, upper, min_jump)) {
-                continue;
+    if ((end - begin) < ((size_t)STATS_STEP_WINDOW * 3u)) {
+        return false;
+    }
+
+    for (i = begin + STATS_STEP_WINDOW; (i + ((size_t)STATS_STEP_WINDOW * 2u)) <= end; i++) {
+        const double lower = stats_window_median(values, i - STATS_STEP_WINDOW, i);
+        const double upper = stats_window_median(values, i + STATS_STEP_WINDOW,
+                                                 i + ((size_t)STATS_STEP_WINDOW * 2u));
+        const double min_step = (upper - lower) * 0.15;
+        double low_min = values[i - STATS_STEP_WINDOW];
+        double low_max = low_min;
+        double high_min = values[i + STATS_STEP_WINDOW];
+        double high_max = high_min;
+        double ratio = 0.0;
+        size_t j = 0u;
+
+        if (!stats_jump_significant(lower, upper, min_jump)) {
+            continue;
+        }
+        if ((values[i + 1u] - values[i]) < min_step ||
+            (values[i + 2u] - values[i + 1u]) < min_step) {
+            continue;
+        }
+        for (j = 1u; j < (size_t)STATS_STEP_WINDOW; j++) {
+            const double lv = values[i - STATS_STEP_WINDOW + j];
+            const double hv = values[i + STATS_STEP_WINDOW + j];
+            if (lv < low_min) {
+                low_min = lv;
             }
-            if ((values[i + 1u] - values[i]) < min_step ||
-                (values[i + 2u] - values[i + 1u]) < min_step) {
-                continue;
+            if (lv > low_max) {
+                low_max = lv;
             }
-            for (j = 1u; j < (size_t)STATS_STEP_WINDOW; j++) {
-                const double lv = values[i - STATS_STEP_WINDOW + j];
-                const double hv = values[i + STATS_STEP_WINDOW + j];
-                if (lv < low_min) {
-                    low_min = lv;
-                }
-                if (lv > low_max) {
-                    low_max = lv;
-                }
-                if (hv < high_min) {
-                    high_min = hv;
-                }
-                if (hv > high_max) {
-                    high_max = hv;
-                }
+            if (hv < high_min) {
+                high_min = hv;
             }
-            if (!(low_min > 0.0) || !(high_min > 0.0) ||
-                (low_max / low_min) > STATS_GRADUAL_PLAT_SPREAD ||
-                (high_max / high_min) > STATS_GRADUAL_PLAT_SPREAD) {
-                continue;
-            }
-            ratio = upper / lower;
-            if (!found || ratio > best_ratio) {
-                best_ratio = ratio;
-                best = i + 1u;
-                found = true;
+            if (hv > high_max) {
+                high_max = hv;
             }
         }
-        if (found) {
-            *boundary_out = best;
-            return true;
+        if (!(low_min > 0.0) || !(high_min > 0.0) ||
+            (low_max / low_min) > STATS_GRADUAL_PLAT_SPREAD ||
+            (high_max / high_min) > STATS_GRADUAL_PLAT_SPREAD) {
+            continue;
+        }
+        ratio = upper / lower;
+        if (!found || ratio > best_ratio) {
+            best_ratio = ratio;
+            best = i + 1u;
+            found = true;
         }
     }
-#undef STATS_GRADUAL_PLAT_SPREAD
-    return found;
+
+    if (found) {
+        *boundary_out = best;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Gradual fallback: look for the strongest smoothed step inside a region that
+ * contains no sharp adjacent jump. The adjacent pass handles ordinary ramps;
+ * the gapped pass rescues slow dense transitions that stay under the adjacent
+ * ratio threshold.
+ */
+static bool stats_find_gradual(const double *values, size_t begin, size_t end, double min_jump,
+                               size_t *boundary_out)
+{
+    if (stats_find_gradual_adjacent(values, begin, end, min_jump, boundary_out)) {
+        return true;
+    }
+    return stats_find_gradual_gapped(values, begin, end, min_jump, boundary_out);
 }
 
 lb_status_t stats_detect_steps(const size_t *x, const double *latency_ns, size_t count,
