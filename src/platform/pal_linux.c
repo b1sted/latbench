@@ -518,6 +518,68 @@ static void pal_linux_swap_fill(void *base, size_t actual_pages, size_t page_siz
     }
 }
 
+static lb_status_t pal_linux_swap_page_budget(uint64_t swap_free_kib, size_t page_size,
+                                              size_t max_pages, size_t *actual_pages,
+                                              size_t *base_size)
+{
+    const uint64_t auto_budget = pal_safe_max_mem_bytes(0u);
+    uint64_t limit_pages = 0u;
+
+    if (page_size < 1024u) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+
+    /* Never use more than 25% of free swap or the automatic memory budget. */
+    if (swap_free_kib > (UINT64_MAX / 1024u)) {
+        limit_pages = UINT64_MAX / (uint64_t)page_size;
+    } else {
+        const uint64_t swap_bytes = (swap_free_kib / 4u) * 1024u;
+
+        limit_pages = swap_bytes / (uint64_t)page_size;
+    }
+    if (limit_pages > (auto_budget / (uint64_t)page_size)) {
+        limit_pages = auto_budget / (uint64_t)page_size;
+    }
+    if ((uint64_t)max_pages < limit_pages) {
+        limit_pages = (uint64_t)max_pages;
+    }
+    if (limit_pages == 0u) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+    if (limit_pages > (uint64_t)(SIZE_MAX / page_size)) {
+        return LB_STATUS_UNSUPPORTED;
+    }
+    *actual_pages = (size_t)limit_pages;
+    *base_size = *actual_pages * page_size;
+    return LB_STATUS_OK;
+}
+
+static void pal_linux_swap_measure_faults(const void *base, const size_t *order,
+                                          size_t actual_pages, size_t page_size,
+                                          uint64_t *samples_ns, uint64_t *elapsed_ns)
+{
+    const volatile unsigned char *view = base;
+    uint64_t acc = 0u;
+    uint64_t total_start = 0u;
+    uint64_t total_end = 0u;
+    size_t i = 0u;
+
+    total_start = pal_now_ns();
+    for (i = 0u; i < actual_pages; i++) {
+        const size_t idx = order[i];
+        const size_t offset = idx * page_size + ((idx * 64u) % page_size);
+        uint64_t start = pal_now_ns();
+        uint64_t end = 0u;
+
+        acc += (uint64_t)view[offset];
+        end = pal_now_ns();
+        samples_ns[i] = (end >= start) ? (end - start) : 0u;
+        PAL_KEEP_INT(acc);
+    }
+    total_end = pal_now_ns();
+    *elapsed_ns = (total_end >= total_start) ? (total_end - total_start) : 0u;
+}
+
 lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t capacity,
                               size_t *out_count, pal_os_swap_result_t *out)
 {
@@ -527,11 +589,8 @@ lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t cap
     struct rusage ru_before = {0};
     struct rusage ru_after = {0};
     uint64_t swap_free_kib = 0u;
-    uint64_t limit_pages = 0u;
     uint64_t state = 0u;
-    uint64_t acc = 0u;
-    uint64_t total_start = 0u;
-    uint64_t total_end = 0u;
+    uint64_t elapsed_ns = 0u;
     size_t actual_pages = 0u;
     size_t base_size = 0u;
     size_t i = 0u;
@@ -556,32 +615,11 @@ lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t cap
     if (status != LB_STATUS_OK) {
         return status;
     }
-    if (page_size < 1024u) {
-        return LB_STATUS_UNSUPPORTED;
+    status =
+        pal_linux_swap_page_budget(swap_free_kib, page_size, max_pages, &actual_pages, &base_size);
+    if (status != LB_STATUS_OK) {
+        return status;
     }
-
-    /* Never use more than 25% of free swap or the automatic memory budget. */
-    if (swap_free_kib > (UINT64_MAX / 1024u)) {
-        limit_pages = UINT64_MAX / (uint64_t)page_size;
-    } else {
-        const uint64_t swap_bytes = (swap_free_kib / 4u) * 1024u;
-
-        limit_pages = swap_bytes / (uint64_t)page_size;
-    }
-    if (limit_pages > (pal_safe_max_mem_bytes(0u) / (uint64_t)page_size)) {
-        limit_pages = pal_safe_max_mem_bytes(0u) / (uint64_t)page_size;
-    }
-    if ((uint64_t)max_pages < limit_pages) {
-        limit_pages = (uint64_t)max_pages;
-    }
-    if (limit_pages == 0u) {
-        return LB_STATUS_UNSUPPORTED;
-    }
-    if (limit_pages > (uint64_t)(SIZE_MAX / page_size)) {
-        return LB_STATUS_UNSUPPORTED;
-    }
-    actual_pages = (size_t)limit_pages;
-    base_size = actual_pages * page_size;
 
     base = mmap(NULL, base_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) {
@@ -619,29 +657,13 @@ lb_status_t pal_os_swap_probe(size_t max_pages, uint64_t *samples_ns, size_t cap
         goto cleanup;
     }
 
-    {
-        const volatile unsigned char *view = base;
-
-        total_start = pal_now_ns();
-        for (i = 0u; i < actual_pages; i++) {
-            const size_t idx = order[i];
-            const size_t offset = idx * page_size + ((idx * 64u) % page_size);
-            uint64_t start = pal_now_ns();
-            uint64_t end = 0u;
-
-            acc += (uint64_t)view[offset];
-            end = pal_now_ns();
-            samples_ns[i] = (end >= start) ? (end - start) : 0u;
-            PAL_KEEP_INT(acc);
-        }
-        total_end = pal_now_ns();
-    }
+    pal_linux_swap_measure_faults(base, order, actual_pages, page_size, samples_ns, &elapsed_ns);
 
     if (getrusage(RUSAGE_SELF, &ru_after) != 0) {
         goto cleanup;
     }
 
-    out->elapsed_ns = (total_end >= total_start) ? (total_end - total_start) : 0u;
+    out->elapsed_ns = elapsed_ns;
     out->pages = (uint64_t)actual_pages;
     out->major_faults = (ru_after.ru_majflt >= ru_before.ru_majflt)
                             ? (uint64_t)(ru_after.ru_majflt - ru_before.ru_majflt)
