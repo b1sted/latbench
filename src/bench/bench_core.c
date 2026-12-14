@@ -528,6 +528,38 @@ static double core_mlp_sample(const lb_chase_node_t *const starts[], size_t chai
     return lb_bench_ns_per_op(begin, end, (uint64_t)accesses);
 }
 
+static void core_mlp_report_saturation(const lb_cfg_t *cfg, const double *throughput,
+                                       size_t chain_count, double peak)
+{
+    size_t saturated = 0u;
+    size_t chain_index = 0u;
+    bool saturated_found = false;
+
+    if (chain_count == 0u || !(peak > 0.0)) {
+        return;
+    }
+
+    tty_blank(cfg);
+    for (chain_index = 1u; chain_index < chain_count; chain_index++) {
+        if (throughput[chain_index] <
+            (throughput[chain_index - 1u] * (1.0 + (CORE_MLP_GAIN_MIN_PCT / 100.0)))) {
+            saturated = chain_index - 1u;
+            saturated_found = true;
+            break;
+        }
+    }
+
+    if (saturated_found) {
+        tty_header(cfg,
+                   "  Saturation: ~%zu chains (next step gains under %.0f%%, peak "
+                   "%.1f M accesses/s)",
+                   CORE_MLP_CHAINS[saturated], CORE_MLP_GAIN_MIN_PCT, peak);
+    } else {
+        tty_header(cfg, "  Saturation: not reached within %zu chains (peak %.1f M accesses/s)",
+                   CORE_MLP_CHAINS[chain_count - 1u], peak);
+    }
+}
+
 lb_status_t core_mlp_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -541,8 +573,6 @@ lb_status_t core_mlp_run(const lb_cfg_t *cfg)
     size_t arena_bytes = 0u;
     size_t node_count = 0u;
     size_t chain_index = 0u;
-    size_t saturated = 0u;
-    bool saturated_found = false;
     double peak = 0.0;
     uint64_t baseline = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
@@ -643,27 +673,7 @@ lb_status_t core_mlp_run(const lb_cfg_t *cfg)
         tty_json_printf(cfg, "],\"peak_m_accesses_per_s\":%.2f}\n", tty_json_finite(peak));
     }
 
-    if (chain_count > 0u && peak > 0.0) {
-        tty_blank(cfg);
-        for (chain_index = 1u; chain_index < chain_count; chain_index++) {
-            if (throughput[chain_index] <
-                (throughput[chain_index - 1u] * (1.0 + (CORE_MLP_GAIN_MIN_PCT / 100.0)))) {
-                saturated = chain_index - 1u;
-                saturated_found = true;
-                break;
-            }
-        }
-
-        if (saturated_found) {
-            tty_header(cfg,
-                       "  Saturation: ~%zu chains (next step gains under %.0f%%, peak "
-                       "%.1f M accesses/s)",
-                       CORE_MLP_CHAINS[saturated], CORE_MLP_GAIN_MIN_PCT, peak);
-        } else {
-            tty_header(cfg, "  Saturation: not reached within %zu chains (peak %.1f M accesses/s)",
-                       CORE_MLP_CHAINS[chain_count - 1u], peak);
-        }
-    }
+    core_mlp_report_saturation(cfg, throughput, chain_count, peak);
 
     tty_blank(cfg);
     lb_bench_canary_finish(cfg, baseline, true);
@@ -1223,6 +1233,78 @@ static void core_op_report(const lb_cfg_t *cfg, const char *name, const char *cs
     }
 }
 
+typedef enum lb_core_op_kind_t {
+    LB_CORE_OP_KIND_IMUL = 0,
+    LB_CORE_OP_KIND_IDIV = 1,
+    LB_CORE_OP_KIND_FDIV = 2,
+    LB_CORE_OP_KIND_FSQRT = 3
+} lb_core_op_kind_t;
+
+static double core_op_measure_repeats(lb_core_op_kind_t kind, uint32_t mul, uint32_t div,
+                                      uint32_t high_bit, double fdiv, uint64_t iters,
+                                      size_t repeats, double *samples)
+{
+    size_t repeat = 0u;
+
+    switch (kind) {
+    case LB_CORE_OP_KIND_IMUL: {
+        const uint64_t ops = iters * UINT64_C(8);
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_op_imul_loop(mul, iters);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+        }
+        break;
+    }
+    case LB_CORE_OP_KIND_IDIV: {
+        const uint64_t ops = iters * UINT64_C(8);
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_op_idiv_loop(div, high_bit, iters);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+        }
+        break;
+    }
+    case LB_CORE_OP_KIND_FDIV: {
+        const uint64_t ops = iters * UINT64_C(8);
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_op_fdiv_loop(fdiv, iters);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+        }
+        break;
+    }
+    case LB_CORE_OP_KIND_FSQRT: {
+        const uint64_t ops = iters * (uint64_t)CORE_OP_FSQRT_UNROLL;
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_op_fsqrt_loop(iters);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+        }
+        break;
+    }
+    default:
+        return 0.0;
+    }
+    return stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+}
+
 lb_status_t core_op_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -1297,57 +1379,25 @@ lb_status_t core_op_run(const lb_cfg_t *cfg)
     core_op_report(cfg, "load-to-use (L1)", "load_l1", load_ns, freq_ghz);
 
     (void)core_op_imul_loop(mul, (fast_iters / UINT64_C(8)) / UINT64_C(10));
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        const uint64_t iters = fast_iters / UINT64_C(8);
-        const uint64_t begin = pal_now_ns();
-        const uint64_t sink = core_op_imul_loop(mul, iters);
-        const uint64_t end = pal_now_ns();
-
-        g_core_sink = sink;
-        samples[repeat] = lb_bench_ns_per_op(begin, end, iters * UINT64_C(8));
-    }
-    imul_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    imul_ns = core_op_measure_repeats(LB_CORE_OP_KIND_IMUL, mul, div, high_bit, fdiv,
+                                      fast_iters / UINT64_C(8), repeats, samples);
     core_op_report(cfg, "imul (u32)", "imul_u32", imul_ns, freq_ghz);
 
     (void)core_op_idiv_loop(div, high_bit, (slow_iters / UINT64_C(8)) / UINT64_C(10));
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        const uint64_t iters = slow_iters / UINT64_C(8);
-        const uint64_t begin = pal_now_ns();
-        const uint64_t sink = core_op_idiv_loop(div, high_bit, iters);
-        const uint64_t end = pal_now_ns();
-
-        g_core_sink = sink;
-        samples[repeat] = lb_bench_ns_per_op(begin, end, iters * UINT64_C(8));
-    }
-    idiv_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    idiv_ns = core_op_measure_repeats(LB_CORE_OP_KIND_IDIV, mul, div, high_bit, fdiv,
+                                      slow_iters / UINT64_C(8), repeats, samples);
     core_op_report(cfg, "idiv (u32)", "idiv_u32", idiv_ns, freq_ghz);
 
     (void)core_op_fdiv_loop(fdiv, (slow_iters / UINT64_C(8)) / UINT64_C(10));
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        const uint64_t iters = slow_iters / UINT64_C(8);
-        const uint64_t begin = pal_now_ns();
-        const uint64_t sink = core_op_fdiv_loop(fdiv, iters);
-        const uint64_t end = pal_now_ns();
-
-        g_core_sink = sink;
-        samples[repeat] = lb_bench_ns_per_op(begin, end, iters * UINT64_C(8));
-    }
-    fdiv_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    fdiv_ns = core_op_measure_repeats(LB_CORE_OP_KIND_FDIV, mul, div, high_bit, fdiv,
+                                      slow_iters / UINT64_C(8), repeats, samples);
     core_op_report(cfg, "fdiv (f64)", "fdiv_f64", fdiv_ns, freq_ghz);
 
     /* cppcheck-suppress knownConditionTrueFalse */
     if (pal_fsqrt_supported()) {
         (void)core_op_fsqrt_loop((slow_iters / CORE_OP_FSQRT_UNROLL) / UINT64_C(10));
-        for (repeat = 0u; repeat < repeats; repeat++) {
-            const uint64_t iters = slow_iters / CORE_OP_FSQRT_UNROLL;
-            const uint64_t begin = pal_now_ns();
-            const uint64_t sink = core_op_fsqrt_loop(iters);
-            const uint64_t end = pal_now_ns();
-
-            g_core_sink = sink;
-            samples[repeat] = lb_bench_ns_per_op(begin, end, iters * CORE_OP_FSQRT_UNROLL);
-        }
-        fsqrt_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+        fsqrt_ns = core_op_measure_repeats(LB_CORE_OP_KIND_FSQRT, mul, div, high_bit, fdiv,
+                                           slow_iters / CORE_OP_FSQRT_UNROLL, repeats, samples);
         core_op_report(cfg, "fsqrt (f64)", "fsqrt_f64", fsqrt_ns, freq_ghz);
     } else {
         tty_header(cfg, "  %-20s %10s %10s", "fsqrt (f64)", "unsupported", "n/a");
@@ -1435,13 +1485,83 @@ static PAL_NOINLINE uint64_t core_rob_walk(const lb_chase_node_t *start_a,
     return g_core_sink;
 }
 
+static double core_rob_early_median(const size_t *ops, const double *ns_per_pair, size_t count,
+                                    size_t start_idx, bool *ok_out)
+{
+    double early[3] = {0.0, 0.0, 0.0};
+    size_t early_count = 0u;
+    size_t i = 0u;
+
+    if (ok_out != NULL) {
+        *ok_out = false;
+    }
+    for (i = start_idx; i < count && ops[i] <= 96u && early_count < 3u; i++) {
+        if (ns_per_pair[i] > 0.0) {
+            early[early_count] = ns_per_pair[i];
+            early_count++;
+        }
+    }
+    if (early_count == 0u) {
+        return 0.0;
+    }
+
+    for (i = 1u; i < early_count; i++) {
+        const double value = early[i];
+        size_t j = i;
+
+        while (j > 0u && early[j - 1u] > value) {
+            early[j] = early[j - 1u];
+            j--;
+        }
+        early[j] = value;
+    }
+    if (ok_out != NULL) {
+        *ok_out = true;
+    }
+    return early[early_count / 2u];
+}
+
+static bool core_rob_is_sustained_cliff(const double *ns_per_pair, size_t count, size_t index,
+                                        double base_ns)
+{
+    double prev = 0.0;
+    double cur = 0.0;
+    double next = 0.0;
+    size_t tail = 0u;
+
+    if (ns_per_pair == NULL || index == 0u || (index + 1u) >= count) {
+        return false;
+    }
+    prev = ns_per_pair[index - 1u];
+    cur = ns_per_pair[index];
+    next = ns_per_pair[index + 1u];
+    if (prev <= 0.0) {
+        return false;
+    }
+    /*
+     * A real ROB cliff is a sharp, sustained step: every reference curve
+     * rises by at least 1.45x from the previous point and 1.60x from the
+     * plateau, and the whole tail stays at least 1.45x above the plateau.
+     * Softer 1.35x-1.40x slopes on cloud VMs are noise, not a ROB exit.
+     */
+    if (!(prev <= (base_ns * 1.45) && cur >= (prev * 1.45) && cur >= (base_ns * 1.60) &&
+          next >= (base_ns * 1.45))) {
+        return false;
+    }
+    for (tail = index + 2u; tail < count; tail++) {
+        if (ns_per_pair[tail] < (base_ns * 1.45)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count, size_t *rob_out)
 {
     double base_ns = 0.0;
-    double early[3] = {0.0, 0.0, 0.0};
-    size_t early_count = 0u;
     size_t start_idx = 0u;
     size_t i = 0u;
+    bool early_ok = false;
 
     if (rob_out != NULL) {
         *rob_out = 0u;
@@ -1458,41 +1578,10 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
      * and make a later 1.35x-1.40x slope look like a 1.6x cliff.
      */
     start_idx = (ops[0] < 32u) ? 1u : 0u;
-    for (i = start_idx; i < count && ops[i] <= 96u && early_count < 3u; i++) {
-        if (ns_per_pair[i] > 0.0) {
-            early[early_count] = ns_per_pair[i];
-            early_count++;
-        }
-    }
-    if (early_count == 0u) {
+    base_ns = core_rob_early_median(ops, ns_per_pair, count, start_idx, &early_ok);
+    if (!early_ok) {
         return false;
     }
-    if (early_count == 2u && early[1] < early[0]) {
-        const double swap = early[0];
-
-        early[0] = early[1];
-        early[1] = swap;
-    } else if (early_count == 3u) {
-        if (early[1] < early[0]) {
-            const double swap = early[0];
-
-            early[0] = early[1];
-            early[1] = swap;
-        }
-        if (early[2] < early[1]) {
-            const double swap = early[1];
-
-            early[1] = early[2];
-            early[2] = swap;
-        }
-        if (early[1] < early[0]) {
-            const double swap = early[0];
-
-            early[0] = early[1];
-            early[1] = swap;
-        }
-    }
-    base_ns = early[early_count / 2u];
     /*
      * Two independent cache-resident hits (< 20 ns/pair) cannot expose a ROB
      * stall on DRAM misses; reject cache-level cliffs early.
@@ -1502,39 +1591,81 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
     }
 
     for (i = start_idx + 1u; (i + 1u) < count; i++) {
-        const double prev = ns_per_pair[i - 1u];
-        const double cur = ns_per_pair[i];
-        const double next = ns_per_pair[i + 1u];
-
-        if (prev <= 0.0) {
-            continue;
-        }
-        /*
-         * A real ROB cliff is a sharp, sustained step: every reference curve
-         * rises by at least 1.45x from the previous point and 1.60x from the
-         * plateau, and the whole tail stays at least 1.45x above the plateau.
-         * Softer 1.35x-1.40x slopes on cloud VMs are noise, not a ROB exit.
-         */
-        if (prev <= (base_ns * 1.45) && cur >= (prev * 1.45) && cur >= (base_ns * 1.60) &&
-            next >= (base_ns * 1.45)) {
-            bool sustained = true;
-            size_t tail = 0u;
-
-            for (tail = i + 2u; tail < count; tail++) {
-                if (ns_per_pair[tail] < (base_ns * 1.45)) {
-                    sustained = false;
-                    break;
-                }
+        if (core_rob_is_sustained_cliff(ns_per_pair, count, i, base_ns)) {
+            if (rob_out != NULL) {
+                *rob_out = ops[i];
             }
-            if (sustained) {
-                if (rob_out != NULL) {
-                    *rob_out = ops[i];
-                }
-                return true;
-            }
+            return true;
         }
     }
     return false;
+}
+
+static void core_rob_report_and_quality(const lb_cfg_t *cfg, const size_t *ops, const double *lat,
+                                        size_t arena_bytes, uint64_t baseline)
+{
+    size_t rob_est = 0u;
+    size_t point = 0u;
+    bool detected = false;
+    double drift = 0.0;
+
+    for (point = 0u; point < CORE_ROB_POINTS; point++) {
+        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
+        const double delta_pct = (lat[0] > 0.0) ? (((lat[point] - lat[0]) / lat[0]) * 100.0) : 0.0;
+
+        tty_header(cfg, "  %9zu %12.2f %9.1f%%", fillers, lat[point], delta_pct);
+        tty_csv_row(cfg, "core,rob,%zu,%.2f,%.2f", fillers, lat[point], delta_pct);
+    }
+
+    detected = core_rob_detect(ops, lat, CORE_ROB_POINTS, &rob_est);
+    tty_blank(cfg);
+    if (detected && rob_est <= (size_t)UINT32_MAX) {
+        lb_passport_mutable()->rob_entries = (uint32_t)rob_est;
+        tty_header(cfg, "  ROB threshold: ~%zu entries", rob_est);
+        tty_csv_row(cfg, "core,rob,threshold,%zu,entries", rob_est);
+    } else {
+        lb_passport_mutable()->rob_entries = 0u;
+        tty_header(cfg, "  ROB threshold: not detected (in-order or beyond %zu)",
+                   ops[CORE_ROB_POINTS - 1u]);
+        tty_csv_row(cfg, "core,rob,threshold,0,entries");
+    }
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"core\",\"subtest\":\"rob\",\"threshold_entries\":%zu,"
+                    "\"points\":[",
+                    detected ? rob_est : 0u);
+    for (point = 0u; point < CORE_ROB_POINTS; point++) {
+        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
+        tty_json_printf(cfg, "%s{\"fillers\":%zu,\"ns_per_pair\":%.2f}", (point == 0u) ? "" : ",",
+                        fillers, tty_json_finite(lat[point]));
+    }
+    tty_json_printf(cfg, "]}\n");
+
+    tty_blank(cfg);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    {
+        lb_passport_t *passport = lb_passport_mutable();
+        const uint64_t l3_hint = pal_l3_cache_bytes_hint(cfg->cpu_id);
+
+        if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &passport->quality.rob)) {
+            if (l3_hint == 0u && lat[0] > 0.0 && lat[0] < 20.0) {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_BELOW_L3,
+                                        "pair_lat_below_20ns");
+            } else if (!detected) {
+                if (pal_is_virtualized()) {
+                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
+                                            "virtualized_noise");
+                } else {
+                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
+                                            "no_rob_cliff");
+                }
+            } else if (drift < -10.0) {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_NOISY, "dvfs_drift");
+            } else {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_OK, "measured");
+            }
+        }
+    }
 }
 
 lb_status_t core_rob_run(const lb_cfg_t *cfg)
@@ -1549,10 +1680,7 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
     size_t half = 0u;
     uint64_t pairs = 0u;
     size_t repeats = 0u;
-    size_t rob_est = 0u;
-    bool detected = false;
     uint64_t baseline = 0u;
-    double drift = 0.0;
     size_t point = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -1669,63 +1797,7 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
         lat[point] = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
     }
 
-    for (point = 0u; point < CORE_ROB_POINTS; point++) {
-        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
-        const double delta_pct = (lat[0] > 0.0) ? (((lat[point] - lat[0]) / lat[0]) * 100.0) : 0.0;
-
-        tty_header(cfg, "  %9zu %12.2f %9.1f%%", fillers, lat[point], delta_pct);
-        tty_csv_row(cfg, "core,rob,%zu,%.2f,%.2f", fillers, lat[point], delta_pct);
-    }
-
-    detected = core_rob_detect(ops_grid, lat, CORE_ROB_POINTS, &rob_est);
-    tty_blank(cfg);
-    if (detected && rob_est <= (size_t)UINT32_MAX) {
-        lb_passport_mutable()->rob_entries = (uint32_t)rob_est;
-        tty_header(cfg, "  ROB threshold: ~%zu entries", rob_est);
-        tty_csv_row(cfg, "core,rob,threshold,%zu,entries", rob_est);
-    } else {
-        lb_passport_mutable()->rob_entries = 0u;
-        tty_header(cfg, "  ROB threshold: not detected (in-order or beyond %zu)",
-                   ops_grid[CORE_ROB_POINTS - 1u]);
-        tty_csv_row(cfg, "core,rob,threshold,0,entries");
-    }
-
-    tty_json_printf(cfg,
-                    "{\"module\":\"core\",\"subtest\":\"rob\",\"threshold_entries\":%zu,"
-                    "\"points\":[",
-                    detected ? rob_est : 0u);
-    for (point = 0u; point < CORE_ROB_POINTS; point++) {
-        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
-        tty_json_printf(cfg, "%s{\"fillers\":%zu,\"ns_per_pair\":%.2f}", (point == 0u) ? "" : ",",
-                        fillers, tty_json_finite(lat[point]));
-    }
-    tty_json_printf(cfg, "]}\n");
-
-    tty_blank(cfg);
-    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    {
-        lb_passport_t *passport = lb_passport_mutable();
-        const uint64_t l3_hint = pal_l3_cache_bytes_hint(cfg->cpu_id);
-
-        if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &passport->quality.rob)) {
-            if (l3_hint == 0u && lat[0] > 0.0 && lat[0] < 20.0) {
-                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_BELOW_L3,
-                                        "pair_lat_below_20ns");
-            } else if (!detected) {
-                if (pal_is_virtualized()) {
-                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
-                                            "virtualized_noise");
-                } else {
-                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
-                                            "no_rob_cliff");
-                }
-            } else if (drift < -10.0) {
-                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_NOISY, "dvfs_drift");
-            } else {
-                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_OK, "measured");
-            }
-        }
-    }
+    core_rob_report_and_quality(cfg, ops_grid, lat, arena_bytes, baseline);
     status = LB_STATUS_OK;
 
 cleanup:
