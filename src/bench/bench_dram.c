@@ -1007,11 +1007,100 @@ static lb_status_t dram_lat_measure(const pal_mem_t *arena, size_t *order, size_
     return LB_STATUS_OK;
 }
 
+static lb_status_t dram_lat_run_thp(size_t arena_bytes, size_t *order, size_t node_count,
+                                    uint64_t accesses, uint64_t warmup, size_t repeats,
+                                    double *thp_ns, bool *thp_ok, const char **thp_note)
+{
+    double thp_samples[DRAM_LAT_REPEATS] = {0.0};
+    pal_mem_t *arena = NULL;
+    lb_thp_mode_t thp_mode = LB_THP_UNSUPPORTED;
+    lb_status_t status = LB_STATUS_OK;
+
+    *thp_ns = 0.0;
+    *thp_ok = false;
+    *thp_note = "unsupported";
+
+    /* Pass 1: THP arena, a clean DRAM latency without page walks. */
+    thp_mode = pal_thp_mode();
+    if (thp_mode == LB_THP_UNSUPPORTED || thp_mode == LB_THP_NEVER) {
+        *thp_note = (thp_mode == LB_THP_NEVER) ? "unsupported (sysfs: never)" : "unsupported";
+        return LB_STATUS_OK;
+    }
+    if (arena_bytes < DRAM_LAT_THP_MIN_BYTES) {
+        *thp_note = "unsupported (arena < 2 MiB)";
+        return LB_STATUS_OK;
+    }
+    arena = pal_mem_alloc(arena_bytes, PAL_MEM_THP);
+    if (arena == NULL) {
+        *thp_note = "unsupported";
+        return LB_STATUS_OK;
+    }
+    if (!pal_mem_is_thp(arena)) {
+        /* malloc fallback or a rejected madvise: do not fake a THP result. */
+        pal_mem_free(arena);
+        *thp_note = "unsupported";
+        return LB_STATUS_OK;
+    }
+    status = dram_lat_measure(arena, order, node_count, accesses, warmup, repeats,
+                              UINT64_C(0x9e3779b97f4a7c15), thp_samples);
+    /* Free before the second pass to avoid doubling peak RAM. */
+    pal_mem_free(arena);
+    if (status != LB_STATUS_OK) {
+        return status;
+    }
+    *thp_ns = stats_percentile(thp_samples, repeats, STATS_NOISE_PERCENTILE);
+    *thp_ok = true;
+    return LB_STATUS_OK;
+}
+
+static void dram_lat_report_and_quality(const lb_cfg_t *cfg, size_t arena_bytes, bool thp_ok,
+                                        double thp_ns, const char *thp_note, double no_thp_ns,
+                                        uint64_t baseline)
+{
+    double delta_ns = 0.0;
+    double drift = 0.0;
+
+    tty_blank(cfg);
+    tty_header(cfg, "  %-16s %14s", "Mode", "ns/access");
+    tty_csv_row(cfg, "dram,lat,mode,ns_per_access");
+    if (thp_ok) {
+        tty_header(cfg, "  %-16s %14.2f", "THP", thp_ns);
+        tty_csv_row(cfg, "dram,lat,thp,%.2f", thp_ns);
+    } else {
+        tty_header(cfg, "  %-16s %14s", "THP", thp_note);
+        tty_csv_row(cfg, "dram,lat,thp,unsupported");
+    }
+    tty_header(cfg, "  %-16s %14.2f", "no-thp", no_thp_ns);
+    tty_csv_row(cfg, "dram,lat,no-thp,%.2f", no_thp_ns);
+    if (thp_ok) {
+        delta_ns = no_thp_ns - thp_ns;
+        const double delta_pct = (thp_ns > 0.0) ? ((delta_ns / thp_ns) * 100.0) : 0.0;
+
+        tty_header(cfg, "  %-16s %+14.2f (%+.1f%%)", "page walk delta", delta_ns, delta_pct);
+        tty_csv_row(cfg, "dram,lat,walk_delta,%.2f", delta_ns);
+    }
+
+    lb_passport_mutable()->ram_ns = thp_ok ? thp_ns : no_thp_ns;
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"dram\",\"subtest\":\"lat\",\"thp_supported\":%s,"
+                    "\"thp_ns\":%.2f,\"no_thp_ns\":%.2f,\"walk_delta_ns\":%.2f}\n",
+                    thp_ok ? "true" : "false", tty_json_finite(thp_ns), tty_json_finite(no_thp_ns),
+                    tty_json_finite(delta_ns));
+
+    tty_blank(cfg);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.ram)) {
+        lb_passport_set_quality(&lb_passport_mutable()->quality.ram,
+                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
+                                (drift < -10.0) ? "dvfs_drift" : "measured");
+    }
+}
+
 lb_status_t dram_lat_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
     size_t *order = NULL;
-    double thp_samples[DRAM_LAT_REPEATS] = {0.0};
     double no_thp_samples[DRAM_LAT_REPEATS] = {0.0};
     size_t page_size = 0u;
     size_t arena_bytes = 0u;
@@ -1021,14 +1110,10 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     uint64_t warmup = 0u;
     size_t repeats = 0u;
     uint64_t baseline = 0u;
-    double drift = 0.0;
     uint32_t dram_scale = LB_BENCH_DEFAULT_DRAM_SCALE;
     double thp_ns = 0.0;
     double no_thp_ns = 0.0;
-    double delta_ns = 0.0;
-    double delta_pct = 0.0;
     bool thp_ok = false;
-    lb_thp_mode_t thp_mode = LB_THP_UNSUPPORTED;
     const char *thp_note = "unsupported";
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -1085,33 +1170,10 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
 
     baseline = stats_canary_baseline(LB_BENCH_CANARY_MS);
 
-    /* Pass 1: THP arena, a clean DRAM latency without page walks. */
-    thp_mode = pal_thp_mode();
-    if (thp_mode == LB_THP_UNSUPPORTED || thp_mode == LB_THP_NEVER) {
-        thp_note = (thp_mode == LB_THP_NEVER) ? "unsupported (sysfs: never)" : "unsupported";
-    } else if (arena_bytes < DRAM_LAT_THP_MIN_BYTES) {
-        thp_note = "unsupported (arena < 2 MiB)";
-    } else {
-        arena = pal_mem_alloc(arena_bytes, PAL_MEM_THP);
-        if (arena == NULL) {
-            thp_note = "unsupported";
-        } else if (!pal_mem_is_thp(arena)) {
-            /* malloc fallback or a rejected madvise: do not fake a THP result. */
-            pal_mem_free(arena);
-            arena = NULL;
-            thp_note = "unsupported";
-        } else {
-            status = dram_lat_measure(arena, order, node_count, effective_accesses, warmup, repeats,
-                                      UINT64_C(0x9e3779b97f4a7c15), thp_samples);
-            if (status != LB_STATUS_OK) {
-                goto cleanup;
-            }
-            thp_ns = stats_percentile(thp_samples, repeats, STATS_NOISE_PERCENTILE);
-            thp_ok = true;
-            /* Free before the second pass to avoid doubling peak RAM. */
-            pal_mem_free(arena);
-            arena = NULL;
-        }
+    status = dram_lat_run_thp(arena_bytes, order, node_count, effective_accesses, warmup, repeats,
+                              &thp_ns, &thp_ok, &thp_note);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
 
     /* Pass 2: 4 KiB pages, DRAM latency plus a TLB page-walk penalty. */
@@ -1129,40 +1191,7 @@ lb_status_t dram_lat_run(const lb_cfg_t *cfg)
     pal_mem_free(arena);
     arena = NULL;
 
-    tty_blank(cfg);
-    tty_header(cfg, "  %-16s %14s", "Mode", "ns/access");
-    tty_csv_row(cfg, "dram,lat,mode,ns_per_access");
-    if (thp_ok) {
-        tty_header(cfg, "  %-16s %14.2f", "THP", thp_ns);
-        tty_csv_row(cfg, "dram,lat,thp,%.2f", thp_ns);
-    } else {
-        tty_header(cfg, "  %-16s %14s", "THP", thp_note);
-        tty_csv_row(cfg, "dram,lat,thp,unsupported");
-    }
-    tty_header(cfg, "  %-16s %14.2f", "no-thp", no_thp_ns);
-    tty_csv_row(cfg, "dram,lat,no-thp,%.2f", no_thp_ns);
-    if (thp_ok) {
-        delta_ns = no_thp_ns - thp_ns;
-        delta_pct = (thp_ns > 0.0) ? ((delta_ns / thp_ns) * 100.0) : 0.0;
-        tty_header(cfg, "  %-16s %+14.2f (%+.1f%%)", "page walk delta", delta_ns, delta_pct);
-        tty_csv_row(cfg, "dram,lat,walk_delta,%.2f", delta_ns);
-    }
-
-    lb_passport_mutable()->ram_ns = thp_ok ? thp_ns : no_thp_ns;
-
-    tty_json_printf(cfg,
-                    "{\"module\":\"dram\",\"subtest\":\"lat\",\"thp_supported\":%s,"
-                    "\"thp_ns\":%.2f,\"no_thp_ns\":%.2f,\"walk_delta_ns\":%.2f}\n",
-                    thp_ok ? "true" : "false", tty_json_finite(thp_ns), tty_json_finite(no_thp_ns),
-                    tty_json_finite(delta_ns));
-
-    tty_blank(cfg);
-    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &lb_passport_mutable()->quality.ram)) {
-        lb_passport_set_quality(&lb_passport_mutable()->quality.ram,
-                                (drift < -10.0) ? LB_QUALITY_NOISY : LB_QUALITY_OK,
-                                (drift < -10.0) ? "dvfs_drift" : "measured");
-    }
+    dram_lat_report_and_quality(cfg, arena_bytes, thp_ok, thp_ns, thp_note, no_thp_ns, baseline);
     status = LB_STATUS_OK;
 
 cleanup:
