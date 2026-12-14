@@ -1015,50 +1015,25 @@ cleanup:
     return status;
 }
 
-static lb_status_t pal_ipc_msg_pipe(uint32_t round_trips, size_t bytes, uint64_t *elapsed_ns,
-                                    uint64_t *messages)
+static bool pal_ipc_msg_make_pair(bool use_socketpair, int pair[2])
 {
-    int request[2] = {-1, -1};
-    int response[2] = {-1, -1};
-    lb_status_t status = LB_STATUS_ERROR;
-
-    if (pipe(request) != 0) {
-        goto cleanup;
+    if (use_socketpair) {
+        return socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0;
     }
-    if (pipe(response) != 0) {
-        goto cleanup;
-    }
-    status = pal_ipc_msg_run(round_trips, bytes, request[0], request[1], response[0], response[1],
-                             elapsed_ns, messages);
-    return status;
-
-cleanup:
-    if (request[0] >= 0) {
-        (void)close(request[0]);
-    }
-    if (request[1] >= 0) {
-        (void)close(request[1]);
-    }
-    if (response[0] >= 0) {
-        (void)close(response[0]);
-    }
-    if (response[1] >= 0) {
-        (void)close(response[1]);
-    }
-    return status;
+    return pipe(pair) == 0;
 }
 
-static lb_status_t pal_ipc_msg_socketpair(uint32_t round_trips, size_t bytes, uint64_t *elapsed_ns,
-                                          uint64_t *messages)
+static lb_status_t pal_ipc_msg_pair(bool use_socketpair, uint32_t round_trips, size_t bytes,
+                                    uint64_t *elapsed_ns, uint64_t *messages)
 {
     int request[2] = {-1, -1};
     int response[2] = {-1, -1};
     lb_status_t status = LB_STATUS_ERROR;
 
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, request) != 0) {
+    if (!pal_ipc_msg_make_pair(use_socketpair, request)) {
         goto cleanup;
     }
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, response) != 0) {
+    if (!pal_ipc_msg_make_pair(use_socketpair, response)) {
         goto cleanup;
     }
     status = pal_ipc_msg_run(round_trips, bytes, request[0], request[1], response[0], response[1],
@@ -1344,11 +1319,11 @@ lb_status_t pal_ipc_msg(uint32_t round_trips, pal_ipc_msg_result_t *out)
 
             entry->bytes = (uint64_t)pal_ipc_msg_size_bytes(size_index);
             if (channel == (uint32_t)LB_IPC_MSG_CHANNEL_PIPE) {
-                status =
-                    pal_ipc_msg_pipe(round_trips, (size_t)entry->bytes, &elapsed_ns, &messages);
+                status = pal_ipc_msg_pair(false, round_trips, (size_t)entry->bytes, &elapsed_ns,
+                                          &messages);
             } else if (channel == (uint32_t)LB_IPC_MSG_CHANNEL_SOCKETPAIR) {
-                status = pal_ipc_msg_socketpair(round_trips, (size_t)entry->bytes, &elapsed_ns,
-                                                &messages);
+                status = pal_ipc_msg_pair(true, round_trips, (size_t)entry->bytes, &elapsed_ns,
+                                          &messages);
             } else if (channel == (uint32_t)LB_IPC_MSG_CHANNEL_SHM) {
                 if (!out->shm_skipped) {
                     status =
@@ -1752,6 +1727,82 @@ lb_status_t pal_io_probe_dir(const char *dir_opt, pal_io_dir_info_t *out)
     return LB_STATUS_OK;
 }
 
+static lb_status_t pal_io_run_direct_pass(const char *path, int cached_fd, uint32_t samples,
+                                          uint64_t file_bytes, uint8_t *read_buf, uint64_t *state,
+                                          uint64_t *direct_samples_ns, int *direct_fd,
+                                          bool *direct_supported)
+{
+    uint32_t i = 0u;
+
+#if defined(__linux__)
+    (void)cached_fd;
+    *direct_fd = open(path, O_RDONLY | O_DIRECT);
+    if (*direct_fd < 0) {
+        if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
+            *direct_supported = false;
+            return LB_STATUS_OK;
+        }
+        return LB_STATUS_IO;
+    }
+    *direct_supported = true;
+#elif defined(__APPLE__)
+    (void)path;
+    *direct_fd = cached_fd;
+    *direct_supported = true;
+#else
+    (void)path;
+    (void)cached_fd;
+    *direct_fd = -1;
+    *direct_supported = false;
+#endif
+
+    if (!*direct_supported) {
+        return LB_STATUS_OK;
+    }
+
+    for (i = 0u; i < samples; i++) {
+        const uint64_t offset = pal_io_random_offset(state, file_bytes);
+        const uint64_t start = pal_now_ns();
+        const ssize_t count = pread(*direct_fd, read_buf, PAL_IPC_MSG_ALIGN, (off_t)offset);
+        const uint64_t end = pal_now_ns();
+
+        if (count != (ssize_t)PAL_IPC_MSG_ALIGN) {
+            if (count < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
+                *direct_supported = false;
+                return LB_STATUS_OK;
+            }
+            return LB_STATUS_IO;
+        }
+        direct_samples_ns[i] = (end >= start) ? (end - start) : 0u;
+        PAL_BARRIER();
+    }
+    return LB_STATUS_OK;
+}
+
+static lb_status_t pal_io_run_cached_pass(int fd, uint32_t samples, uint64_t file_bytes,
+                                          uint8_t *fill_buf, uint8_t *read_buf, uint64_t *state,
+                                          uint64_t *cached_samples_ns)
+{
+    uint32_t i = 0u;
+
+    if (!pal_io_warmup(fd, file_bytes, fill_buf, PAL_IO_FILL_CHUNK_BYTES)) {
+        return LB_STATUS_IO;
+    }
+    for (i = 0u; i < samples; i++) {
+        const uint64_t offset = pal_io_random_offset(state, file_bytes);
+        const uint64_t start = pal_now_ns();
+        const ssize_t count = pread(fd, read_buf, PAL_IPC_MSG_ALIGN, (off_t)offset);
+        const uint64_t end = pal_now_ns();
+
+        if (count != (ssize_t)PAL_IPC_MSG_ALIGN) {
+            return LB_STATUS_IO;
+        }
+        cached_samples_ns[i] = (end >= start) ? (end - start) : 0u;
+        PAL_BARRIER();
+    }
+    return LB_STATUS_OK;
+}
+
 lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *direct_samples_ns,
                               uint64_t *cached_samples_ns, size_t capacity,
                               pal_io_read_result_t *out)
@@ -1763,7 +1814,6 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
     uint8_t *read_buf = NULL;
     uint64_t file_bytes = 0u;
     uint64_t state = 0u;
-    uint32_t i = 0u;
     int fd = -1;
     int direct_fd = -1;
     bool direct_supported = false;
@@ -1825,47 +1875,13 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
 
-#if defined(__linux__)
-    direct_fd = open(path, O_RDONLY | O_DIRECT);
-    if (direct_fd < 0) {
-        if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
-            direct_supported = false;
-        } else {
-            status = LB_STATUS_IO;
-            goto cleanup;
-        }
-    } else {
-        direct_supported = true;
+    status = pal_io_run_direct_pass(path, fd, samples, file_bytes, read_buf, &state,
+                                    direct_samples_ns, &direct_fd, &direct_supported);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
-#elif defined(__APPLE__)
-    direct_fd = fd;
-    direct_supported = true;
-#else
-    direct_supported = false;
-#endif
-
     if (direct_supported) {
-        for (i = 0u; i < samples; i++) {
-            const uint64_t offset = pal_io_random_offset(&state, file_bytes);
-            const uint64_t start = pal_now_ns();
-            const ssize_t count = pread(direct_fd, read_buf, PAL_IPC_MSG_ALIGN, (off_t)offset);
-            const uint64_t end = pal_now_ns();
-
-            if (count != (ssize_t)PAL_IPC_MSG_ALIGN) {
-                if (count < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
-                    direct_supported = false;
-                } else {
-                    status = LB_STATUS_IO;
-                    goto cleanup;
-                }
-                break;
-            }
-            direct_samples_ns[i] = (end >= start) ? (end - start) : 0u;
-            PAL_BARRIER();
-        }
-        if (direct_supported) {
-            result.direct_count = (size_t)samples;
-        }
+        result.direct_count = (size_t)samples;
     }
 
 #if defined(__APPLE__)
@@ -1880,23 +1896,10 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
     }
 #endif
 
-    if (!pal_io_warmup(fd, file_bytes, fill_buf, PAL_IO_FILL_CHUNK_BYTES)) {
-        status = LB_STATUS_IO;
+    status = pal_io_run_cached_pass(fd, samples, file_bytes, fill_buf, read_buf, &state,
+                                    cached_samples_ns);
+    if (status != LB_STATUS_OK) {
         goto cleanup;
-    }
-
-    for (i = 0u; i < samples; i++) {
-        const uint64_t offset = pal_io_random_offset(&state, file_bytes);
-        const uint64_t start = pal_now_ns();
-        const ssize_t count = pread(fd, read_buf, PAL_IPC_MSG_ALIGN, (off_t)offset);
-        const uint64_t end = pal_now_ns();
-
-        if (count != (ssize_t)PAL_IPC_MSG_ALIGN) {
-            status = LB_STATUS_IO;
-            goto cleanup;
-        }
-        cached_samples_ns[i] = (end >= start) ? (end - start) : 0u;
-        PAL_BARRIER();
     }
 
     result.file_bytes = file_bytes;
@@ -1926,6 +1929,48 @@ static int pal_io_datasync(int fd)
 #else
     return fdatasync(fd);
 #endif
+}
+
+static lb_status_t pal_io_timed_pwrite_and_sync(int fd, uint8_t *write_buf, uint64_t *state,
+                                                uint64_t *pwrite_samples_ns, size_t pwrite_capacity,
+                                                uint32_t *pwrite_count, bool use_datasync,
+                                                uint64_t *sync_samples_ns, size_t sync_capacity,
+                                                uint32_t *sync_count, bool *datasync_enabled)
+{
+    uint64_t write_begin = 0u;
+    uint64_t write_end = 0u;
+    uint64_t begin = 0u;
+    uint64_t end = 0u;
+    int rc = 0;
+
+    pal_io_fill_nonzero(write_buf, PAL_IPC_MSG_ALIGN, state);
+    write_begin = pal_now_ns();
+    if (!pal_io_pwrite_all(fd, write_buf, PAL_IPC_MSG_ALIGN, (off_t)0)) {
+        return LB_STATUS_IO;
+    }
+    write_end = pal_now_ns();
+    if ((size_t)*pwrite_count < pwrite_capacity) {
+        pwrite_samples_ns[*pwrite_count] =
+            (write_end >= write_begin) ? (write_end - write_begin) : 0u;
+        (*pwrite_count)++;
+    }
+
+    begin = pal_now_ns();
+    rc = use_datasync ? pal_io_datasync(fd) : fsync(fd);
+    end = pal_now_ns();
+    if (rc != 0) {
+        if (use_datasync &&
+            (errno == EINVAL || errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP)) {
+            *datasync_enabled = false;
+            return LB_STATUS_OK;
+        }
+        return LB_STATUS_IO;
+    }
+    if ((size_t)*sync_count < sync_capacity) {
+        sync_samples_ns[*sync_count] = (end >= begin) ? (end - begin) : 0u;
+        (*sync_count)++;
+    }
+    return LB_STATUS_OK;
 }
 
 lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t min_samples,
@@ -2018,78 +2063,28 @@ lb_status_t pal_io_fsync_probe(const char *dir_opt, uint32_t batch_ms, uint32_t 
         const bool need_fsync = (fsync_count < needed) || (elapsed < target_ns);
         const bool need_datasync =
             datasync_enabled && ((datasync_count < needed) || (elapsed < target_ns));
+        const bool fsync_room = (size_t)fsync_count < capacity;
+        const bool datasync_room = datasync_enabled && (size_t)datasync_count < capacity;
 
-        if (now >= deadline) {
-            break;
-        }
-        if (!need_fsync && !need_datasync) {
-            break;
-        }
-        if ((size_t)fsync_count >= capacity &&
-            (!datasync_enabled || (size_t)datasync_count >= capacity)) {
+        if (now >= deadline || (!need_fsync && !need_datasync) || (!fsync_room && !datasync_room)) {
             break;
         }
 
-        if (need_fsync && (size_t)fsync_count < capacity) {
-            uint64_t write_begin = 0u;
-            uint64_t write_end = 0u;
-            uint64_t begin = 0u;
-            uint64_t end = 0u;
-
-            pal_io_fill_nonzero(write_buf, PAL_IPC_MSG_ALIGN, &state);
-            write_begin = pal_now_ns();
-            if (!pal_io_pwrite_all(fd, write_buf, PAL_IPC_MSG_ALIGN, (off_t)0)) {
-                status = LB_STATUS_IO;
+        if (need_fsync && fsync_room) {
+            status = pal_io_timed_pwrite_and_sync(
+                fd, write_buf, &state, pwrite_samples_ns, pwrite_capacity, &pwrite_count, false,
+                fsync_samples_ns, capacity, &fsync_count, &datasync_enabled);
+            if (status != LB_STATUS_OK) {
                 goto cleanup;
             }
-            write_end = pal_now_ns();
-            if ((size_t)pwrite_count < pwrite_capacity) {
-                pwrite_samples_ns[pwrite_count] =
-                    (write_end >= write_begin) ? (write_end - write_begin) : 0u;
-                pwrite_count++;
-            }
-            begin = pal_now_ns();
-            if (fsync(fd) != 0) {
-                status = LB_STATUS_IO;
-                goto cleanup;
-            }
-            end = pal_now_ns();
-            fsync_samples_ns[fsync_count] = (end >= begin) ? (end - begin) : 0u;
-            fsync_count++;
         }
 
-        if (need_datasync && datasync_enabled && (size_t)datasync_count < capacity) {
-            uint64_t write_begin = 0u;
-            uint64_t write_end = 0u;
-            uint64_t begin = 0u;
-            uint64_t end = 0u;
-            int rc = 0;
-
-            pal_io_fill_nonzero(write_buf, PAL_IPC_MSG_ALIGN, &state);
-            write_begin = pal_now_ns();
-            if (!pal_io_pwrite_all(fd, write_buf, PAL_IPC_MSG_ALIGN, (off_t)0)) {
-                status = LB_STATUS_IO;
+        if (need_datasync && datasync_room) {
+            status = pal_io_timed_pwrite_and_sync(
+                fd, write_buf, &state, pwrite_samples_ns, pwrite_capacity, &pwrite_count, true,
+                datasync_samples_ns, capacity, &datasync_count, &datasync_enabled);
+            if (status != LB_STATUS_OK) {
                 goto cleanup;
-            }
-            write_end = pal_now_ns();
-            if ((size_t)pwrite_count < pwrite_capacity) {
-                pwrite_samples_ns[pwrite_count] =
-                    (write_end >= write_begin) ? (write_end - write_begin) : 0u;
-                pwrite_count++;
-            }
-            begin = pal_now_ns();
-            rc = pal_io_datasync(fd);
-            end = pal_now_ns();
-            if (rc != 0) {
-                if (errno == EINVAL || errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP) {
-                    datasync_enabled = false;
-                } else {
-                    status = LB_STATUS_IO;
-                    goto cleanup;
-                }
-            } else {
-                datasync_samples_ns[datasync_count] = (end >= begin) ? (end - begin) : 0u;
-                datasync_count++;
             }
         }
     }
