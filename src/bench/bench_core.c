@@ -1601,6 +1601,73 @@ bool core_rob_detect(const size_t *ops, const double *ns_per_pair, size_t count,
     return false;
 }
 
+static void core_rob_report_and_quality(const lb_cfg_t *cfg, const size_t *ops, const double *lat,
+                                        size_t arena_bytes, uint64_t baseline)
+{
+    size_t rob_est = 0u;
+    size_t point = 0u;
+    bool detected = false;
+    double drift = 0.0;
+
+    for (point = 0u; point < CORE_ROB_POINTS; point++) {
+        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
+        const double delta_pct = (lat[0] > 0.0) ? (((lat[point] - lat[0]) / lat[0]) * 100.0) : 0.0;
+
+        tty_header(cfg, "  %9zu %12.2f %9.1f%%", fillers, lat[point], delta_pct);
+        tty_csv_row(cfg, "core,rob,%zu,%.2f,%.2f", fillers, lat[point], delta_pct);
+    }
+
+    detected = core_rob_detect(ops, lat, CORE_ROB_POINTS, &rob_est);
+    tty_blank(cfg);
+    if (detected && rob_est <= (size_t)UINT32_MAX) {
+        lb_passport_mutable()->rob_entries = (uint32_t)rob_est;
+        tty_header(cfg, "  ROB threshold: ~%zu entries", rob_est);
+        tty_csv_row(cfg, "core,rob,threshold,%zu,entries", rob_est);
+    } else {
+        lb_passport_mutable()->rob_entries = 0u;
+        tty_header(cfg, "  ROB threshold: not detected (in-order or beyond %zu)",
+                   ops[CORE_ROB_POINTS - 1u]);
+        tty_csv_row(cfg, "core,rob,threshold,0,entries");
+    }
+
+    tty_json_printf(cfg,
+                    "{\"module\":\"core\",\"subtest\":\"rob\",\"threshold_entries\":%zu,"
+                    "\"points\":[",
+                    detected ? rob_est : 0u);
+    for (point = 0u; point < CORE_ROB_POINTS; point++) {
+        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
+        tty_json_printf(cfg, "%s{\"fillers\":%zu,\"ns_per_pair\":%.2f}", (point == 0u) ? "" : ",",
+                        fillers, tty_json_finite(lat[point]));
+    }
+    tty_json_printf(cfg, "]}\n");
+
+    tty_blank(cfg);
+    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
+    {
+        lb_passport_t *passport = lb_passport_mutable();
+        const uint64_t l3_hint = pal_l3_cache_bytes_hint(cfg->cpu_id);
+
+        if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &passport->quality.rob)) {
+            if (l3_hint == 0u && lat[0] > 0.0 && lat[0] < 20.0) {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_BELOW_L3,
+                                        "pair_lat_below_20ns");
+            } else if (!detected) {
+                if (pal_is_virtualized()) {
+                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
+                                            "virtualized_noise");
+                } else {
+                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
+                                            "no_rob_cliff");
+                }
+            } else if (drift < -10.0) {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_NOISY, "dvfs_drift");
+            } else {
+                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_OK, "measured");
+            }
+        }
+    }
+}
+
 lb_status_t core_rob_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -1613,10 +1680,7 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
     size_t half = 0u;
     uint64_t pairs = 0u;
     size_t repeats = 0u;
-    size_t rob_est = 0u;
-    bool detected = false;
     uint64_t baseline = 0u;
-    double drift = 0.0;
     size_t point = 0u;
     lb_status_t status = LB_STATUS_NOMEM;
 
@@ -1733,63 +1797,7 @@ lb_status_t core_rob_run(const lb_cfg_t *cfg)
         lat[point] = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
     }
 
-    for (point = 0u; point < CORE_ROB_POINTS; point++) {
-        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
-        const double delta_pct = (lat[0] > 0.0) ? (((lat[point] - lat[0]) / lat[0]) * 100.0) : 0.0;
-
-        tty_header(cfg, "  %9zu %12.2f %9.1f%%", fillers, lat[point], delta_pct);
-        tty_csv_row(cfg, "core,rob,%zu,%.2f,%.2f", fillers, lat[point], delta_pct);
-    }
-
-    detected = core_rob_detect(ops_grid, lat, CORE_ROB_POINTS, &rob_est);
-    tty_blank(cfg);
-    if (detected && rob_est <= (size_t)UINT32_MAX) {
-        lb_passport_mutable()->rob_entries = (uint32_t)rob_est;
-        tty_header(cfg, "  ROB threshold: ~%zu entries", rob_est);
-        tty_csv_row(cfg, "core,rob,threshold,%zu,entries", rob_est);
-    } else {
-        lb_passport_mutable()->rob_entries = 0u;
-        tty_header(cfg, "  ROB threshold: not detected (in-order or beyond %zu)",
-                   ops_grid[CORE_ROB_POINTS - 1u]);
-        tty_csv_row(cfg, "core,rob,threshold,0,entries");
-    }
-
-    tty_json_printf(cfg,
-                    "{\"module\":\"core\",\"subtest\":\"rob\",\"threshold_entries\":%zu,"
-                    "\"points\":[",
-                    detected ? rob_est : 0u);
-    for (point = 0u; point < CORE_ROB_POINTS; point++) {
-        const size_t fillers = CORE_ROB_CHUNKS[point] * (size_t)CORE_ROB_CHUNK_OPS;
-        tty_json_printf(cfg, "%s{\"fillers\":%zu,\"ns_per_pair\":%.2f}", (point == 0u) ? "" : ",",
-                        fillers, tty_json_finite(lat[point]));
-    }
-    tty_json_printf(cfg, "]}\n");
-
-    tty_blank(cfg);
-    drift = lb_bench_canary_finish_drift(cfg, baseline, true);
-    {
-        lb_passport_t *passport = lb_passport_mutable();
-        const uint64_t l3_hint = pal_l3_cache_bytes_hint(cfg->cpu_id);
-
-        if (lb_bench_check_above_llc(cfg, arena_bytes, 2u, &passport->quality.rob)) {
-            if (l3_hint == 0u && lat[0] > 0.0 && lat[0] < 20.0) {
-                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_BELOW_L3,
-                                        "pair_lat_below_20ns");
-            } else if (!detected) {
-                if (pal_is_virtualized()) {
-                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
-                                            "virtualized_noise");
-                } else {
-                    lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_UNSUPPORTED,
-                                            "no_rob_cliff");
-                }
-            } else if (drift < -10.0) {
-                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_NOISY, "dvfs_drift");
-            } else {
-                lb_passport_set_quality(&passport->quality.rob, LB_QUALITY_OK, "measured");
-            }
-        }
-    }
+    core_rob_report_and_quality(cfg, ops_grid, lat, arena_bytes, baseline);
     status = LB_STATUS_OK;
 
 cleanup:
