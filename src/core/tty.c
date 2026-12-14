@@ -565,13 +565,32 @@ static size_t tty_pages_for_bytes(size_t bytes, size_t page_size)
     return (bytes + (page_size / 2u)) / page_size;
 }
 
+static int tty_format_threshold_item(const stats_steps_t *steps, size_t index,
+                                     const char *const *level_names, size_t level_name_count,
+                                     size_t page_size, const char *prefix, char *out,
+                                     size_t capacity)
+{
+    char size[LB_NAME_MAX] = {0};
+    char fallback[LB_NAME_MAX] = {0};
+    const char *name =
+        tty_threshold_name(level_names, level_name_count, index, fallback, sizeof(fallback));
+    int written = 0;
+
+    (void)tty_format_bytes((uint64_t)steps->items[index].x, size, sizeof(size));
+    if (page_size > 0u) {
+        written = snprintf(out, capacity, "%s~%s (~%zu pages, %s)", prefix, size,
+                           tty_pages_for_bytes(steps->items[index].x, page_size), name);
+    } else {
+        written = snprintf(out, capacity, "%s~%s (%s)", prefix, size, name);
+    }
+    return written;
+}
+
 static void tty_print_thresholds(const lb_cfg_t *cfg, const stats_steps_t *steps,
                                  const char *const *level_names, size_t level_name_count,
                                  size_t page_size)
 {
     char list[LB_CSV_MAX] = {0};
-    char size[LB_NAME_MAX] = {0};
-    char fallback[LB_NAME_MAX] = {0};
     size_t used = 0u;
     size_t i = 0u;
     bool fits = true;
@@ -582,19 +601,10 @@ static void tty_print_thresholds(const lb_cfg_t *cfg, const stats_steps_t *steps
     }
 
     for (i = 0u; i < steps->count && i < STATS_MAX_STEPS; i++) {
-        const char *name =
-            tty_threshold_name(level_names, level_name_count, i, fallback, sizeof(fallback));
-        int written = 0;
+        const int written =
+            tty_format_threshold_item(steps, i, level_names, level_name_count, page_size,
+                                      (i == 0u) ? "" : ", ", list + used, sizeof(list) - used);
 
-        (void)tty_format_bytes((uint64_t)steps->items[i].x, size, sizeof(size));
-        if (page_size > 0u) {
-            written = snprintf(list + used, sizeof(list) - used, "%s~%s (~%zu pages, %s)",
-                               (i == 0u) ? "" : ", ", size,
-                               tty_pages_for_bytes(steps->items[i].x, page_size), name);
-        } else {
-            written = snprintf(list + used, sizeof(list) - used, "%s~%s (%s)",
-                               (i == 0u) ? "" : ", ", size, name);
-        }
         if (written < 0 || (size_t)written >= (sizeof(list) - used)) {
             fits = false;
             break;
@@ -609,16 +619,11 @@ static void tty_print_thresholds(const lb_cfg_t *cfg, const stats_steps_t *steps
 
     tty_header(cfg, "  Estimated thresholds:");
     for (i = 0u; i < steps->count && i < STATS_MAX_STEPS; i++) {
-        const char *name =
-            tty_threshold_name(level_names, level_name_count, i, fallback, sizeof(fallback));
+        char item[LB_LINE_MAX] = {0};
 
-        (void)tty_format_bytes((uint64_t)steps->items[i].x, size, sizeof(size));
-        if (page_size > 0u) {
-            tty_header(cfg, "  ~%s (~%zu pages, %s)", size,
-                       tty_pages_for_bytes(steps->items[i].x, page_size), name);
-        } else {
-            tty_header(cfg, "  ~%s (%s)", size, name);
-        }
+        (void)tty_format_threshold_item(steps, i, level_names, level_name_count, page_size, "  ",
+                                        item, sizeof(item));
+        tty_header(cfg, "%s", item);
     }
 }
 
