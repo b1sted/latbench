@@ -1233,6 +1233,78 @@ static void core_op_report(const lb_cfg_t *cfg, const char *name, const char *cs
     }
 }
 
+typedef enum lb_core_op_kind_t {
+    LB_CORE_OP_KIND_IMUL = 0,
+    LB_CORE_OP_KIND_IDIV = 1,
+    LB_CORE_OP_KIND_FDIV = 2,
+    LB_CORE_OP_KIND_FSQRT = 3
+} lb_core_op_kind_t;
+
+static double core_op_measure_repeats(lb_core_op_kind_t kind, uint32_t mul, uint32_t div,
+                                      uint32_t high_bit, double fdiv, uint64_t iters,
+                                      size_t repeats, double *samples)
+{
+    size_t repeat = 0u;
+
+    switch (kind) {
+    case LB_CORE_OP_KIND_IMUL: {
+        const uint64_t ops = iters * UINT64_C(8);
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_op_imul_loop(mul, iters);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+        }
+        break;
+    }
+    case LB_CORE_OP_KIND_IDIV: {
+        const uint64_t ops = iters * UINT64_C(8);
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_op_idiv_loop(div, high_bit, iters);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+        }
+        break;
+    }
+    case LB_CORE_OP_KIND_FDIV: {
+        const uint64_t ops = iters * UINT64_C(8);
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_op_fdiv_loop(fdiv, iters);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+        }
+        break;
+    }
+    case LB_CORE_OP_KIND_FSQRT: {
+        const uint64_t ops = iters * (uint64_t)CORE_OP_FSQRT_UNROLL;
+
+        for (repeat = 0u; repeat < repeats; repeat++) {
+            const uint64_t begin = pal_now_ns();
+            const uint64_t sink = core_op_fsqrt_loop(iters);
+            const uint64_t end = pal_now_ns();
+
+            g_core_sink = sink;
+            samples[repeat] = lb_bench_ns_per_op(begin, end, ops);
+        }
+        break;
+    }
+    default:
+        return 0.0;
+    }
+    return stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+}
+
 lb_status_t core_op_run(const lb_cfg_t *cfg)
 {
     pal_mem_t *arena = NULL;
@@ -1307,57 +1379,25 @@ lb_status_t core_op_run(const lb_cfg_t *cfg)
     core_op_report(cfg, "load-to-use (L1)", "load_l1", load_ns, freq_ghz);
 
     (void)core_op_imul_loop(mul, (fast_iters / UINT64_C(8)) / UINT64_C(10));
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        const uint64_t iters = fast_iters / UINT64_C(8);
-        const uint64_t begin = pal_now_ns();
-        const uint64_t sink = core_op_imul_loop(mul, iters);
-        const uint64_t end = pal_now_ns();
-
-        g_core_sink = sink;
-        samples[repeat] = lb_bench_ns_per_op(begin, end, iters * UINT64_C(8));
-    }
-    imul_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    imul_ns = core_op_measure_repeats(LB_CORE_OP_KIND_IMUL, mul, div, high_bit, fdiv,
+                                      fast_iters / UINT64_C(8), repeats, samples);
     core_op_report(cfg, "imul (u32)", "imul_u32", imul_ns, freq_ghz);
 
     (void)core_op_idiv_loop(div, high_bit, (slow_iters / UINT64_C(8)) / UINT64_C(10));
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        const uint64_t iters = slow_iters / UINT64_C(8);
-        const uint64_t begin = pal_now_ns();
-        const uint64_t sink = core_op_idiv_loop(div, high_bit, iters);
-        const uint64_t end = pal_now_ns();
-
-        g_core_sink = sink;
-        samples[repeat] = lb_bench_ns_per_op(begin, end, iters * UINT64_C(8));
-    }
-    idiv_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    idiv_ns = core_op_measure_repeats(LB_CORE_OP_KIND_IDIV, mul, div, high_bit, fdiv,
+                                      slow_iters / UINT64_C(8), repeats, samples);
     core_op_report(cfg, "idiv (u32)", "idiv_u32", idiv_ns, freq_ghz);
 
     (void)core_op_fdiv_loop(fdiv, (slow_iters / UINT64_C(8)) / UINT64_C(10));
-    for (repeat = 0u; repeat < repeats; repeat++) {
-        const uint64_t iters = slow_iters / UINT64_C(8);
-        const uint64_t begin = pal_now_ns();
-        const uint64_t sink = core_op_fdiv_loop(fdiv, iters);
-        const uint64_t end = pal_now_ns();
-
-        g_core_sink = sink;
-        samples[repeat] = lb_bench_ns_per_op(begin, end, iters * UINT64_C(8));
-    }
-    fdiv_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+    fdiv_ns = core_op_measure_repeats(LB_CORE_OP_KIND_FDIV, mul, div, high_bit, fdiv,
+                                      slow_iters / UINT64_C(8), repeats, samples);
     core_op_report(cfg, "fdiv (f64)", "fdiv_f64", fdiv_ns, freq_ghz);
 
     /* cppcheck-suppress knownConditionTrueFalse */
     if (pal_fsqrt_supported()) {
         (void)core_op_fsqrt_loop((slow_iters / CORE_OP_FSQRT_UNROLL) / UINT64_C(10));
-        for (repeat = 0u; repeat < repeats; repeat++) {
-            const uint64_t iters = slow_iters / CORE_OP_FSQRT_UNROLL;
-            const uint64_t begin = pal_now_ns();
-            const uint64_t sink = core_op_fsqrt_loop(iters);
-            const uint64_t end = pal_now_ns();
-
-            g_core_sink = sink;
-            samples[repeat] = lb_bench_ns_per_op(begin, end, iters * CORE_OP_FSQRT_UNROLL);
-        }
-        fsqrt_ns = stats_percentile(samples, repeats, STATS_NOISE_PERCENTILE);
+        fsqrt_ns = core_op_measure_repeats(LB_CORE_OP_KIND_FSQRT, mul, div, high_bit, fdiv,
+                                           slow_iters / CORE_OP_FSQRT_UNROLL, repeats, samples);
         core_op_report(cfg, "fsqrt (f64)", "fsqrt_f64", fsqrt_ns, freq_ghz);
     } else {
         tty_header(cfg, "  %-20s %10s %10s", "fsqrt (f64)", "unsupported", "n/a");
