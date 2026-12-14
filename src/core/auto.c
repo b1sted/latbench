@@ -299,52 +299,18 @@ static const char *auto_range_note(const lb_cfg_t *cfg, const lb_uncertainty_sta
     return buf;
 }
 
-static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
+static void auto_print_cpu_os(const lb_cfg_t *cfg, const lb_passport_t *p)
 {
     char page[LB_NAME_MAX] = {0};
     char ram[LB_NAME_MAX] = {0};
-    char l1[LB_NAME_MAX] = {0};
-    char l2[LB_NAME_MAX] = {0};
-    char l3[LB_NAME_MAX] = {0};
-    char cache[LB_LINE_MAX * 4u] = {0};
     char max_mem[LB_NAME_MAX] = {0};
     char drift_text[LB_NAME_MAX] = {0};
     char hint[LB_NAME_MAX] = {0};
     char runline[LB_LINE_MAX * 2u] = {0};
-    char note_l1d[LB_LINE_MAX] = {0};
-    char note_l1i[LB_LINE_MAX] = {0};
-    char note_l2[LB_LINE_MAX] = {0};
-    char note_l3[LB_LINE_MAX] = {0};
-    char note_rob[LB_LINE_MAX] = {0};
-    char note_rsb[LB_LINE_MAX] = {0};
-    char note_btb[LB_LINE_MAX] = {0};
-    char note_bw[LB_LINE_MAX] = {0};
-    char note_ram[LB_LINE_MAX] = {0};
-    char note_row[LB_LINE_MAX] = {0};
     char rng_freq[LB_NAME_MAX] = {0};
-    char rng_ram[LB_NAME_MAX] = {0};
-    char rng_l1_load[LB_NAME_MAX] = {0};
-    char rng_bw_r[LB_NAME_MAX] = {0};
-    char rng_sched[LB_NAME_MAX] = {0};
-
-    (void)auto_quality_note(&p->quality.l1d, note_l1d, sizeof(note_l1d));
-    (void)auto_quality_note(&p->quality.l1i, note_l1i, sizeof(note_l1i));
-    (void)auto_quality_note(&p->quality.l2, note_l2, sizeof(note_l2));
-    (void)auto_quality_note(&p->quality.l3, note_l3, sizeof(note_l3));
-    (void)auto_quality_note(&p->quality.rob, note_rob, sizeof(note_rob));
-    (void)auto_quality_note(&p->quality.rsb, note_rsb, sizeof(note_rsb));
-    (void)auto_quality_note(&p->quality.btb, note_btb, sizeof(note_btb));
-    (void)auto_quality_note(&p->quality.dram_bw, note_bw, sizeof(note_bw));
-    (void)auto_quality_note(&p->quality.ram, note_ram, sizeof(note_ram));
-    (void)auto_quality_note(&p->quality.dram_row, note_row, sizeof(note_row));
 
     if (p->measurement.repeats > 1u) {
         (void)auto_range_note(cfg, &p->uncertainty.freq_ghz, 2, rng_freq, sizeof(rng_freq));
-        (void)auto_range_note(cfg, &p->uncertainty.ram_ns, 2, rng_ram, sizeof(rng_ram));
-        (void)auto_range_note(cfg, &p->uncertainty.l1_load_ns, 2, rng_l1_load, sizeof(rng_l1_load));
-        (void)auto_range_note(cfg, &p->uncertainty.dram_read_gibs, 2, rng_bw_r, sizeof(rng_bw_r));
-        (void)auto_range_note(cfg, &p->uncertainty.os_sched_max_us, 2, rng_sched,
-                              sizeof(rng_sched));
     }
 
     if (p->measurement.max_mem_mb == 0u) {
@@ -362,12 +328,6 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
                    "repeats=%" PRIu32 ", max_mem=%s, batch=%" PRIu32 " ms, thp=%s, drift=%s",
                    (p->measurement.repeats > 0u) ? p->measurement.repeats : 1u, max_mem,
                    p->measurement.batch_ms, p->measurement.no_thp ? "off" : "on", drift_text);
-
-    if (p->measurement.repeats > 1u) {
-        tty_section(cfg, "Passport (median across repeats)");
-    } else {
-        tty_section(cfg, "Passport");
-    }
 
     tty_header(cfg, "  CPU/OS");
     tty_kv(cfg, "Run", "%s", runline);
@@ -401,6 +361,23 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     } else {
         tty_kv(cfg, "Clock est.", "not detected");
     }
+}
+
+static void auto_print_cache_tlb(const lb_cfg_t *cfg, const lb_passport_t *p)
+{
+    char l1[LB_NAME_MAX] = {0};
+    char l2[LB_NAME_MAX] = {0};
+    char l3[LB_NAME_MAX] = {0};
+    char cache[LB_LINE_MAX * 4u] = {0};
+    char note_l1d[LB_LINE_MAX] = {0};
+    char note_l1i[LB_LINE_MAX] = {0};
+    char note_l2[LB_LINE_MAX] = {0};
+    char note_l3[LB_LINE_MAX] = {0};
+
+    (void)auto_quality_note(&p->quality.l1d, note_l1d, sizeof(note_l1d));
+    (void)auto_quality_note(&p->quality.l1i, note_l1i, sizeof(note_l1i));
+    (void)auto_quality_note(&p->quality.l2, note_l2, sizeof(note_l2));
+    (void)auto_quality_note(&p->quality.l3, note_l3, sizeof(note_l3));
 
     tty_header(cfg, "  Cache/TLB");
     if (p->l1d_bytes > 0u) {
@@ -470,6 +447,21 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     } else {
         tty_kv(cfg, "L1 dTLB est.", "not detected");
     }
+}
+
+static void auto_print_core_branch(const lb_cfg_t *cfg, const lb_passport_t *p)
+{
+    char note_rob[LB_LINE_MAX] = {0};
+    char note_rsb[LB_LINE_MAX] = {0};
+    char note_btb[LB_LINE_MAX] = {0};
+    char rng_l1_load[LB_NAME_MAX] = {0};
+
+    (void)auto_quality_note(&p->quality.rob, note_rob, sizeof(note_rob));
+    (void)auto_quality_note(&p->quality.rsb, note_rsb, sizeof(note_rsb));
+    (void)auto_quality_note(&p->quality.btb, note_btb, sizeof(note_btb));
+    if (p->measurement.repeats > 1u) {
+        (void)auto_range_note(cfg, &p->uncertainty.l1_load_ns, 2, rng_l1_load, sizeof(rng_l1_load));
+    }
 
     tty_header(cfg, "  Core/Branch");
     if (p->alu_ilp_chains > 0u && p->fpu_ilp_chains > 0u) {
@@ -515,6 +507,23 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     } else {
         tty_kv(cfg, "Branch mispredict", "below noise");
     }
+}
+
+static void auto_print_dram_topo(const lb_cfg_t *cfg, const lb_passport_t *p)
+{
+    char note_bw[LB_LINE_MAX] = {0};
+    char note_ram[LB_LINE_MAX] = {0};
+    char note_row[LB_LINE_MAX] = {0};
+    char rng_ram[LB_NAME_MAX] = {0};
+    char rng_bw_r[LB_NAME_MAX] = {0};
+
+    (void)auto_quality_note(&p->quality.dram_bw, note_bw, sizeof(note_bw));
+    (void)auto_quality_note(&p->quality.ram, note_ram, sizeof(note_ram));
+    (void)auto_quality_note(&p->quality.dram_row, note_row, sizeof(note_row));
+    if (p->measurement.repeats > 1u) {
+        (void)auto_range_note(cfg, &p->uncertainty.ram_ns, 2, rng_ram, sizeof(rng_ram));
+        (void)auto_range_note(cfg, &p->uncertainty.dram_read_gibs, 2, rng_bw_r, sizeof(rng_bw_r));
+    }
 
     tty_header(cfg, "  DRAM/Topo");
     if (p->dram_read_gibs > 0.0 || p->dram_write_gibs > 0.0) {
@@ -547,6 +556,16 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
         tty_kv(cfg, "NUMA local/remote", "skipped (unsupported)");
     } else {
         tty_kv(cfg, "NUMA local/remote", "skipped (single node)");
+    }
+}
+
+static void auto_print_os(const lb_cfg_t *cfg, const lb_passport_t *p)
+{
+    char rng_sched[LB_NAME_MAX] = {0};
+
+    if (p->measurement.repeats > 1u) {
+        (void)auto_range_note(cfg, &p->uncertainty.os_sched_max_us, 2, rng_sched,
+                              sizeof(rng_sched));
     }
 
     tty_header(cfg, "  OS");
@@ -591,6 +610,21 @@ static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
     } else {
         tty_kv(cfg, "Sched jitter", "not detected");
     }
+}
+
+static void auto_print_passport(const lb_cfg_t *cfg, const lb_passport_t *p)
+{
+    if (p->measurement.repeats > 1u) {
+        tty_section(cfg, "Passport (median across repeats)");
+    } else {
+        tty_section(cfg, "Passport");
+    }
+
+    auto_print_cpu_os(cfg, p);
+    auto_print_cache_tlb(cfg, p);
+    auto_print_core_branch(cfg, p);
+    auto_print_dram_topo(cfg, p);
+    auto_print_os(cfg, p);
 }
 
 static void auto_publish_csv(const lb_cfg_t *cfg, const lb_passport_t *p)
