@@ -298,6 +298,34 @@ static void test_invalid_flags(void)
     check_true(strstr(err_buf, "[ERROR]") != NULL, "CLI parse errors emit [ERROR] to stderr");
 }
 
+static void test_parse_edge_cases(void)
+{
+    lb_cfg_t cfg = {0};
+    lb_cli_result_t res = {0};
+    const char *const ver_short_circuit[] = {"latbench", "--version", "--nope"};
+    const char *const help_threads_scope[] = {"latbench",  "mem", "size",
+                                              "--threads", "2",   "--help"};
+    const char *const help_csv_json[] = {"latbench", "--help", "--csv", "--json"};
+    const char *const help_out_dir[] = {"latbench", "auto", "--out-dir", "/tmp", "--help"};
+
+    check_true(parse_list(ver_short_circuit, 3, &cfg, &res) == LB_STATUS_OK,
+               "--version stops parsing before later arguments");
+    check_true(res.show_version && !res.show_help && res.module_name == NULL,
+               "--version records its flag and leaves positionals unset");
+
+    check_true(parse_list(help_threads_scope, 6, &cfg, &res) == LB_STATUS_OK,
+               "--help bypasses --threads scope validation");
+    check_true(res.show_help && cfg.threads == 2u, "--help keeps scanning and records --threads");
+
+    check_true(parse_list(help_csv_json, 4, &cfg, &res) == LB_STATUS_INVALID_ARG,
+               "--help does not suppress the --csv/--json conflict");
+
+    check_true(parse_list(help_out_dir, 5, &cfg, &res) == LB_STATUS_OK,
+               "--help bypasses --out-dir scope validation");
+    check_true(res.show_help && cfg.auto_emit_mask == 0u,
+               "--out-dir default mask is not applied when --help is present");
+}
+
 static void test_lookup_and_modes(void)
 {
     const lb_module_t *dram = lb_cli_find_module("dram");
@@ -350,6 +378,7 @@ int main(void)
     test_defaults();
     test_valid_flags();
     test_invalid_flags();
+    test_parse_edge_cases();
     test_lookup_and_modes();
 
     (void)fflush(stderr);
