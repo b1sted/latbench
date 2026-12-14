@@ -1727,6 +1727,82 @@ lb_status_t pal_io_probe_dir(const char *dir_opt, pal_io_dir_info_t *out)
     return LB_STATUS_OK;
 }
 
+static lb_status_t pal_io_run_direct_pass(const char *path, int cached_fd, uint32_t samples,
+                                          uint64_t file_bytes, uint8_t *read_buf, uint64_t *state,
+                                          uint64_t *direct_samples_ns, int *direct_fd,
+                                          bool *direct_supported)
+{
+    uint32_t i = 0u;
+
+#if defined(__linux__)
+    (void)cached_fd;
+    *direct_fd = open(path, O_RDONLY | O_DIRECT);
+    if (*direct_fd < 0) {
+        if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
+            *direct_supported = false;
+            return LB_STATUS_OK;
+        }
+        return LB_STATUS_IO;
+    }
+    *direct_supported = true;
+#elif defined(__APPLE__)
+    (void)path;
+    *direct_fd = cached_fd;
+    *direct_supported = true;
+#else
+    (void)path;
+    (void)cached_fd;
+    *direct_fd = -1;
+    *direct_supported = false;
+#endif
+
+    if (!*direct_supported) {
+        return LB_STATUS_OK;
+    }
+
+    for (i = 0u; i < samples; i++) {
+        const uint64_t offset = pal_io_random_offset(state, file_bytes);
+        const uint64_t start = pal_now_ns();
+        const ssize_t count = pread(*direct_fd, read_buf, PAL_IPC_MSG_ALIGN, (off_t)offset);
+        const uint64_t end = pal_now_ns();
+
+        if (count != (ssize_t)PAL_IPC_MSG_ALIGN) {
+            if (count < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
+                *direct_supported = false;
+                return LB_STATUS_OK;
+            }
+            return LB_STATUS_IO;
+        }
+        direct_samples_ns[i] = (end >= start) ? (end - start) : 0u;
+        PAL_BARRIER();
+    }
+    return LB_STATUS_OK;
+}
+
+static lb_status_t pal_io_run_cached_pass(int fd, uint32_t samples, uint64_t file_bytes,
+                                          uint8_t *fill_buf, uint8_t *read_buf, uint64_t *state,
+                                          uint64_t *cached_samples_ns)
+{
+    uint32_t i = 0u;
+
+    if (!pal_io_warmup(fd, file_bytes, fill_buf, PAL_IO_FILL_CHUNK_BYTES)) {
+        return LB_STATUS_IO;
+    }
+    for (i = 0u; i < samples; i++) {
+        const uint64_t offset = pal_io_random_offset(state, file_bytes);
+        const uint64_t start = pal_now_ns();
+        const ssize_t count = pread(fd, read_buf, PAL_IPC_MSG_ALIGN, (off_t)offset);
+        const uint64_t end = pal_now_ns();
+
+        if (count != (ssize_t)PAL_IPC_MSG_ALIGN) {
+            return LB_STATUS_IO;
+        }
+        cached_samples_ns[i] = (end >= start) ? (end - start) : 0u;
+        PAL_BARRIER();
+    }
+    return LB_STATUS_OK;
+}
+
 lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *direct_samples_ns,
                               uint64_t *cached_samples_ns, size_t capacity,
                               pal_io_read_result_t *out)
@@ -1738,7 +1814,6 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
     uint8_t *read_buf = NULL;
     uint64_t file_bytes = 0u;
     uint64_t state = 0u;
-    uint32_t i = 0u;
     int fd = -1;
     int direct_fd = -1;
     bool direct_supported = false;
@@ -1800,47 +1875,13 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
 
-#if defined(__linux__)
-    direct_fd = open(path, O_RDONLY | O_DIRECT);
-    if (direct_fd < 0) {
-        if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP) {
-            direct_supported = false;
-        } else {
-            status = LB_STATUS_IO;
-            goto cleanup;
-        }
-    } else {
-        direct_supported = true;
+    status = pal_io_run_direct_pass(path, fd, samples, file_bytes, read_buf, &state,
+                                    direct_samples_ns, &direct_fd, &direct_supported);
+    if (status != LB_STATUS_OK) {
+        goto cleanup;
     }
-#elif defined(__APPLE__)
-    direct_fd = fd;
-    direct_supported = true;
-#else
-    direct_supported = false;
-#endif
-
     if (direct_supported) {
-        for (i = 0u; i < samples; i++) {
-            const uint64_t offset = pal_io_random_offset(&state, file_bytes);
-            const uint64_t start = pal_now_ns();
-            const ssize_t count = pread(direct_fd, read_buf, PAL_IPC_MSG_ALIGN, (off_t)offset);
-            const uint64_t end = pal_now_ns();
-
-            if (count != (ssize_t)PAL_IPC_MSG_ALIGN) {
-                if (count < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
-                    direct_supported = false;
-                } else {
-                    status = LB_STATUS_IO;
-                    goto cleanup;
-                }
-                break;
-            }
-            direct_samples_ns[i] = (end >= start) ? (end - start) : 0u;
-            PAL_BARRIER();
-        }
-        if (direct_supported) {
-            result.direct_count = (size_t)samples;
-        }
+        result.direct_count = (size_t)samples;
     }
 
 #if defined(__APPLE__)
@@ -1855,23 +1896,10 @@ lb_status_t pal_io_read_probe(const char *dir_opt, uint32_t samples, uint64_t *d
     }
 #endif
 
-    if (!pal_io_warmup(fd, file_bytes, fill_buf, PAL_IO_FILL_CHUNK_BYTES)) {
-        status = LB_STATUS_IO;
+    status = pal_io_run_cached_pass(fd, samples, file_bytes, fill_buf, read_buf, &state,
+                                    cached_samples_ns);
+    if (status != LB_STATUS_OK) {
         goto cleanup;
-    }
-
-    for (i = 0u; i < samples; i++) {
-        const uint64_t offset = pal_io_random_offset(&state, file_bytes);
-        const uint64_t start = pal_now_ns();
-        const ssize_t count = pread(fd, read_buf, PAL_IPC_MSG_ALIGN, (off_t)offset);
-        const uint64_t end = pal_now_ns();
-
-        if (count != (ssize_t)PAL_IPC_MSG_ALIGN) {
-            status = LB_STATUS_IO;
-            goto cleanup;
-        }
-        cached_samples_ns[i] = (end >= start) ? (end - start) : 0u;
-        PAL_BARRIER();
     }
 
     result.file_bytes = file_bytes;
